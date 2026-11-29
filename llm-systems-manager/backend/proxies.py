@@ -30,6 +30,7 @@ Wired into the Flask app by main via register_routes(app, ctx, ...).
 
 from __future__ import annotations
 
+import json
 import logging
 import mimetypes as _mimetypes
 import os
@@ -685,12 +686,60 @@ _OPENCLAW_PREFIX = "/proxy/openclaw"
 _OPENCLAW_ABS_ATTR_RE = re.compile(
     r"""(<[a-zA-Z][^>]*?\s)(href|src)=(["'])/(?!/|%s/)""" % re.escape(_OPENCLAW_PREFIX.lstrip("/")))
 _OPENCLAW_BASE_ATTR_RE = re.compile(r'data-openclaw-control-ui-base-path=(["\'])\1')
+_OPENCLAW_IMPORTMAP_RE = re.compile(
+    r"""(<script\b[^>]*\stype=(["']?)importmap\2(?=[\s/>])[^>]*>)(.*?)(</script>)""", re.S | re.I)
+
+
+def _openclaw_prefixed(url):
+    """The URL under the proxy prefix when it is root-absolute and not yet prefixed, else as is."""
+    if (isinstance(url, str) and url.startswith("/") and not url.startswith("//")
+            and url != _OPENCLAW_PREFIX and not url.startswith(_OPENCLAW_PREFIX + "/")):
+        return _OPENCLAW_PREFIX + url
+    return url
+
+
+def _openclaw_map_entries(entries):
+    """Specifier map with prefixed values; a root-absolute key keeps its entry and gains a prefixed copy."""
+    if not isinstance(entries, dict):
+        return entries
+    out = {}
+    for key, value in entries.items():
+        value = _openclaw_map_entries(value) if isinstance(value, dict) else _openclaw_prefixed(value)
+        out[key] = value
+        out.setdefault(_openclaw_prefixed(key), value)
+    return out
+
+
+def _rewrite_openclaw_importmap(text: str) -> str:
+    """Import map JSON with its paths under the proxy prefix;
+    text that is not a JSON object is returned unchanged."""
+    try:
+        doc = json.loads(text)
+    except ValueError:
+        return text
+    if not isinstance(doc, dict):
+        return text
+    for section in ("imports", "scopes", "integrity"):
+        if isinstance(doc.get(section), dict):
+            doc[section] = _openclaw_map_entries(doc[section])
+    return json.dumps(doc, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+
+
+# Link header targets </x>: root-absolute, not protocol-relative, not already prefixed.
+_OPENCLAW_LINK_RE = re.compile(r"<\s*/(?!/|%s(?:/|>))" % re.escape(_OPENCLAW_PREFIX.lstrip("/")))
+
+
+def _rewrite_openclaw_link(value: str) -> str:
+    """Link header with its root-absolute targets under the proxy prefix."""
+    return _OPENCLAW_LINK_RE.sub("<" + _OPENCLAW_PREFIX + "/", value)
 
 
 def _rewrite_openclaw_html(body: str) -> str:
-    """Point the control UI's root-absolute asset URLs at the proxy prefix
-    and stamp the prefix as its mount base path."""
+    """Point the control UI's root-absolute asset URLs (attributes and import
+    map entries) at the proxy prefix and stamp the prefix as its mount base path."""
     body = _OPENCLAW_ABS_ATTR_RE.sub(r"\1\2=\3" + _OPENCLAW_PREFIX + "/", body)
+    body = _OPENCLAW_IMPORTMAP_RE.sub(
+        lambda m: m.group(1) + _rewrite_openclaw_importmap(m.group(3)) + m.group(4), body)
     return _OPENCLAW_BASE_ATTR_RE.sub(
         r"data-openclaw-control-ui-base-path=\1" + _OPENCLAW_PREFIX + r"\1", body)
 
@@ -724,6 +773,8 @@ def _proxy_openclaw(path: str, base: str):
                 v = re.sub(r';\s*Secure',         '', v, flags=re.IGNORECASE)
             if kl == "location" and v.startswith(base):
                 v = v.replace(base, _OPENCLAW_PREFIX)
+            if kl == "link":
+                v = _rewrite_openclaw_link(v)
             headers.append((k, v))
 
         # For HTML responses, inject the WS-redirect shim before </head>.
