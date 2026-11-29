@@ -41,6 +41,9 @@ Find your problem below. Each entry says what you see, why it happens and how to
 **The install or uninstall pauses with "waiting for another package manager to finish".**
 Another apt process, usually automatic updates on a new machine, is using the package system. The installer waits up to 5 minutes and then carries on. Set `LLMSYS_APT_LOCK_TIMEOUT=<seconds>` to wait longer or shorter.
 
+**The install warns "a package list didn't match its release file" or "installing InfluxDB from InfluxData's download files instead".**
+A server for InfluxData's package repository is serving a list from part-way through an update. The installer tries again up to 3 more times, 20 seconds apart. If InfluxDB still can't be installed from the repository, the installer downloads it from InfluxData's download site, checks the files' signatures and installs them. This works with apt and dnf. Set `LLMSYS_INFLUXDB_FROM_DOWNLOADS=1` to go straight to the download files.
+
 **The install fails with "pins a release tag to download and conflicts with --source=git", or takes an unexpected path.**
 An `LLMSYS_*` variable from an earlier attempt is still set in your shell. Run `env | grep LLMSYS_`, `unset` the ones you did not mean to set, and run the installer again. The installer prints `using LLMSYS_SOURCE=… from the environment` or `using LLMSYS_RELEASE_TAG=… from the environment` when it picks one of them up.
 
