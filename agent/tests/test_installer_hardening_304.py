@@ -66,10 +66,12 @@ def test_apt_stamp_created_atomically_not_unsafe_mktemp_u():
 
 def test_apt_update_once_uses_nonempty_marker_semantics():
     body = _extract_func(LIB_COMMON, "apt_update_once")
+    mark = _extract_func(LIB_COMMON, "apt_mark_updated")
     # done-signal is file NON-EMPTY (-s), and marking writes real content.
     assert '-s "$LLMSYS_APT_STAMP"' in body
     assert "-e \"$LLMSYS_APT_STAMP\"" not in body
-    assert "printf 'updated" in body
+    assert "apt_mark_updated" in body
+    assert "printf 'updated" in mark
 
 
 def test_apt_sentinel_end_to_end_runs_once(tmp_path):
@@ -78,11 +80,12 @@ def test_apt_sentinel_end_to_end_runs_once(tmp_path):
     stamp = tmp_path / "stamp"
     stamp.write_text("")  # atomic-mktemp leaves it empty
     body = _extract_func(LIB_COMMON, "apt_update_once")
+    mark = _extract_func(LIB_COMMON, "apt_mark_updated")
     script = (
         "set -euo pipefail\n"
         "apt_update_with_clock_recovery() { echo RAN; }\n"
         f"LLMSYS_APT_STAMP='{stamp}'\n_APT_UPDATED=0\n"
-        f"{body}\n"
+        f"{body}\n{mark}\n"
         "apt_update_once\napt_update_once\n"
     )
     out = subprocess.run(["bash", "-c", script], capture_output=True, text=True)

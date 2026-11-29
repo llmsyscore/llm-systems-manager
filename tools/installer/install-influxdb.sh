@@ -33,7 +33,7 @@ exec > >(tee -a "$INFLUX_LOG") 2> >(tee -a "$INFLUX_LOG" >&2)
 # shellcheck disable=SC2154  # rc is assigned by rc=$? within the same trap body
 trap 'rc=$?; echo "[ERR ]  install-influxdb.sh aborted at line $LINENO (exit $rc) — full log: $INFLUX_LOG" >&2' ERR
 # Single EXIT handler for the whole script: temp files always, log on success.
-trap 'rc=$?; rm -f "${TMP_BASE:-}" "${TMP_OUT:-}" "${INFLUX_TOKEN_TMP:-}" "${_setup_json:-}"; (( rc == 0 )) && rm -f "$INFLUX_LOG"' EXIT
+trap 'rc=$?; rm -f "${TMP_BASE:-}" "${TMP_OUT:-}" "${INFLUX_TOKEN_TMP:-}" "${_setup_json:-}"; [[ -n "${LLMSYS_INFLUX_DL_DIR:-}" ]] && rm -rf "$LLMSYS_INFLUX_DL_DIR"; (( rc == 0 )) && rm -f "$INFLUX_LOG"' EXIT
 
 INSTALL_DIR="${LLMSYS_INSTALL_DIR}"
 INFLUX_ORG_DEFAULT="llm-systems-manager"
@@ -65,7 +65,11 @@ gpgkey = https://repos.influxdata.com/influxdata-archive.key
 REPO_EOF
     ok "added InfluxData rpm repo → $REPO"
   }
-  $SUDO dnf install -y influxdb2 influxdb2-cli
+  if [[ "${LLMSYS_INFLUXDB_FROM_DOWNLOADS:-0}" == "1" ]]; then
+    install_influxdb_from_downloads log "LLMSYS_INFLUXDB_FROM_DOWNLOADS=1"
+  elif ! $SUDO dnf install -y influxdb2 influxdb2-cli; then
+    install_influxdb_from_downloads warn "couldn't install InfluxDB from InfluxData's package repository"
+  fi
 else
   KEYRING=/etc/apt/keyrings/influxdata-archive.gpg
   SOURCE=/etc/apt/sources.list.d/influxdata.list
@@ -85,11 +89,16 @@ else
   else
     log "apt source already present"
   fi
-  # Use the clock-recovery wrapper — this apt-get update comes right after
-  # adding the InfluxData repo and is the most likely place to hit a VM
-  # clock skew on a freshly-rolled-back snapshot.
-  apt_update_with_clock_recovery
-  apt_get install -y --no-install-recommends influxdb2 influxdb2-cli
+  if [[ "${LLMSYS_INFLUXDB_FROM_DOWNLOADS:-0}" == "1" ]]; then
+    install_influxdb_from_downloads log "LLMSYS_INFLUXDB_FROM_DOWNLOADS=1"
+  # apt-get update through the clock-skew and mismatched-list recovery wrapper.
+  elif ! apt_update_with_clock_recovery; then
+    install_influxdb_from_downloads warn "apt-get update failed"
+    # Marks the update done when only a mismatched list failed it.
+    if (( ${_APT_LAST_MISMATCH:-0} )); then apt_mark_updated; fi
+  elif ! apt_get install -y --no-install-recommends influxdb2 influxdb2-cli; then
+    install_influxdb_from_downloads warn "couldn't install InfluxDB from InfluxData's package repository"
+  fi
 fi
 ok "influxdb2 + influxdb2-cli installed"
 

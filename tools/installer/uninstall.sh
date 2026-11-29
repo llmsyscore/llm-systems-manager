@@ -100,15 +100,32 @@ _offer_delete_run_user() {
     warn "install-dir ownership). Refusing to delete it — remove it manually if intended."
     return 0
   fi
-  warn "If '$user' owns files outside the install dirs, userdel will fail or leave orphans."
+  warn "If '$user' owns files outside the install dirs, they are left behind without an owner."
+  warn "Programs still running as '$user' are stopped first."
   if confirm "Delete user '$user' (uid $uid) and its home directory?"; then
     if [[ "$OS" == "linux" ]]; then
-      $SUDO userdel -r "$user" 2>/dev/null || warn "userdel failed (user may own files elsewhere)"
+      local try out=""
+      # Second try only after stopping the programs still running as the user.
+      for try in 1 2; do
+        out="$($SUDO userdel -r "$user" 2>&1)" || true
+        id "$user" >/dev/null 2>&1 || break
+        if (( try == 2 )) || ! $SUDO pkill -u "$user" 2>/dev/null; then break; fi
+        sleep 2
+        $SUDO pkill -KILL -u "$user" 2>/dev/null || true
+        sleep 1
+        log "stopped the programs still running as '$user'"
+      done
+      if id "$user" >/dev/null 2>&1; then
+        if [[ -n "$out" ]]; then printf '%s\n' "$out" >&2; fi
+        warn "userdel failed; remove the user by hand: sudo userdel --remove $user"
+      else
+        ok "user '$user' removed"
+      fi
     else
-      $SUDO dscl . -delete "/Users/$user" 2>/dev/null || warn "dscl delete failed"
+      if $SUDO dscl . -delete "/Users/$user" 2>/dev/null; then ok "user '$user' removed"; else warn "dscl delete failed"; fi
     fi
-    ok "user '$user' removed"
   fi
+  return 0
 }
 
 # ── OS + privilege detection ───────────────────────────────────────────────
@@ -347,9 +364,17 @@ if $INFLUX_INSTALLED; then
         else
           printf '%s\n' "$_out" | tail -n 8 >&2
         fi
-        $SUDO apt-get "${_APT_LOCK[@]}" purge -y influxdb2 influxdb2-cli \
-          || { warn "apt purge failed (see apt's message above)"
-               warn "remove by hand:  sudo apt-get purge influxdb2 influxdb2-cli"; }
+        # The packages dpkg still lists, purged by name.
+        _left=()
+        for _pkg in influxdb2 influxdb2-cli; do
+          _st="$(dpkg-query -W -f='${db:Status-Status}' "$_pkg" 2>/dev/null || true)"
+          [[ -n "$_st" && "$_st" != "not-installed" ]] && _left+=("$_pkg")
+        done
+        if (( ${#_left[@]} > 0 )); then
+          $SUDO apt-get "${_APT_LOCK[@]}" purge -y "${_left[@]}" \
+            || { warn "apt purge failed (see apt's message above)"
+                 warn "remove by hand:  sudo apt-get purge influxdb2 influxdb2-cli"; }
+        fi
       fi
     fi
     _influx_resid=""

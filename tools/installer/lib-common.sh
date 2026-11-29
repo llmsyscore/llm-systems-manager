@@ -535,23 +535,38 @@ validate_influx_org() {
   return 0
 }
 
+# True when apt output shows a package list that doesn't match its release file.
+apt_index_mismatch() {
+  grep -qE 'unexpected size|Hash Sum mismatch|Mirror sync in progress' <<<"$1"
+}
+
 # Run apt-get update with one specific recovery path: if it fails with the
 # 'Release file ... is not valid yet (invalid for another Xh Ymin Zs)' error
 # (system clock is behind real time — common after a VM snapshot rollback),
 # offer a one-time 'sudo date -s' that does NOT enable NTP or modify any
 # system services, just nudges the clock for this run, then retries once.
+# Also retries a mismatched list (sets _APT_LAST_MISMATCH=1 when that was the last failure).
 apt_update_with_clock_recovery() {
   [[ "${LLMSYS_PKG_MGR:-apt}" == "dnf" ]] && return 0
   detect_sudo
-  local output rc=0
-  # Put the failing command in an if-context so 'set -e' in the caller
-  # doesn't bail before we even examine the output.
-  if output="$(apt_get update 2>&1)"; then
-    printf '%s\n' "$output" | grep -E '^(Get|Hit|Reading)' || true
-    return 0
-  else
-    rc=$?
-  fi
+  local output rc=0 try=1 tries="${LLMSYS_APT_MISMATCH_TRIES:-4}"
+  while :; do
+    # Put the failing command in an if-context so 'set -e' in the caller
+    # doesn't bail before we even examine the output.
+    if output="$(apt_get update 2>&1)"; then
+      printf '%s\n' "$output" | grep -E '^(Get|Hit|Reading)' || true
+      return 0
+    else
+      rc=$?
+    fi
+    _APT_LAST_MISMATCH=0
+    if apt_index_mismatch "$output"; then _APT_LAST_MISMATCH=1; fi
+    if (( ! _APT_LAST_MISMATCH || try >= tries )); then break; fi
+    warn "a package list didn't match its release file (that mirror is part-way through an update);" \
+      "trying again in ${LLMSYS_APT_MISMATCH_WAIT:-20}s (attempt $(( try + 1 )) of $tries)"
+    sleep "${LLMSYS_APT_MISMATCH_WAIT:-20}"
+    try=$(( try + 1 ))
+  done
   # Always show what apt said so the operator sees the real error.
   printf '%s\n' "$output" >&2
   if printf '%s' "$output" | grep -q 'is not valid yet (invalid for another'; then
@@ -601,6 +616,105 @@ apt_update_with_clock_recovery() {
   return $rc
 }
 
+# InfluxDB server and CLI versions and site for the download-file fallback when the package repository fails.
+: "${LLMSYS_INFLUXDB_FALLBACK_VERSION:=2.10.1}"
+: "${LLMSYS_INFLUXDB_CLI_FALLBACK_VERSION:=2.9.1}"
+: "${LLMSYS_INFLUXDB_DL_BASE:=https://dl.influxdata.com/influxdb/releases}"
+LLMSYS_INFLUXDB_KEY_URL="https://repos.influxdata.com/influxdata-archive.key"
+LLMSYS_INFLUXDB_APT_KEYRING="/etc/apt/keyrings/influxdata-archive.gpg"
+
+# influx_download_files <apt|dnf> <uname -m> — the server and CLI package file names; fails for other machines.
+influx_download_files() {
+  local v="$LLMSYS_INFLUXDB_FALLBACK_VERSION" c="$LLMSYS_INFLUXDB_CLI_FALLBACK_VERSION"
+  case "$1:$2" in
+    apt:x86_64)  echo "influxdb2_${v}-1_amd64.deb influxdb2-client-${c}-amd64.deb" ;;
+    apt:aarch64) echo "influxdb2_${v}-1_arm64.deb influxdb2-client-${c}-arm64.deb" ;;
+    dnf:x86_64)  echo "influxdb2-${v}.x86_64.rpm influxdb2-client-${c}.x86_64.rpm" ;;
+    dnf:aarch64) echo "influxdb2-${v}.aarch64.rpm influxdb2-client-${c}.aarch64.rpm" ;;
+    *) return 1 ;;
+  esac
+}
+
+# True when influxdb2 and influxdb2-cli are both installed (dpkg or rpm).
+influxdb_packages_installed() {
+  local p
+  for p in influxdb2 influxdb2-cli; do
+    if [[ "${LLMSYS_PKG_MGR:-apt}" == "dnf" ]]; then
+      rpm -q "$p" >/dev/null 2>&1 || return 1
+    else
+      [[ "$(dpkg-query -W -f='${db:Status-Status}' "$p" 2>/dev/null || true)" == "installed" ]] || return 1
+    fi
+  done
+}
+
+# Temp folder of the download in progress; install-influxdb.sh's EXIT trap removes it.
+export LLMSYS_INFLUX_DL_DIR=""
+
+# _influx_fetch_key <dir> — InfluxData's signing key, downloaded into <dir>/key.gpg.
+_influx_fetch_key() {
+  curl -fsSL --retry 3 -o "$1/key.asc" "$LLMSYS_INFLUXDB_KEY_URL" \
+    || die "couldn't download InfluxData's signing key from $LLMSYS_INFLUXDB_KEY_URL"
+  gpg --batch --homedir "$1/gnupg" --dearmor --yes -o "$1/key.gpg" "$1/key.asc" \
+    || die "couldn't read InfluxData's signing key (gpg --dearmor failed)"
+}
+
+# _influx_verify <dir> <keyring> <file> — checks <file> against <file>.asc; gpg's output on stderr when it fails.
+_influx_verify() {
+  local out
+  out="$(gpg --batch --homedir "$1/gnupg" --no-default-keyring --keyring "$2" --verify "$1/$3.asc" "$1/$3" 2>&1)" && return 0
+  printf '%s\n' "$out" >&2
+  return 1
+}
+
+# install_influxdb_from_downloads <warn|log> <reason> — installs influxdb2 + influxdb2-cli from
+# InfluxData's download files, each checked against its signature; keeps an existing install.
+install_influxdb_from_downloads() {
+  local level="${1:-warn}" reason="${2:-}" mgr="${LLMSYS_PKG_MGR:-apt}" arch files dir f key bad paths=()
+  if influxdb_packages_installed; then
+    ok "influxdb2 and influxdb2-cli are already installed; keeping them"
+    return 0
+  fi
+  "$level" "${reason:+$reason; }installing InfluxDB from InfluxData's download files instead (v$LLMSYS_INFLUXDB_FALLBACK_VERSION)"
+  arch="$(uname -m)"
+  files="$(influx_download_files "$mgr" "$arch")" \
+    || die "no InfluxDB download for this machine ($arch): install influxdb2 and influxdb2-cli yourself, then re-run"
+  dir="$(mktemp -d)"
+  LLMSYS_INFLUX_DL_DIR="$dir"
+  mkdir -m 0700 "$dir/gnupg"
+  key="$LLMSYS_INFLUXDB_APT_KEYRING"
+  if [[ "$mgr" != "apt" || ! -s "$key" ]]; then
+    _influx_fetch_key "$dir"
+    key="$dir/key.gpg"
+  fi
+  for f in $files; do
+    log "downloading $LLMSYS_INFLUXDB_DL_BASE/$f"
+    if ! curl -fsSL --retry 3 -o "$dir/$f" "$LLMSYS_INFLUXDB_DL_BASE/$f" \
+        || ! curl -fsSL --retry 3 -o "$dir/$f.asc" "$LLMSYS_INFLUXDB_DL_BASE/$f.asc"; then
+      die "couldn't download $LLMSYS_INFLUXDB_DL_BASE/$f"
+    fi
+    if ! _influx_verify "$dir" "$key" "$f"; then
+      bad="$f doesn't pass InfluxData's signature check (gpg's message is above); not installing it"
+      [[ "$key" != "$dir/key.gpg" ]] || die "$bad"
+      # One more check with the downloaded key when the apt keyring's check fails.
+      log "checking $f again with InfluxData's current signing key"
+      _influx_fetch_key "$dir"
+      key="$dir/key.gpg"
+      _influx_verify "$dir" "$key" "$f" || die "$bad"
+    fi
+    ok "$f signature checked"
+    chmod 0644 "$dir/$f"
+    paths+=("$dir/$f")
+  done
+  chmod 0755 "$dir"
+  if [[ "$mgr" == "dnf" ]]; then
+    $SUDO dnf install -y "${paths[@]}" || die "dnf couldn't install the InfluxDB download files"
+  else
+    apt_get install -y --no-install-recommends "${paths[@]}" || die "apt couldn't install the InfluxDB download files"
+  fi
+  rm -rf "$dir"
+  LLMSYS_INFLUX_DL_DIR=""
+}
+
 # Run `apt-get update` once per install run via the LLMSYS_APT_STAMP file
 # (spans sub-installer processes), or once per process when that's unset.
 : "${LLMSYS_APT_STAMP:=}"
@@ -612,6 +726,11 @@ apt_update_once() {
     return 0
   fi
   apt_update_with_clock_recovery || return $?
+  apt_mark_updated
+}
+
+# Records that apt-get update ran for this install run (see apt_update_once).
+apt_mark_updated() {
   _APT_UPDATED=1
   [[ -n "$LLMSYS_APT_STAMP" ]] && printf 'updated\n' > "$LLMSYS_APT_STAMP" 2>/dev/null || true
 }
