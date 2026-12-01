@@ -4,6 +4,8 @@
 Flask==3.1.3
 psutil==5.9.8
 requests==2.33.0
+# HTTPResponse.shutdown() unblocks a gateway stream read that is still waiting.
+urllib3>=2.3
 # Phase 4 #3 — internal CA + per-agent cert signing for mutual TLS. Floor
 # raised to 47 in #522: pywebpush 2.4 requires it, so pip resolves there anyway.
 cryptography>=47.0.0

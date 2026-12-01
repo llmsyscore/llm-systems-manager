@@ -135,6 +135,15 @@ api_keys = []
 # Upstream read timeout per completion request (generation can take minutes).
 read_timeout_s = 600.0
 
+# Seconds a host that just failed goes to the back of the line (0 = off).
+cooldown_s = 30.0
+
+# Longest gap (s) between stream chunks once an answer has started.
+stall_timeout_s = 60.0
+
+# External API: seconds to wait for the first token before trying the next host.
+first_token_timeout_s = 120.0
+
 # Include the X-Proxied-To response header (agent short-id + hostname).
 # Set false to hide backend topology from gateway clients.
 expose_proxied_to = true

@@ -187,10 +187,10 @@ def test_complete_stream_fails_over_to_the_next_host_on_a_first_token_timeout(mo
             return _Slow(200, lines=[], ctype="text/event-stream")
         return _Resp(200, lines=['data: {"choices":[{"delta":{"content":"ok"}}]}', "data: [DONE]"], ctype="text/event-stream")
     monkeypatch.setattr(gateway, "_dial_stream", dial)
-    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}, {"agent_id": "a3", "hostname": "h3"}])
+    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p, **kw: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}, {"agent_id": "a3", "hostname": "h3"}])
     chunks = list(gateway.complete_stream({"model": "m", "messages": []}, label="tower", read_timeout=5))
     assert seen == ["a1", "a2", "a3"] and chunks[0]["choices"][0]["delta"]["content"] == "ok"
-    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}])
+    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p, **kw: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}])
     with pytest.raises(gateway.GatewayError) as ei:
         list(gateway.complete_stream({"model": "m", "messages": []}, label="tower", read_timeout=5))
     assert ei.value.err_type == "timeout" and ei.value.status == 504
@@ -208,7 +208,7 @@ def test_complete_stream_treats_a_400_after_an_earlier_timeout_as_failover(monke
             return gateway._TIMED_OUT
         return _Closeable(400, {"error": {"message": "bad"}})
     monkeypatch.setattr(gateway, "_dial_stream", dial)
-    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}])
+    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p, **kw: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}])
     with pytest.raises(gateway.GatewayError) as ei:
         list(gateway.complete_stream({"model": "m", "messages": []}, label="tower", read_timeout=5))
     assert ei.value.err_type == "timeout" and ei.value.status == 504
@@ -221,7 +221,7 @@ def test_complete_stream_raises_immediately_on_400_with_no_prior_timeout(monkeyp
         seen.append(agent["agent_id"])
         return _Resp(400, {"error": {"message": "bad"}})
     monkeypatch.setattr(gateway, "_dial_stream", dial)
-    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}])
+    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p, **kw: [{"agent_id": "a1", "hostname": "h1"}, {"agent_id": "a2", "hostname": "h2"}])
     with pytest.raises(gateway.GatewayError) as ei:
         list(gateway.complete_stream({"model": "m", "messages": []}, label="tower"))
     assert ei.value.status == 400 and seen == ["a1"]
@@ -246,7 +246,7 @@ def test_debug_trace_logs_a_skipped_candidate_on_failover(monkeypatch, caplog):
             return None
         return _Resp(200, lines=_sse_lines(), ctype="text/event-stream")
     monkeypatch.setattr(gateway, "_dial_stream", dial)
-    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p: [{"agent_id": "a1", "hostname": "h1"},
+    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p, **kw: [{"agent_id": "a1", "hostname": "h1"},
                                                                  {"agent_id": "a2", "hostname": "h2"}])
     list(gateway.complete_stream({"model": "m", "messages": []}, label="tower"))
     blob = "\n".join(r.getMessage() for r in caplog.records if r.name == "llm-systems-manager.gateway")

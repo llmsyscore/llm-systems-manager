@@ -1,15 +1,18 @@
 """OpenAI-compatible inference gateway (#214, vllm #125, multi-pool #493).
 /v1/models merges every gateway provider's pool; /v1/chat|completions resolve
 the owning provider per model (pin > model index > llama), then route within
-it: pin > ?agent= picker > pool RR > default. Completion responses for
-_USAGE_COUNTED_PROVIDERS also feed gateway_usage token counters (#496); the
-stream usage probe (#649, #1069) applies to every provider."""
+it: pin > ?agent= picker > least busy > pool RR > default. Completion
+responses for _USAGE_COUNTED_PROVIDERS also feed gateway_usage token counters
+(#496); the stream usage probe (#649, #1069) applies to every provider."""
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import queue
 import threading
 import time
+from collections import OrderedDict
 from typing import Callable
 
 import requests
@@ -83,6 +86,121 @@ def _read_timeout_s() -> float:
     return float(getattr(_gw_cfg(), "read_timeout_s", 600.0) or 600.0)
 
 
+def _cooldown_s() -> float:
+    return float(getattr(_gw_cfg(), "cooldown_s", 30.0))
+
+
+def _stall_timeout_s() -> float:
+    return float(getattr(_gw_cfg(), "stall_timeout_s", 60.0) or 60.0)
+
+
+def _first_token_timeout_s() -> float:
+    return float(getattr(_gw_cfg(), "first_token_timeout_s", 120.0) or 120.0)
+
+
+# agent_id -> time.monotonic() until which a failed host is routed last (#1487).
+_cooldown: "dict[str, float]" = {}
+_cooldown_lock = threading.Lock()
+
+
+def _note_failed(aid) -> None:
+    """Puts a host that just failed at the back of the line for cooldown_s;
+    drops expired entries of other hosts."""
+    secs = _cooldown_s()
+    if not aid or secs <= 0:
+        return
+    with _cooldown_lock:
+        now = time.monotonic()
+        for k in [k for k, until in _cooldown.items() if until <= now]:
+            del _cooldown[k]
+        _cooldown[aid] = now + secs
+
+
+def _note_ok(aid) -> None:
+    """Ends a host's cooldown after a successful answer."""
+    if aid:
+        with _cooldown_lock:
+            _cooldown.pop(aid, None)
+
+
+def _cooling(aid) -> bool:
+    """True while a host's cooldown runs; drops an expired entry."""
+    if not aid:
+        return False
+    with _cooldown_lock:
+        until = _cooldown.get(aid)
+        if until is None:
+            return False
+        if time.monotonic() < until:
+            return True
+        _cooldown.pop(aid, None)
+        return False
+
+
+_AFFINITY_TTL_S = 30 * 60
+_AFFINITY_MAX = 2048
+# (provider, model_id, conversation key) -> (agent_id, time.monotonic()) of the last serve (#1489).
+_affinity: "OrderedDict[tuple, tuple]" = OrderedDict()
+_affinity_lock = threading.Lock()
+
+
+def _affinity_key(body, label="") -> "str | None":
+    """Hash of the caller label plus a chat body's messages up to and including the first
+    user message; None without one or when the messages are not JSON-serialisable."""
+    msgs = body.get("messages") if isinstance(body, dict) else None
+    if not isinstance(msgs, list):
+        return None
+    for i, m in enumerate(msgs):
+        if isinstance(m, dict) and m.get("role") == "user":
+            try:
+                blob = json.dumps([label or "", msgs[:i + 1]], sort_keys=True, ensure_ascii=False)
+            except (TypeError, ValueError):
+                return None
+            return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    return None
+
+
+class _AffinityKey:
+    """Conversation key computed on the first call; `value` stays None until then."""
+    __slots__ = ("_body", "_label", "_done", "value")
+
+    def __init__(self, body, label=""):
+        self._body, self._label, self._done, self.value = body, label, False, None
+
+    def __call__(self) -> "str | None":
+        if not self._done:
+            self._done = True
+            self.value = _affinity_key(self._body, self._label)
+        return self.value
+
+
+def _affinity_note(provider, model_id, affinity, aid) -> None:
+    """Remembers the host that served a conversation when its key was computed;
+    evicts the oldest past _AFFINITY_MAX."""
+    key = getattr(affinity, "value", None)
+    if not key or not aid:
+        return
+    with _affinity_lock:
+        _affinity[(provider, model_id, key)] = (aid, time.monotonic())
+        _affinity.move_to_end((provider, model_id, key))
+        while len(_affinity) > _AFFINITY_MAX:
+            _affinity.popitem(last=False)
+
+
+def _affinity_get(provider, model_id, key) -> "str | None":
+    """Host remembered for a conversation within _AFFINITY_TTL_S; drops an expired entry."""
+    if not key:
+        return None
+    with _affinity_lock:
+        hit = _affinity.get((provider, model_id, key))
+        if hit is None:
+            return None
+        if time.monotonic() - hit[1] > _AFFINITY_TTL_S:
+            _affinity.pop((provider, model_id, key), None)
+            return None
+        return hit[0]
+
+
 def _oai_error(message: str, status: int, err_type: str = "unavailable") -> Response:
     body = {"error": {"message": message, "type": err_type, "code": status}}
     return Response(json.dumps(body), status=status, mimetype="application/json")
@@ -106,10 +224,11 @@ def _proxied_to_header(agent: dict) -> dict:
     return {}
 
 
-def _candidates(model_id, agent_id, provider="llama", advance_rr=True) -> list:
-    """Ordered failover list: pin/picker primary first, then live agents
-    serving model_id per the index, then other live, then non-live.
-    advance_rr=False resolves pin/picker but never advances pool RR (#625, #652)."""
+def _candidates(model_id, agent_id, provider="llama", advance_rr=True, affinity=None) -> list:
+    """Failover list: pin/picker (unless cooling), live hosts serving model_id, other live, non-live.
+    With advance_rr, cooling hosts go last within their group, then least busy (RR breaks ties),
+    and the conversation's host (affinity() -> key) follows the pin/picker when healthy and no
+    busier; advance_rr=False resolves pin/picker but never advances pool RR (#625, #652)."""
     ordered, seen = [], set()
 
     def _add(agent):
@@ -152,15 +271,55 @@ def _candidates(model_id, agent_id, provider="llama", advance_rr=True) -> list:
     live, rest = [], []
     for a in ordered:
         (live if agent_registry.agent_liveness(a) == "live" else rest).append(a)
-    if model_id:
-        srv = _serving_agent_ids(provider, model_id)
-        if srv:
-            # A pin or explicit ?agent= primary keeps first place; only the
-            # RR/default remainder is reordered by the serving index.
-            explicit = _explicit_primary_id(primary, agent_id, provider, model_id)
-            live.sort(key=lambda a: (a.get("agent_id") != explicit,
-                                     a.get("agent_id") not in srv))
+    srv = _serving_agent_ids(provider, model_id) if model_id else set()
+    explicit = (_explicit_primary_id(primary, agent_id, provider, model_id)
+                if primary else None)
+    # Stable sort: non-cooling explicit primary, serving hosts, not cooling, least busy
+    # (cooling and busy on routing calls only, advance_rr=True); ties keep RR order.
+    busy_sort = advance_rr
+    cool = {a.get("agent_id"): _cooling(a.get("agent_id")) for a in live} if busy_sort else {}
+    busy = {a.get("agent_id"): _busy(provider, a) for a in live} if busy_sort else {}
+    live.sort(key=lambda a: (a.get("agent_id") != explicit or cool.get(a.get("agent_id"), False),
+                             bool(srv) and a.get("agent_id") not in srv,
+                             cool.get(a.get("agent_id"), False),
+                             busy.get(a.get("agent_id"), 0)))
+    if busy_sort and affinity and len(live) > 1:
+        _promote_affinity(live, _affinity_get(provider, model_id, affinity()),
+                          explicit, srv, cool, busy)
     return live + rest
+
+
+def _promote_affinity(live, sticky, explicit, srv, cool, busy) -> None:
+    """Moves the remembered host (in place) to right after a non-cooling explicit primary, when it is
+    live, not cooling, serving, and no busier than any other serving non-cooling non-explicit host."""
+    if not sticky or sticky == explicit or cool.get(sticky) or (srv and sticky not in srv):
+        return
+    idx = next((i for i, a in enumerate(live) if a.get("agent_id") == sticky), None)
+    if idx is None:
+        return
+    others = [busy.get(a.get("agent_id"), 0) for a in live
+              if a.get("agent_id") not in (sticky, explicit) and not cool.get(a.get("agent_id"))
+              and (not srv or a.get("agent_id") in srv)]
+    if others and busy.get(sticky, 0) > min(others):
+        return
+    host = live.pop(idx)
+    head = 1 if (live and explicit and live[0].get("agent_id") == explicit
+                 and not cool.get(explicit)) else 0
+    live.insert(head, host)
+
+
+def _busy(provider, agent) -> int:
+    """Requests in progress on a host: max of gateway in-flight and provider-reported busy."""
+    aid = (agent or {}).get("agent_id")
+    n = 0
+    try:
+        n = gateway_usage.inflight(aid) if aid else 0
+        wrap = provider_state.STORE.get(provider, aid) or {}
+        sample = wrap.get("sample") if isinstance(wrap.get("sample"), dict) else {}
+        return max(n, _host_busy(provider, sample))
+    except Exception as e:
+        log.debug("gateway: busy lookup failed for %s: %s", (aid or "")[:8], type(e).__name__)
+        return n
 
 
 def _explicit_primary_id(primary, agent_id, provider, model_id) -> "str | None":
@@ -211,6 +370,174 @@ def _dial_stream(agent: dict, path: str, body: dict, read_timeout: "float | None
     return _TIMED_OUT if timed_out else None
 
 
+_END = object()  # _Drain: the upstream ended cleanly
+
+
+class _Drain:
+    """Reads source() on a daemon thread into a bounded queue, then _END or the exception
+    that ended it; get() returns None when nothing came within its timeout."""
+
+    def __init__(self, source, upstream, what: str):
+        self._q: "queue.Queue" = queue.Queue(maxsize=64)
+        self._stop, self._done = threading.Event(), threading.Event()
+        self._closing = threading.Lock()
+        self._upstream, self._what = upstream, what
+        threading.Thread(target=self._run, args=(source,), name="gw-drain", daemon=True).start()
+
+    def _put(self, item) -> None:
+        while not self._stop.is_set():
+            try:
+                self._q.put(item, timeout=1.0)
+                return
+            except queue.Full:
+                continue
+
+    def _run(self, source) -> None:
+        end = _END
+        try:
+            for chunk in source():
+                if self._stop.is_set():
+                    break
+                if chunk != b"" and chunk != "":
+                    self._put(chunk)
+        except Exception as e:
+            if not self._stop.is_set():
+                end = e
+                log.debug("gateway %s read ended: %s", self._what, type(e).__name__)
+        finally:
+            self._done.set()
+            self._put(end)
+
+    def get(self, timeout: float):
+        try:
+            return self._q.get(timeout=max(0.0, timeout))
+        except queue.Empty:
+            return None
+
+    def close(self) -> None:
+        """Stops the thread, unblocks a read still in progress, and closes the upstream; runs once."""
+        if not self._closing.acquire(blocking=False):
+            return
+        self._stop.set()
+        if not self._done.is_set():
+            shutdown = getattr(getattr(self._upstream, "raw", None), "shutdown", None)
+            if callable(shutdown):
+                try:
+                    shutdown()
+                except Exception as e:
+                    log.debug("gateway %s read shutdown failed: %s", self._what, type(e).__name__)
+        try:
+            self._upstream.close()
+        except Exception as e:
+            log.debug("gateway %s close failed: %s", self._what, type(e).__name__)
+
+
+_ANSWER_DELTA_KEYS = ("content", "reasoning_content", "reasoning", "tool_calls")
+_FIRST_LINE_MAX = 1 << 20
+
+
+def _starts_answer(obj) -> bool:
+    """False only for a chunk whose choices carry no content, reasoning, tool call, text or
+    finish_reason (a role-only delta); errors, usage-only and other shapes count."""
+    if not isinstance(obj, dict) or "error" in obj:
+        return True
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return True
+    for c in choices:
+        if not isinstance(c, dict) or c.get("finish_reason") or c.get("text"):
+            return True
+        delta = c.get("delta")
+        if isinstance(delta, dict):
+            if any(delta.get(k) for k in _ANSWER_DELTA_KEYS):
+                return True
+        elif "text" not in c:
+            return True
+    return False
+
+
+def _line_starts_answer(line: bytes) -> bool:
+    """True for a `data:` line whose payload starts the answer; non-JSON payloads count."""
+    if not line.startswith(b"data:"):
+        return False
+    try:
+        return _starts_answer(json.loads(line[5:].strip()))
+    except ValueError:
+        return True
+
+
+def _await_first_data(drain: _Drain, timeout: float) -> "tuple[list, str]":
+    """Reads the drain until a complete `data:` line starts the answer, the upstream ends or
+    fails, or timeout passes; returns (chunks read, "data" | "end" | "dropped" | "timeout")."""
+    head: list = []
+    line = b""
+    deadline = time.monotonic() + timeout
+    while True:
+        item = drain.get(deadline - time.monotonic())
+        if item is None:
+            return head, "timeout"
+        if item is _END:
+            return head, "end"
+        if isinstance(item, BaseException):
+            return head, "dropped"
+        head.append(item)
+        parts = (line + item).split(b"\n")
+        line = parts.pop()
+        if any(_line_starts_answer(p.rstrip(b"\r")) for p in parts) or len(line) > _FIRST_LINE_MAX:
+            return head, "data"
+
+
+def _cut_event(message: str, tail: bytes) -> bytes:
+    """OpenAI-style error event, after a line break when the relayed bytes ended mid-event."""
+    sep = b"" if (not tail or tail.endswith(b"\n\n")) else (b"\n" if tail.endswith(b"\n") else b"\n\n")
+    ev = {"error": {"message": message, "type": "upstream", "code": 502}}
+    return sep + b"data: " + json.dumps(ev).encode() + b"\n\n"
+
+
+def _relay(drain: _Drain, head: list, host: str):
+    """Yields head, then upstream chunks with a keepalive comment on idle (between lines only) until
+    the upstream ends; a stall, a read failure or the lifetime cap ends it with one error event."""
+    stall = _stall_timeout_s()
+    keepalive = proxies._STREAM_KEEPALIVE_S
+    deadline = time.monotonic() + proxies._STREAM_OP_MAX_LIFETIME_S
+    tail = b""
+    try:
+        for chunk in head:
+            tail = (tail + chunk)[-2:]
+            yield chunk
+        last = time.monotonic()
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                cut = "stream lifetime exceeded"
+            else:
+                item = drain.get(min(keepalive, last + stall - now, deadline - now))
+                if item is None:
+                    if time.monotonic() >= deadline:
+                        continue
+                    if time.monotonic() - last < stall:
+                        if tail == b"\n\n":
+                            yield b": ka\n\n"
+                            tail = b"\n\n"
+                        continue
+                    cut = "upstream stalled"
+                elif item is _END:
+                    return
+                elif isinstance(item, BaseException):
+                    cut = "upstream dropped"
+                else:
+                    last = time.monotonic()
+                    tail = (tail + item)[-2:]
+                    yield item
+                    continue
+            log.info("gateway stream from %s ended: %s", host, cut)
+            gateway_usage.record_error()
+            yield _cut_event(cut, tail)
+            return
+    finally:
+        drain.close()
+
+
 def _with_usage_probe(body: dict) -> "tuple[dict, bool]":
     """Copy with stream_options.include_usage when the client sent none."""
     if "stream_options" in body:
@@ -250,13 +577,14 @@ def complete_json(body: dict, *, label: str, provider=None) -> dict:
     """In-process non-streaming completion with pool failover; usage under `label`."""
     model_id, provider = _resolve(body, provider)
     path = _AGENT_PATHS[provider]["chat/completions"]
+    akey = _AffinityKey(body, label)
     client = gateway_usage.client_begin(label, "", model=model_id)
     errors: list = []
     timed_out = False
     t0 = time.perf_counter()
     _dbg = log.isEnabledFor(logging.DEBUG)
     try:
-        cands = _candidates(model_id, None, provider)
+        cands = _candidates(model_id, None, provider, affinity=akey)
         if cands:
             forecast_wiring.count_gateway(model_id, "requests")
         if _dbg:
@@ -270,6 +598,7 @@ def complete_json(body: dict, *, label: str, provider=None) -> dict:
             finally:
                 gateway_usage.end(aid)
             if r is None:
+                _note_failed(aid)
                 hit_timeout = bool(getattr(err, "timed_out", False))
                 timed_out |= hit_timeout
                 forecast_wiring.count_gateway(model_id, "timeouts" if hit_timeout else "failovers")
@@ -280,6 +609,8 @@ def complete_json(body: dict, *, label: str, provider=None) -> dict:
                 continue
             if r.status_code in _FAILOVER_STATUSES or (timed_out and r.status_code >= 400):
                 # An earlier timeout keeps failover alive past a sibling's 4xx.
+                if r.status_code in _FAILOVER_STATUSES:
+                    _note_failed(aid)
                 forecast_wiring.count_gateway(model_id, "failovers")
                 errors.append(f"{_label(agent)}: {r.status_code}")
                 if _dbg:
@@ -292,6 +623,8 @@ def complete_json(body: dict, *, label: str, provider=None) -> dict:
                     log.debug("gateway completion failed label=%s reason=upstream %d errors=%s",
                               label, r.status_code, "; ".join(errors) or "-")
                 raise GatewayError(f"upstream {r.status_code}", r.status_code, "upstream")
+            _note_ok(aid)
+            _affinity_note(provider, model_id, akey, aid)
             if _dbg:
                 log.debug("gateway serving host=%s status=%d", _label(agent), r.status_code)
             u = gateway_usage.completion_usage_from_json_bytes(r.content)
@@ -317,16 +650,31 @@ def complete_json(body: dict, *, label: str, provider=None) -> dict:
         gateway_usage.client_end(client)
 
 
-def _stream_lines(upstream, waiting_first):
-    """iter_lines with read failures mapped to GatewayError: timeout before the first chunk, dropped after."""
+def _stream_lines(upstream, waiting_first, first_wait_s=None):
+    """iter_lines read on a drain thread, failures mapped to GatewayError: timeout before the first
+    token (read error or no line within first_wait_s); dropped, or stalled past stall_timeout_s, after it."""
+    drain = _Drain(lambda: upstream.iter_lines(decode_unicode=True), upstream, "in-process stream")
+    first_wait, stall = (first_wait_s or _read_timeout_s()), _stall_timeout_s()
     try:
-        yield from upstream.iter_lines(decode_unicode=True)
-    except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-        if not waiting_first():
-            gateway_usage.record_error()
-        if waiting_first():
-            raise GatewayError("upstream timeout", 504, "timeout") from e
-        raise GatewayError("upstream dropped", 502, "upstream") from e
+        while True:
+            item = drain.get(first_wait if waiting_first() else stall)
+            if item is _END:
+                return
+            if item is None:
+                if waiting_first():
+                    raise GatewayError("upstream timeout", 504, "timeout")
+                gateway_usage.record_error()
+                raise GatewayError("upstream stalled", 502, "upstream")
+            if isinstance(item, requests.exceptions.RequestException):
+                if waiting_first():
+                    raise GatewayError("upstream timeout", 504, "timeout") from item
+                gateway_usage.record_error()
+                raise GatewayError("upstream dropped", 502, "upstream") from item
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+    finally:
+        drain.close()
 
 
 def _oai_usage(chunk: dict) -> "tuple[int, int] | None":
@@ -346,14 +694,16 @@ def _native_last(event: dict) -> bool:
 
 
 def complete_stream(body: dict, *, label: str, provider=None, read_timeout: "float | None" = None):
-    """In-process streaming completion; yields parsed `data:` chunks until [DONE].
-    read_timeout bounds the wait for each upstream read; a miss raises GatewayError(timeout)."""
+    """In-process streaming completion; yields parsed `data:` chunks until [DONE]. read_timeout bounds
+    each wait until the first token, stall_timeout_s each gap after it; a miss raises GatewayError."""
     model_id, provider = _resolve(body, provider)
+    akey = _AffinityKey(body, label)
     stream_body = {**body, "stream": True}
     if bool(getattr(_gw_cfg(), "usage_probe", True)):
         stream_body, _ = _with_usage_probe(stream_body)
     yield from _stream_chunks(model_id, provider, _AGENT_PATHS[provider]["chat/completions"], stream_body,
-                              label=label, read_timeout=read_timeout, usage_of=_oai_usage, last=lambda c: False)
+                              label=label, read_timeout=read_timeout, usage_of=_oai_usage, last=lambda c: False,
+                              affinity=akey)
 
 
 def native_chat_stream(body: dict, *, label: str, read_timeout: "float | None" = None):
@@ -364,7 +714,8 @@ def native_chat_stream(body: dict, *, label: str, read_timeout: "float | None" =
 
 
 def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, label: str, read_timeout,
-                   usage_of: Callable[[dict], "tuple[int, int] | None"], last: Callable[[dict], bool]):
+                   usage_of: Callable[[dict], "tuple[int, int] | None"], last: Callable[[dict], bool],
+                   affinity=None):
     """Failover loop shared by the streaming completions: dials each candidate agent in turn and yields
     every parsed `data:` object until [DONE] or `last` says the stream is over."""
     counted = provider in _USAGE_COUNTED_PROVIDERS
@@ -376,7 +727,7 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
     finish = "-"
     _dbg = log.isEnabledFor(logging.DEBUG)
     try:
-        cands = _candidates(model_id, None, provider)
+        cands = _candidates(model_id, None, provider, affinity=affinity)
         if cands:
             forecast_wiring.count_gateway(model_id, "requests")
         if _dbg:
@@ -385,6 +736,7 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
         for agent in cands:
             upstream = _dial_stream(agent, path, stream_body, read_timeout)
             if upstream is None or upstream is _TIMED_OUT:
+                _note_failed(agent.get("agent_id"))
                 timed_out |= upstream is _TIMED_OUT
                 forecast_wiring.count_gateway(model_id, "timeouts" if upstream is _TIMED_OUT else "failovers")
                 reason = "timeout" if upstream is _TIMED_OUT else "unreachable"
@@ -394,6 +746,7 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
                 continue
             if upstream.status_code in _FAILOVER_STATUSES:
                 upstream.close()
+                _note_failed(agent.get("agent_id"))
                 forecast_wiring.count_gateway(model_id, "failovers")
                 errors.append(f"{_label(agent)}: {upstream.status_code}")
                 if _dbg:
@@ -421,9 +774,10 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
             gateway_usage.begin(aid)
             if _dbg:
                 log.debug("gateway serving host=%s status=%d", _label(agent), upstream.status_code)
-            first = True
+            first = True  # nothing yielded yet
+            started = False  # first token seen
             try:
-                for line in _stream_lines(upstream, lambda: first):
+                for line in _stream_lines(upstream, lambda: not started, read_timeout):
                     if not line or not line.startswith("data: "):
                         continue
                     data = line[6:].strip()
@@ -433,8 +787,11 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
                         chunk = json.loads(data)
                     except ValueError:
                         continue
-                    if first:
-                        first = False
+                    first = False
+                    if not started and _starts_answer(chunk):
+                        started = True
+                        _note_ok(aid)
+                        _affinity_note(provider, model_id, affinity, aid)
                         ms = (time.perf_counter() - t0) * 1000.0
                         gateway_usage.record_latency(ms)
                         if _dbg:
@@ -457,9 +814,15 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
                 return
             except GatewayError as e:
                 # A first-token timeout on this host tries the next one; a drop mid-answer does not.
-                if e.err_type != "timeout" or not first:
+                if e.err_type != "timeout":
+                    raise
+                if not first:
+                    # Timed out after a role-only chunk went to the caller: no failover.
+                    _note_failed(aid)
+                    gateway_usage.record_error()
                     raise
                 timed_out = True
+                _note_failed(aid)
                 forecast_wiring.count_gateway(model_id, "timeouts")
                 errors.append(f"{_label(agent)}: timeout")
                 if _dbg:
@@ -496,24 +859,30 @@ def _handle_completion(sub: str, provider=None) -> Response:
     if wants_stream and bool(getattr(_gw_cfg(), "usage_probe", True)):
         stream_body, injected = _with_usage_probe(body)
     label = _client_identity()[0]
+    akey = _AffinityKey(body, label) if sub == "chat/completions" else None
     # key labels are logged as a kind only
     caller = "session" if label == GATEWAY_SESSION_LABEL else "api-key"
     client = gateway_usage.client_begin(*_client_identity(), model=model_id)
     t0 = time.perf_counter()
     stream_owns_client = False
+    timeouts = 0
     _dbg = log.isEnabledFor(logging.DEBUG)
     try:
-        cands = _candidates(model_id, agent_id, provider)
+        cands = _candidates(model_id, agent_id, provider, affinity=akey)
         if cands:
             forecast_wiring.count_gateway(model_id, "requests")
         if _dbg:
             log.debug("gateway completion caller=%s model=%s provider=%s stream=%s candidates=%d",
                       caller, model_id or "-", provider, wants_stream, len(cands))
-        for agent in cands:
+        for i, agent in enumerate(cands):
             if wants_stream:
                 resp = _stream_from(agent, path, stream_body, errors, provider,
                                     injected=injected, client=client, t0=t0, label=caller,
-                                    model_id=model_id)
+                                    model_id=model_id, affinity=akey, last=i == len(cands) - 1)
+                if resp is _TIMED_OUT:
+                    timeouts += 1
+                    forecast_wiring.count_gateway(model_id, "timeouts")
+                    continue
                 if resp is not None:
                     stream_owns_client = getattr(resp, "gw_client_owned", False)
                     return resp
@@ -526,12 +895,14 @@ def _handle_completion(sub: str, provider=None) -> Response:
             finally:
                 gateway_usage.end(aid)
             if r is None:
+                _note_failed(aid)
                 forecast_wiring.count_gateway(model_id, "failovers")
                 errors.append(f"{_label(agent)}: {err}")
                 if _dbg:
                     log.debug("gateway candidate skipped host=%s reason=unreachable", _label(agent))
                 continue
             if r.status_code in _FAILOVER_STATUSES:
+                _note_failed(aid)
                 forecast_wiring.count_gateway(model_id, "failovers")
                 errors.append(f"{_label(agent)}: {r.status_code}")
                 if _dbg:
@@ -542,6 +913,8 @@ def _handle_completion(sub: str, provider=None) -> Response:
                 log.debug("gateway serving host=%s status=%d", _label(agent), r.status_code)
             u = None
             if 200 <= r.status_code < 300:
+                _note_ok(aid)
+                _affinity_note(provider, model_id, akey, aid)
                 u = gateway_usage.completion_usage_from_json_bytes(r.content)
                 if u:
                     gateway_usage.client_record(client, *u)
@@ -571,6 +944,8 @@ def _handle_completion(sub: str, provider=None) -> Response:
             return _oai_error(
                 f"no {provider} backend registered — register an agent or set a "
                 f"default/pool", 404, "no_backend")
+        if timeouts and timeouts == len(errors):
+            return _oai_error("upstream timeout", 504, "timeout")
         return _oai_error(f"no {provider} backend available", 503)
     finally:
         if not stream_owns_client:
@@ -579,28 +954,34 @@ def _handle_completion(sub: str, provider=None) -> Response:
 
 def _stream_from(agent: dict, path: str, body: dict, errors: list,
                  provider: str = "llama", injected: bool = False,
-                 client=None, t0=None, label: str = "-", model_id=None):
-    """One streaming attempt; None means try the next candidate."""
+                 client=None, t0=None, label: str = "-", model_id=None, affinity=None, last=False):
+    """One streaming attempt; None means try the next candidate, _TIMED_OUT the same after no first
+    token within first_token_timeout_s (read_timeout_s for the last candidate)."""
     _dbg = log.isEnabledFor(logging.DEBUG)
     upstream = _dial_stream(agent, path, body)
     if upstream is None:
+        _note_failed(agent.get("agent_id"))
         errors.append(f"{_label(agent)}: unreachable")
         if _dbg:
             log.debug("gateway candidate skipped host=%s reason=unreachable", _label(agent))
         return None
     if upstream.status_code in _FAILOVER_STATUSES:
         upstream.close()
+        _note_failed(agent.get("agent_id"))
         errors.append(f"{_label(agent)}: {upstream.status_code}")
         if _dbg:
             log.debug("gateway candidate skipped host=%s reason=status %d", _label(agent), upstream.status_code)
         return None
-    # Headers are in hand: this is the client's first byte.
-    if t0 is not None:
-        gateway_usage.record_latency((time.perf_counter() - t0) * 1000.0)
-        if _dbg:
-            log.debug("gateway first_token_ms=%d host=%s", int((time.perf_counter() - t0) * 1000), _label(agent))
+
+    def _first_byte():
+        if t0 is not None:
+            gateway_usage.record_latency((time.perf_counter() - t0) * 1000.0)
+            if _dbg:
+                log.debug("gateway first_token_ms=%d host=%s", int((time.perf_counter() - t0) * 1000), _label(agent))
+
     ctype = (upstream.headers.get("content-type") or "").lower()
     if "text/event-stream" not in ctype:
+        _first_byte()
         # Upstream answered non-stream (e.g. 400 validation error): relay as-is.
         content, status = upstream.content, upstream.status_code
         upstream.close()
@@ -611,6 +992,9 @@ def _stream_from(agent: dict, path: str, body: dict, errors: list,
                         _label(agent))
         if status >= 400:
             gateway_usage.record_error()
+        elif 200 <= status < 300:
+            _note_ok(agent.get("agent_id"))
+            _affinity_note(provider, model_id, affinity, agent.get("agent_id"))
         return Response(content, status=status,
                         mimetype=proxies.agent_reply_ctype(ctype))
     if not stream_pool.POOL.try_acquire():
@@ -621,13 +1005,28 @@ def _stream_from(agent: dict, path: str, body: dict, errors: list,
         resp = _oai_error("manager at stream capacity; retry shortly", 503)
         resp.headers["Retry-After"] = str(_POOL_RETRY_AFTER_S)
         return resp
-    if _dbg:
-        log.debug("gateway serving host=%s status=%d", _label(agent), upstream.status_code)
     handed_off = False
+    drain = None
     tally = {"p": "-", "g": "-"}
+    gw_aid = agent.get("agent_id")
+    # The host is in flight from the first-token wait until the response closes.
+    gateway_usage.begin(gw_aid)
     try:
-        pumped = proxies.thread_pumped(
-            upstream, path, max_lifetime_s=proxies._STREAM_OP_MAX_LIFETIME_S)
+        drain = _Drain(lambda: upstream.iter_content(chunk_size=None), upstream, path)
+        head, got = _await_first_data(drain, _read_timeout_s() if last else _first_token_timeout_s())
+        if got != "data":
+            # A clean end before any data counts as dropped.
+            got = "timeout" if got == "timeout" else "dropped"
+            _note_failed(gw_aid)
+            errors.append(f"{_label(agent)}: {got}")
+            if _dbg:
+                log.debug("gateway candidate skipped host=%s reason=%s", _label(agent), got)
+            return _TIMED_OUT if got == "timeout" else None
+        # The first data is in hand: this is the client's first byte.
+        _first_byte()
+        if _dbg:
+            log.debug("gateway serving host=%s status=%d", _label(agent), upstream.status_code)
+        pumped = _relay(drain, head, _label(agent))
         aid = agent.get("agent_id")
         counted = provider in _USAGE_COUNTED_PROVIDERS
 
@@ -646,9 +1045,9 @@ def _stream_from(agent: dict, path: str, body: dict, errors: list,
             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no",
                      **_proxied_to_header(agent)})
         resp.call_on_close(stream_pool.POOL.release)
+        resp.call_on_close(drain.close)
         # Same lifecycle as the stream slot: a streamed request is in flight
         # until the response closes, not until this function returns.
-        gw_aid = agent.get("agent_id")
         resp.call_on_close(lambda a=gw_aid: gateway_usage.end(a))
         # The client slot follows the same lifecycle; the caller stops
         # closing it once gw_client_owned is set.
@@ -659,16 +1058,16 @@ def _stream_from(agent: dict, path: str, body: dict, errors: list,
                 "finish=%s", label, _label(agent),
                 int((time.perf_counter() - (t0 or time.perf_counter())) * 1000), tally["p"], tally["g"], "-"))
         resp.gw_client_owned = True
-        # Increment last: nothing below can raise, so the pair can't leak if
-        # the response ends up discarded instead of returned.
-        gateway_usage.begin(gw_aid)
         handed_off = True
+        _note_ok(gw_aid)
+        _affinity_note(provider, model_id, affinity, gw_aid)
         return resp
     finally:
-        # Construction can raise after the slot is taken; release + close here.
+        # Failover or a construction error after the slot is taken: release, close and end here.
         if not handed_off:
-            upstream.close()
+            (drain.close if drain is not None else upstream.close)()
             stream_pool.POOL.release()
+            gateway_usage.end(gw_aid)
 
 
 def _entry_resident(m) -> bool:

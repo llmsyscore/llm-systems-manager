@@ -180,7 +180,7 @@ def test_completion_routes_to_owning_provider(monkeypatch):
                         _refresh_landing({"s1": "lms"}))
     seen_providers, seen_paths = [], []
 
-    def fake_candidates(m, a, p="llama"):
+    def fake_candidates(m, a, p="llama", **kw):
         seen_providers.append(p)
         return [{"agent_id": "a" * 32, "hostname": "h1", "token": "t"}]
 
@@ -202,7 +202,7 @@ def test_completion_unknown_model_falls_back_to_llama(monkeypatch):
     monkeypatch.setattr(gateway, "_refresh_model_index", lambda: {})
     seen = []
 
-    def fake_candidates(m, a, p="llama"):
+    def fake_candidates(m, a, p="llama", **kw):
         seen.append(p)
         return [{"agent_id": "a" * 32, "hostname": "h1", "token": "t"}]
 
@@ -220,7 +220,7 @@ def test_completion_pin_selects_provider(monkeypatch):
         lambda p, m: {"agent_id": "x"} if (p, m) == ("lms", "pinned-model") else None)
     seen = []
 
-    def fake_candidates(m, a, p="llama"):
+    def fake_candidates(m, a, p="llama", **kw):
         seen.append(p)
         return [{"agent_id": "a" * 32, "hostname": "h1", "token": "t"}]
 
