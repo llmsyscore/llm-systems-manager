@@ -94,6 +94,9 @@ class ManagerGateway(BaseModel):
     enabled: bool = True
     api_keys: list[str] = Field(default_factory=list)
     read_timeout_s: float = 600.0
+    cooldown_s: float = 30.0
+    stall_timeout_s: float = 60.0
+    first_token_timeout_s: float = 120.0
     expose_proxied_to: bool = True
     usage_probe: bool = True
     debug: bool = False

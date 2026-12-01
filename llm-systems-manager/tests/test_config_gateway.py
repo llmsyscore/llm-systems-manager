@@ -17,6 +17,9 @@ def test_gateway_defaults(tmp_path, monkeypatch):
         assert bool(getattr(gw, "enabled", None)) is True
         assert list(getattr(gw, "api_keys", None) or []) == []
         assert float(getattr(gw, "read_timeout_s", 0)) == 600.0
+        assert float(getattr(gw, "cooldown_s", -1)) == 30.0
+        assert float(getattr(gw, "stall_timeout_s", -1)) == 60.0
+        assert float(getattr(gw, "first_token_timeout_s", -1)) == 120.0
     finally:
         sys.modules.pop("config.unified_config", None)
 

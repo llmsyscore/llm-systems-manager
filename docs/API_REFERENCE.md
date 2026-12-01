@@ -653,11 +653,21 @@ Opens an SSH shell session to the vLLM host, mirroring `/api/lms/terminal/create
 An OpenAI-compatible chat/completions gateway that fans requests out to whichever backend provider (llama.cpp, LM Studio, or vLLM) is serving the requested model. Requests authenticate either with a bearer token from `[manager.gateway].api_keys`, or with a normal dashboard session cookie.
 
 ### `POST /api/gateway/v1/chat/completions`
-OpenAI-compatible chat completion. The target provider is resolved from the request body's `model` field: a model pin wins first, then the live model index built from each provider's `/models` listing, then a `llama` fallback if the model is unrecognized. Within the resolved provider, the host is picked in the order: model pin, then an explicit `?agent=`, then pool round-robin, then the provider default. A pin therefore overrides an explicit `?agent=`; the gateway logs when that happens. (The dashboard's own proxy routes surface the same condition as an `X-Routing-Override: pin` response header; the gateway does not set it.) Supports `"stream": true` for SSE responses.
+OpenAI-compatible chat completion. The target provider is resolved from the request body's `model` field: a model pin wins first, then the live model index built from each provider's `/models` listing, then a `llama` fallback if the model is unrecognized. Within the resolved provider, the host is picked in the order: model pin, then an explicit `?agent=`, then hosts that have the model loaded, then the least busy host. Later turns of a conversation go back to the host that answered the first turns while it is healthy and no busier than the others. A host that just failed is tried last for `cooldown_s` seconds. Pool round-robin only decides between hosts that are otherwise equal. A pin therefore overrides an explicit `?agent=`; the gateway logs when that happens. (The dashboard's own proxy routes surface the same condition as an `X-Routing-Override: pin` response header; the gateway does not set it.) Supports `"stream": true` for SSE responses.
 
 A miss against a cold or stale model index kicks off a background refresh and waits up to 5 s for it to land before falling back to `llama`; the refresh itself is single-flight, so concurrent completions and `GET /api/gateway/v1/models` calls share one in-flight fan-out rather than each triggering their own.
 
 Successful non-streaming responses carry an `X-Proxied-To: <agent_id prefix>@<hostname>` header identifying which agent actually served the request; streaming responses carry the same header on the initial SSE response.
+
+For a streamed answer, a host that has not sent its first token within `first_token_timeout_s` seconds is skipped and the next host is tried; the last host waits the full `read_timeout_s`. When every host timed out, the answer is `504` with `{"error": {"message": "upstream timeout", "type": "timeout", "code": 504}}`.
+
+If a streamed answer is cut off after it started (the host goes quiet for longer than `stall_timeout_s`, drops the connection, or the stream reaches the manager's lifetime limit), the stream ends with one error event and no `data: [DONE]` after it:
+
+```
+data: {"error": {"message": "upstream stalled", "type": "upstream", "code": 502}}
+```
+
+The message is `upstream stalled`, `upstream dropped` or `stream lifetime exceeded`.
 
 ---
 
