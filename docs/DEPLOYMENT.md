@@ -153,7 +153,7 @@ bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --ref v1.0.0     # p
 bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --source git     # track unreleased main (advanced)
 ```
 
-The same `--ref` / `--source` flags apply to every install mode and to `--update`. The short address serves the same script as `https://raw.githubusercontent.com/llmsyscore/llm-systems-manager/main/tools/installer/install.sh`, which still works.
+The same `--ref` / `--source` flags apply to every install mode and to `--update`. When you install (not update) with `--ref` and a newer release exists, the installer names it and asks whether to install it instead (press Enter for yes, `n` to keep the release you named). Without a terminal it keeps the release you named and prints a warning. The short address serves the same script as `https://raw.githubusercontent.com/llmsyscore/llm-systems-manager/main/tools/installer/install.sh`, which still works.
 
 ### Offline / air-gapped install
 
