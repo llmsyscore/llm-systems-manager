@@ -38,7 +38,7 @@ bash install.sh
 | Option | What it does |
 |---|---|
 | `--mode <1-9>` | Skips the menu and picks the install type |
-| `--ref v3.2.0` | Installs a specific release |
+| `--ref v3.2.0` | Installs a specific release. If a newer release exists, the installer says so and asks whether to install the newest one instead |
 | `--source local` | Installs from a release you downloaded yourself, for machines without GitHub access |
 | `--update` | Updates an installed system |
 | `--uninstall` | Removes the services and files, and asks before removing the service account and InfluxDB data |

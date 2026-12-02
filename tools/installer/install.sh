@@ -53,7 +53,7 @@ unset LLMSYS_UPSTREAM_TMP _upstream_re
 # substantive change to this file. The self-update trampoline only re-execs
 # when the upstream copy carries a STRICTLY GREATER number, so locally-
 # modified scripts (or unpushed commits) are never silently downgraded.
-_INSTALL_SH_REVISION=20261127001
+_INSTALL_SH_REVISION=20261201001
 
 # Fallback bootstrap helpers — used until we source lib-common.sh.
 # TTY-aware colors so OK/WARN/ERR markers stand out in interactive runs and
@@ -106,12 +106,27 @@ _b_assert_clone_owner() {
 # redirect. Non-zero (and no output) when the repo has no releases.
 _b_resolve_latest_release_tag() {
   local slug="${LLMSYS_REPO_SLUG:-llmsyscore/llm-systems-manager}" final=""
-  final="$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  final="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' \
     "https://github.com/$slug/releases/latest" 2>/dev/null)" || return 1
   case "$final" in
     */releases/tag/*) printf '%s\n' "${final##*/releases/tag/}" ;;
     *) return 1 ;;
   esac
+}
+
+# _b_tag_older A B — rc 0 when release tag A (vX.Y.Z) is older than B.
+# Tags that aren't plain dotted numbers never count as older.
+_b_tag_older() {
+  local a="${1#v}" b="${2#v}" i
+  local -a x y
+  [[ "$a" =~ ^[0-9]+(\.[0-9]+)*$ && "$b" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  IFS=. read -r -a x <<< "$a"
+  IFS=. read -r -a y <<< "$b"
+  for i in 0 1 2 3; do
+    if (( 10#${x[i]:-0} < 10#${y[i]:-0} )); then return 0; fi
+    if (( 10#${x[i]:-0} > 10#${y[i]:-0} )); then return 1; fi
+  done
+  return 1
 }
 
 # _b_verify_sha256 SUMS_FILE — check the file(s) it lists, resolved relative
@@ -279,6 +294,9 @@ Options:
   --ref TAG       Install a specific GitHub Release tag (e.g. --ref v1.0.0).
                   Default: the latest release. The tarball's SHA-256 checksum
                   is verified before anything is installed; a mismatch aborts.
+                  If TAG is older than the latest release, the installer
+                  asks whether to install the latest instead; without a
+                  terminal it prints a warning and installs TAG.
   --source SRC    Where the code comes from: 'release' (default — checksum-
                   verified GitHub Release tarball), 'git' (clone of the
                   main branch; the bleeding-edge / development path), or
@@ -625,6 +643,27 @@ if [[ "${LLMSYS_SELF_UPDATE_DONE:-0}" != "1" \
     unset _upstream_tmp _local_rev _upstream_rev
   fi
   unset _self
+fi
+
+# ── Older --ref pin: name the latest release and offer it (install modes only) ─
+# Skipped when a local git checkout will be installed instead of a release.
+if [[ -n "${LLMSYS_RELEASE_TAG:-}" && "$UPDATE" != "1" && "$UNINSTALL" != "1" ]] \
+   && ! [[ -n "${_REPO_ROOT_FROM_THIS:-}" && -e "$_REPO_ROOT_FROM_THIS/.git" \
+           && -f "$_REPO_ROOT_FROM_THIS/tools/installer/lib-common.sh" ]]; then
+  _latest_tag="$(_b_resolve_latest_release_tag)" || _latest_tag=""
+  if [[ -n "$_latest_tag" ]] && _b_tag_older "$LLMSYS_RELEASE_TAG" "$_latest_tag"; then
+    _b_warn "release $LLMSYS_RELEASE_TAG is older than the latest release, $_latest_tag"
+    if [[ -t 0 ]]; then
+      read -rp "  Install the latest ($_latest_tag) instead? [Y/n] " _ans || _ans=n
+      case "$(printf '%s' "${_ans:-y}" | tr '[:upper:]' '[:lower:]')" in
+        y|yes) export LLMSYS_RELEASE_TAG="$_latest_tag"; _b_ok "installing the latest release, $_latest_tag" ;;
+        *) _b_log "installing $LLMSYS_RELEASE_TAG as asked" ;;
+      esac
+    else
+      _b_warn "installing $LLMSYS_RELEASE_TAG as asked (no terminal to ask on)"
+    fi
+  fi
+  unset _latest_tag _ans
 fi
 
 # ── Update short-circuit ───────────────────────────────────────────────────

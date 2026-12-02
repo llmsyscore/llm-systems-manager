@@ -835,7 +835,7 @@ class TestReleaseCheck:
         # the newest release's notes instead of guessing. The body below is
         # the exact table release.yml publishes — see TestReleaseNotesContract.
         notes = (
-            "Install this release:\n\n### Component versions\n\n"
+            "Install the latest release:\n\n### Component versions\n\n"
             "| Component | Version |\n| --- | --- |\n"
             f"| Manager | `{M.__version__}` |\n"
             "| Alarm engine | `v2026.01.01-1` |\n"

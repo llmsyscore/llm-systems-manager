@@ -312,8 +312,8 @@ jobs:
           bash tools/installer/ci-libcommon-skew.sh "$RUNNER_TEMP/lib-common-$TAG.sh"
 
       # install.sh runs as a lone copied file (like a curl'd bootstrap) so the
-      # local-checkout auto-detect can't win; the pinned tag keeps the
-      # download off the rate-limited /releases/latest API.
+      # local-checkout auto-detect can't win; the pinned tag picks the
+      # tarball (the older-pin check only reads /releases/latest).
       - name: Install from the published tarball with THIS install.sh (mode 3)
         run: |
           cp tools/installer/install.sh "$RUNNER_TEMP/install.sh"

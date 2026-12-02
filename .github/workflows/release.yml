@@ -171,13 +171,13 @@ jobs:
         run: |
           ASSET="llm-systems-manager-${TAG}.tar.gz"
           cat > /tmp/release-notes.md <<EOF
-          Install this release:
+          Install the latest release:
 
           \`\`\`bash
-          bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --ref ${TAG}
+          bash <(curl -fsSL https://get.llmsysmanager.com/install.sh)
           \`\`\`
 
-          The installer verifies \`${ASSET}.sha256\` before deploying anything.
+          To install this release (\`${TAG}\`) instead, add \`--ref ${TAG}\`. The installer verifies \`${ASSET}.sha256\` before deploying anything.
 
           ### Component versions
 

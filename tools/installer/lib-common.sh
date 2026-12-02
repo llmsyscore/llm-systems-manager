@@ -818,7 +818,7 @@ clone_repo() {
 # redirect. Non-zero (and no output) when the repo has no releases.
 resolve_latest_release_tag() {
   local slug="${LLMSYS_REPO_SLUG:-llmsyscore/llm-systems-manager}" final=""
-  final="$(curl -fsSL -o /dev/null -w '%{url_effective}' \
+  final="$(curl -fsSL --connect-timeout 10 --max-time 20 -o /dev/null -w '%{url_effective}' \
     "https://github.com/$slug/releases/latest" 2>/dev/null)" || return 1
   case "$final" in
     */releases/tag/*) printf '%s\n' "${final##*/releases/tag/}" ;;
