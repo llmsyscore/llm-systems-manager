@@ -128,6 +128,8 @@ const cpuValues = () => {
 };
 
 afterEach(() => {
+  // Leaves Overall first so hpLeave also stops the polls of pinned pages.
+  delete window._activeTab;
   if (typeof window.hpLeave === 'function') window.hpLeave();
   vi.useRealTimers();
   vi.restoreAllMocks();
