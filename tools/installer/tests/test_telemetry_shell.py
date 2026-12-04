@@ -462,6 +462,35 @@ def test_payload_carries_the_exported_provider(tmp_path):
     assert "provider" not in json.loads(r.stdout)
 
 
+def test_payload_carries_the_agent_run_facts(tmp_path):
+    root = _tree(tmp_path, "facts")
+    data = tmp_path / "data"
+    data.mkdir()
+    env = {"LLMSYS_TELEMETRY_LLAMA_INSTALL": "prebuilt", "LLMSYS_TELEMETRY_LLAMA_BACKEND": "vulkan",
+           "LLMSYS_TELEMETRY_APPROVED": "yes", "LLMSYS_TELEMETRY_MODELS": "2+"}
+    r = run(tmp_path, f'telemetry_payload update script 5 ok "{data}" v1 "{root}"', env)
+    assert r.returncode == 0, r.stderr
+    p = json.loads(r.stdout)
+    assert (p["llama_install"], p["llama_backend"], p["approved"], p["models"]) == ("prebuilt", "vulkan", "yes", "2+")
+    r = run(tmp_path, f'telemetry_payload update script 5 ok "{data}" v1 "{root}"')
+    assert not {"llama_install", "llama_backend", "approved", "models"} & set(json.loads(r.stdout))
+
+
+def test_payload_skips_agent_run_facts_for_an_older_builder(tmp_path):
+    root = _tree(tmp_path, "oldfacts")
+    b = root / "llm-systems-manager" / "backend" / "telemetry.py"
+    text = b.read_text()
+    for arg in ("llama-install", "llama-backend", "approved", "models"):
+        text = text.replace(f'    p.add_argument("--{arg}", default="")\n', "")
+    head, _, tail = text.partition('"provider": a.provider if a.provider in PROVIDERS else None,')
+    b.write_text(head + '"provider": a.provider if a.provider in PROVIDERS else None})' + tail.split("})", 1)[1])
+    data = tmp_path / "data"
+    data.mkdir()
+    r = run(tmp_path, f'telemetry_payload install script 5 ok "{data}" v1 "{root}"', {"LLMSYS_TELEMETRY_APPROVED": "no"})
+    assert r.returncode == 0, r.stderr
+    assert "approved" not in json.loads(r.stdout)
+
+
 def test_report_as_user_passes_the_source_env():
     text = LIB.read_text()
     body = text[text.index("telemetry_report_as_user() {"):]

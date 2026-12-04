@@ -1518,6 +1518,13 @@ telemetry_payload() {
   grep -q -- '"--source"' "$b" 2>/dev/null && src=(--source "${LLMSYS_TELEMETRY_SOURCE:-}")
   [[ -n "${LLMSYS_TELEMETRY_PROVIDER:-}" ]] && grep -q -- '"--provider"' "$b" 2>/dev/null \
     && src+=(--provider "$LLMSYS_TELEMETRY_PROVIDER")
+  # Agent-only run facts: llama.cpp install and backend, approval, model count.
+  if grep -q -- '"--llama-install"' "$b" 2>/dev/null; then
+    [[ -n "${LLMSYS_TELEMETRY_LLAMA_INSTALL:-}" ]] && src+=(--llama-install "$LLMSYS_TELEMETRY_LLAMA_INSTALL")
+    [[ -n "${LLMSYS_TELEMETRY_LLAMA_BACKEND:-}" ]] && src+=(--llama-backend "$LLMSYS_TELEMETRY_LLAMA_BACKEND")
+    [[ -n "${LLMSYS_TELEMETRY_APPROVED:-}" ]] && src+=(--approved "$LLMSYS_TELEMETRY_APPROVED")
+    [[ -n "${LLMSYS_TELEMETRY_MODELS:-}" ]] && src+=(--models "$LLMSYS_TELEMETRY_MODELS")
+  fi
   "$py" -I "$b" payload --event "$1" --channel "$2" \
     --mode "$3" --outcome "$4" --data-dir "$5" --version "$6" --root "$7" --release "$rel" \
     ${src[@]+"${src[@]}"}

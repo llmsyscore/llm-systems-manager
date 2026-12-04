@@ -108,6 +108,7 @@ LLAMA_BUILD_SCRIPT_OVERRIDE=""
 # user); wires LLAMA_BIN and the build method to the result.
 INSTALL_LLAMA=false
 LLAMA_INSTALLED_THIS_RUN=false   # set when this run installed llama.cpp
+LLAMA_INSTALLED_METHOD="" LLAMA_INSTALLED_BACKEND=""   # method and backend of that install
 INSTALL_LLAMA_METHOD="release_binary"
 INSTALL_LLAMA_BACKEND="cpu"
 LMS_API_URL_OVERRIDE=""
@@ -3099,6 +3100,7 @@ _detect_llama() {
           detected_dir="$(dirname "$_newbin")"
           _llama_just_installed=true
           LLAMA_INSTALLED_THIS_RUN=true
+          LLAMA_INSTALLED_METHOD="$_m" LLAMA_INSTALLED_BACKEND="$_b"
           _llama_installed_method="$_m"
           _llama_installed_backend="$_b"
           found=true
@@ -4131,7 +4133,7 @@ $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR"
 _write_enrollment_secret
 
 # Anonymous install and crash report consent: writes state/install-id and state/telemetry.json.
-_tele_event=install _tele_outcome=ok _tele_stage=files _tele_sent=false
+_tele_event=install _tele_outcome=ok _tele_stage=files _tele_sent=false _tele_appr="" _tele_models=""
 _tele_py="${PYTHON3:-$(command -v python3 || true)}"
 if [[ -n "$_tele_py" && -z "${CI:-}" ]]; then
   _tele_t="${LLMSYS_TELEMETRY:-}"
@@ -4144,6 +4146,8 @@ if [[ -n "$_tele_py" && -z "${CI:-}" ]]; then
       echo
       echo "  Anonymous reports help us learn which systems the product runs on."
       echo "  Nothing in them identifies you: no names, addresses, paths or tokens."
+      echo "  The install report lists the version, operating system, hardware, inference runtime, whether"
+      echo "  this run installed llama.cpp, whether the agent is approved and how many models it sees."
       read -rp "  Send anonymous install and crash reports? [Y/n] " _a
       case "$(printf '%s' "${_a:-y}" | tr '[:upper:]' '[:lower:]')" in n|no) _tele_t=0 ;; *) _tele_t=1 ;; esac
     else
@@ -4181,6 +4185,7 @@ fi
 # _agent_tele_report OUTCOME — sends the report once; never fails the caller.
 _agent_tele_report() {
   local _tele_root _tele_ver _tele_src _tele_rel _tele_tmp _tele_provider=none
+  local _tele_llama=none _tele_backend=""
   $_tele_sent && return 0
   [[ "${LLMSYS_TELEMETRY:-0}" == "1" && "${LLMSYS_INSTALL_MODE:-5}" == "5" \
       && -f "$SRC_DIR/../tools/installer/telemetry-report.sh" ]] || return 0
@@ -4188,6 +4193,10 @@ _agent_tele_report() {
   if [[ "$ENABLE_LLAMA" == "true" ]]; then _tele_provider=llama
   elif [[ "$ENABLE_LMS" == "true" ]]; then _tele_provider=lms
   elif [[ "$ENABLE_VLLM" == "true" ]]; then _tele_provider=vllm
+  fi
+  if [[ "$LLAMA_INSTALLED_THIS_RUN" == true ]]; then
+    case "$LLAMA_INSTALLED_METHOD" in source) _tele_llama=source ;; *) _tele_llama=prebuilt ;; esac
+    _tele_backend="$LLAMA_INSTALLED_BACKEND"
   fi
   _tele_root="$(cd "$SRC_DIR/.." && pwd)"
   _tele_ver="$(sed -nE 's/^VERSION = "(.*)"/\1/p' "$SRC_DIR/llm-systems-agent.py" | head -1)"
@@ -4224,6 +4233,8 @@ _agent_tele_report() {
     _run_as "$USER_ARG" env LLMSYS_TELEMETRY=1 CI="${CI:-}" \
       LLMSYS_TELEMETRY_SOURCE="$_tele_src" LLMSYS_TELEMETRY_RELEASE="$_tele_rel" \
       LLMSYS_TELEMETRY_PROVIDER="$_tele_provider" \
+      LLMSYS_TELEMETRY_LLAMA_INSTALL="$_tele_llama" LLMSYS_TELEMETRY_LLAMA_BACKEND="$_tele_backend" \
+      LLMSYS_TELEMETRY_APPROVED="${_tele_appr:-}" LLMSYS_TELEMETRY_MODELS="${_tele_models:-}" \
       LLMSYS_TELEMETRY_ENDPOINT="${LLMSYS_TELEMETRY_ENDPOINT:-}" \
       LLMSYS_TELEMETRY_RETRY_DELAYS="${LLMSYS_TELEMETRY_RETRY_DELAYS:-}" \
       bash "$_tele_root/tools/installer/telemetry-report.sh" --event "$_tele_event" --channel script --mode 5 \
@@ -4243,7 +4254,8 @@ _agent_tele_on_exit() {
   fi
   _agent_tele_report "failed:$_tele_stage" >/dev/null 2>&1 || true
 }
-trap '_tele_stage=cancelled; exit 130' INT
+_tele_int_trap='_tele_stage=cancelled; exit 130'
+trap "$_tele_int_trap" INT
 # _agent_health_ok — 0 when the agent answers /health on its configured port, over HTTP or HTTPS.
 _agent_health_ok() {
   local port host scheme
@@ -4268,6 +4280,74 @@ for scheme in ("http", "https"):
     except Exception:
         pass
 sys.exit(1)
+PY
+}
+# _agent_tele_facts PROVIDER — prints "<yes|no> <0|1|2+|->": approval within about 10 s, then models seen.
+# The token goes only over https to a peer presenting this agent's own certificate.
+_agent_tele_facts() {
+  local port host tokf certf py="${PYTHON3:-$(command -v python3 || true)}"
+  [[ -n "$py" ]] || return 0
+  port="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" AGENT_BIND_PORT || true)"
+  host="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" AGENT_BIND_HOST || true)"
+  tokf="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" TOKEN_FILE || true)"
+  certf="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" TLS_CERT_FILE || true)"
+  [[ "$port" =~ ^[0-9]+$ ]] || port=8082
+  case "$host" in ""|0.0.0.0|::|"[::]") host=127.0.0.1 ;; esac
+  host="${host#\[}"; host="${host%\]}"
+  certf="${certf:-data/tls-cert.pem}"
+  [[ "$certf" == /* ]] || certf="$INSTALL_DIR/$certf"
+  _run_as "$USER_ARG" "$py" -I - "$host" "$port" "${tokf:-$INSTALL_DIR/data/token}" "$certf" "$1" \
+    2>/dev/null <<'PY' || true
+import http.client, json, ssl, sys, time
+host, port, tokf, certf, prov = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+ctx = ssl._create_unverified_context()
+def health(deadline):
+    for make in (lambda t: http.client.HTTPSConnection(host, port, timeout=t, context=ctx),
+                 lambda t: http.client.HTTPConnection(host, port, timeout=t)):
+        conn = make(max(0.2, min(2.0, deadline - time.monotonic())))
+        try:
+            conn.request("GET", "/health")
+            r = conn.getresponse()
+            if r.status == 200:
+                return json.load(r)
+        except Exception:
+            pass
+        finally:
+            conn.close()
+    return None
+approved, deadline = False, time.monotonic() + 10
+while True:
+    h = health(deadline)
+    if isinstance(h, dict) and h.get("approved") is True:
+        approved = True
+        break
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(1)
+models = "-"
+if approved and prov in ("llama", "lms", "vllm"):
+    try:
+        pem = open(certf).read()
+        own = ssl.PEM_cert_to_DER_cert(pem[:pem.index("-----END CERTIFICATE-----") + 25])
+        tok = open(tokf).read().strip()
+        conn = http.client.HTTPSConnection(host, port, timeout=3, context=ctx)
+        conn.connect()
+        if tok and conn.sock.getpeercert(binary_form=True) == own:
+            conn.request("GET", "/%s/models" % prov, headers={"Authorization": "Bearer " + tok})
+            r = conn.getresponse()
+            n = None
+            if r.status == 200:
+                d = json.load(r)
+                if isinstance(d, dict) and isinstance(d.get("data"), list):
+                    n = len(d["data"])
+            elif r.status == 503:
+                n = 0
+            if n is not None:
+                models = "2+" if n >= 2 else str(n)
+        conn.close()
+    except Exception:
+        pass
+print("yes" if approved else "no", models)
 PY
 }
 trap _agent_tele_on_exit EXIT
@@ -5022,6 +5102,22 @@ if [[ "$AGENT_OS" == "linux" ]] \
     echo "─────────────────────────────────────────────────────────────────────────"
   fi
   unset _llama_found _lms_found _vllm_found _ollama_found
+fi
+
+# Approval and models seen, for the install report; Ctrl-C is ignored during this bounded check.
+if [[ "${LLMSYS_TELEMETRY:-0}" == "1" && "${LLMSYS_INSTALL_MODE:-5}" == "5" && "$_tele_outcome" == ok \
+      && -z "${CI:-}" && "$SKIP_START" != true && -f "$SRC_DIR/../tools/installer/telemetry-report.sh" ]]; then
+  _tele_fprov=none
+  if [[ "$ENABLE_LLAMA" == "true" ]]; then _tele_fprov=llama
+  elif [[ "$ENABLE_LMS" == "true" ]]; then _tele_fprov=lms
+  elif [[ "$ENABLE_VLLM" == "true" ]]; then _tele_fprov=vllm
+  fi
+  echo
+  echo "  … checking whether the manager has approved this agent (about 10 s)"
+  trap '' INT
+  read -r _tele_appr _tele_models < <(_agent_tele_facts "$_tele_fprov") || true
+  trap "$_tele_int_trap" INT
+  if [[ "$_tele_models" == "-" ]]; then _tele_models=""; fi
 fi
 
 echo

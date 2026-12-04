@@ -1,4 +1,5 @@
 """install.sh / update.sh / agent install.sh: consent wiring, EXIT-trap failure report, no re-prompt."""
+import json
 import re
 from pathlib import Path
 
@@ -160,11 +161,14 @@ def _agent_report_harness(tmp_path, tail, env=None):
     (root / "tools" / "installer").mkdir(parents=True)
     log = tmp_path / "calls.txt"
     (root / "tools" / "installer" / "telemetry-report.sh").write_text(
-        f'#!/usr/bin/env bash\necho "$LLMSYS_TELEMETRY_PROVIDER $*" >> "{log}"\n')
+        f'#!/usr/bin/env bash\necho "$LLMSYS_TELEMETRY_PROVIDER $*" >> "{log}"\n'
+        f'echo "$LLMSYS_TELEMETRY_LLAMA_INSTALL/$LLMSYS_TELEMETRY_LLAMA_BACKEND/$LLMSYS_TELEMETRY_APPROVED/'
+        f'$LLMSYS_TELEMETRY_MODELS" >> "{log}.env"\n')
     script = f"""set -euo pipefail
 _run_as() {{ shift; "$@"; }}
 SUDO="" USER_ARG=me SRC_DIR="{root}/agent" INSTALL_DIR="{tmp_path}/inst" VERSION=v0
 ENABLE_LLAMA=false ENABLE_LMS=true ENABLE_VLLM=false LLMSYS_TELEMETRY="${{T:-1}}"
+LLAMA_INSTALLED_THIS_RUN="${{LIT:-false}}" LLAMA_INSTALLED_METHOD="${{LIM:-}}" LLAMA_INSTALLED_BACKEND="${{LIB:-}}"
 _tele_event=update _tele_outcome=ok _tele_stage=files _tele_sent=false
 {funcs}
 trap _agent_tele_on_exit EXIT
@@ -182,9 +186,25 @@ def test_agent_failed_run_sends_one_failed_report(tmp_path):
 
 
 def test_agent_finished_run_sends_one_report_and_no_failure(tmp_path):
-    r, calls = _agent_report_harness(tmp_path, '_agent_tele_report "$_tele_outcome"\nexit 0')
+    r, calls = _agent_report_harness(tmp_path, '_tele_appr=yes _tele_models=2+\n_agent_tele_report "$_tele_outcome"\nexit 0')
     assert r.returncode == 0, r.stderr
     assert len(calls) == 1 and " --outcome ok " in calls[0]
+    assert (tmp_path / "calls.txt.env").read_text().splitlines() == ["none//yes/2+"]
+
+
+def test_agent_facts_run_before_the_banner_only_for_a_started_ok_run():
+    block = AGENT[AGENT.index("# Approval and models seen, for the install report"):
+                  AGENT.index("── Agent Installation Complete")]
+    assert '"$_tele_outcome" == ok' in block and '"$SKIP_START" != true' in block and '-z "${CI:-}"' in block
+    assert block.index("trap '' INT") < block.index("_agent_tele_facts") < block.index('trap "$_tele_int_trap" INT')
+
+
+def test_agent_report_names_the_llama_install(tmp_path):
+    for n, (method, want) in enumerate((("release_binary", "prebuilt"), ("conda", "prebuilt"), ("source", "source"))):
+        d = tmp_path / str(n)
+        r, calls = _agent_report_harness(d, "_tele_stage=venv\nfalse", {"LIT": "true", "LIM": method, "LIB": "vulkan"})
+        assert r.returncode == 1 and len(calls) == 1
+        assert (d / "calls.txt.env").read_text().splitlines() == [f"{want}/vulkan//"]
 
 
 def test_no_runtime_hint_gives_runnable_commands():
@@ -229,7 +249,8 @@ def test_agent_real_ctrl_c_reports_cancelled(tmp_path):
     import time
     funcs = "\n".join(re.search(rf"\n({name}\(\) \{{.*?\n\}})", AGENT, re.S).group(1)
                       for name in ("_agent_tele_report", "_agent_tele_on_exit"))
-    int_trap = re.search(r"\n(trap '_tele_stage=cancelled; exit 130' INT)\n", AGENT).group(1)
+    int_trap = re.search(r"\n(_tele_int_trap='_tele_stage=cancelled; exit 130'\ntrap \"\$_tele_int_trap\" INT)\n",
+                         AGENT).group(1)
     root = tmp_path / "tree"
     (root / "agent").mkdir(parents=True)
     (root / "agent" / "llm-systems-agent.py").write_text('VERSION = "v9"\n')
@@ -243,6 +264,7 @@ def test_agent_real_ctrl_c_reports_cancelled(tmp_path):
 _run_as() {{ shift; "$@"; }}
 SUDO="" USER_ARG=me SRC_DIR="{root}/agent" INSTALL_DIR="{tmp_path}/inst" VERSION=v0
 ENABLE_LLAMA=false ENABLE_LMS=false ENABLE_VLLM=false LLMSYS_TELEMETRY=1
+LLAMA_INSTALLED_THIS_RUN=false LLAMA_INSTALLED_METHOD="" LLAMA_INSTALLED_BACKEND=""
 _tele_event=install _tele_outcome=ok _tele_stage=venv _tele_sent=false
 {funcs}
 {int_trap}
@@ -496,3 +518,115 @@ def test_gpu_vendor_probe_runs_for_every_role():
     guard = AGENT.index('if [[ "$AGENT_OS" == "linux" ]] && [[ "$ROLE" != "system_only" ]]; then')
     assert probe < guard
     assert '_gpu_vendor=""' not in AGENT[guard:AGENT.index("# Recommend an inference runtime")]
+
+
+def _self_signed(tmp_path, name):
+    import shutil
+    import subprocess
+    assert shutil.which("openssl"), "these tests need the openssl command"
+    crt, key = tmp_path / f"{name}.pem", tmp_path / f"{name}.key"
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=agent",
+                    "-keyout", str(key), "-out", str(crt)], check=True, capture_output=True, timeout=60)
+    return crt, key
+
+
+def _fake_agent(crt, key, approved, models_status, n_models, seen, tls=True):
+    import http.server
+    import ssl
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            return None
+
+        def do_GET(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            if self.path == "/health":
+                body, code = json.dumps({"status": "ok", "approved": approved}), 200
+            elif self.path == "/llama/models":
+                body, code = json.dumps({"data": [{"id": str(i)} for i in range(n_models)]}), models_status
+            else:
+                body, code = "{}", 404
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(crt), str(key))
+    if tls:
+        srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def _run_facts(tmp_path, port, certf, provider="llama"):
+    import subprocess
+    funcs = "\n".join(re.search(rf"\n({name}\(\) \{{.*?\n\}})", AGENT, re.S).group(1)
+                      for name in ("_yaml_scalar", "_agent_tele_facts"))
+    assert "time.monotonic() + 10" in funcs
+    funcs = funcs.replace("time.monotonic() + 10", "time.monotonic() + 1")
+    inst = tmp_path / "inst"
+    (inst / "data").mkdir(parents=True, exist_ok=True)
+    (inst / "data" / "token").write_text("tok123\n")
+    (inst / "agent_config.yaml").write_text(f'AGENT_BIND_PORT: {port}\nTLS_CERT_FILE: "{certf}"\n# TOKEN_FILE: ""\n')
+    script = f"""set -euo pipefail
+_run_as() {{ shift; "$@"; }}
+USER_ARG=me INSTALL_DIR="{inst}"
+{funcs}
+_agent_tele_facts {provider}
+"""
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
+                       env={"PATH": "/usr/bin:/bin"})
+    return r.stdout.strip()
+
+
+def test_agent_facts_report_approval_and_bucketed_models(tmp_path):
+    crt, key = _self_signed(tmp_path, "agent")
+    for status, n, want in ((200, 0, "yes 0"), (200, 1, "yes 1"), (200, 3, "yes 2+"), (503, 0, "yes 0")):
+        seen = []
+        srv = _fake_agent(crt, key, True, status, n, seen)
+        try:
+            assert _run_facts(tmp_path, srv.server_address[1], crt) == want
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert ("/llama/models", "Bearer tok123") in seen
+
+
+def test_agent_facts_unapproved_and_foreign_cert_send_no_token(tmp_path):
+    crt, key = _self_signed(tmp_path, "agent")
+    other, _ = _self_signed(tmp_path, "other")
+    for approved, certf, want in ((False, crt, "no -"), (True, other, "yes -")):
+        seen = []
+        srv = _fake_agent(crt, key, approved, 200, 2, seen)
+        try:
+            assert _run_facts(tmp_path, srv.server_address[1], certf) == want
+        finally:
+            srv.shutdown()
+            srv.server_close()
+        assert all(auth is None for _path, auth in seen)
+
+
+def test_agent_facts_skip_models_without_a_runtime(tmp_path):
+    crt, key = _self_signed(tmp_path, "agent")
+    seen = []
+    srv = _fake_agent(crt, key, True, 200, 2, seen)
+    try:
+        assert _run_facts(tmp_path, srv.server_address[1], crt, "none") == "yes -"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_agent_facts_send_no_token_to_a_plain_http_agent(tmp_path):
+    crt, key = _self_signed(tmp_path, "agent")
+    seen = []
+    srv = _fake_agent(crt, key, True, 200, 2, seen, tls=False)
+    try:
+        assert _run_facts(tmp_path, srv.server_address[1], crt) == "yes -"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert seen and all(auth is None for _path, auth in seen)
