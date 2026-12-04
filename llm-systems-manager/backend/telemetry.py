@@ -258,7 +258,7 @@ _KEYS = ("schema", "event", "install_id", "installed_at", "sent_at", "version", 
          "manager_version", "alarm_engine_version", "agent_versions", "channel", "mode", "source", "features",
          "os", "os_version", "arch", "cpu_model", "ram_gb", "gpu_vendor", "gpu_count", "provider",
          "outcome", "agent_count", "provider_mix", "uptime_days", "component", "exc_type", "frames",
-         "crash_hash", "uptime_s")
+         "crash_hash", "uptime_s", "llama_install", "llama_backend", "approved", "models")
 
 
 def _blank(event: str, data_dir: Path, version: str, channel: str) -> dict:
@@ -289,6 +289,10 @@ def _call_str(fn) -> Optional[str]:
 
 SOURCES = ("release", "git", "local")
 PROVIDERS = ("llama", "lms", "vllm", "none")
+LLAMA_INSTALLS = ("none", "prebuilt", "source")
+LLAMA_BACKENDS = ("cpu", "cuda", "vulkan", "rocm", "metal")
+APPROVED = ("yes", "no")
+MODEL_COUNTS = ("0", "1", "2+")
 
 
 # One "<install time> <version>" line per installed package header.
@@ -721,6 +725,10 @@ def _main(argv) -> int:
     p.add_argument("--release", default="")
     p.add_argument("--source", default="")
     p.add_argument("--provider", default="")
+    p.add_argument("--llama-install", default="")
+    p.add_argument("--llama-backend", default="")
+    p.add_argument("--approved", default="")
+    p.add_argument("--models", default="")
     p.add_argument("--data-dir", required=True)
     p.add_argument("--version", required=True)
     p.add_argument("--root", required=True)
@@ -736,7 +744,11 @@ def _main(argv) -> int:
         out = build_payload(a.event, data_dir=Path(a.data_dir), version=a.version, channel=a.channel,
                             mode=a.mode, outcome=a.outcome, source=a.source,
                             extra={"release": a.release[:128] or None,
-                                   "provider": a.provider if a.provider in PROVIDERS else None})
+                                   "provider": a.provider if a.provider in PROVIDERS else None,
+                                   "llama_install": a.llama_install if a.llama_install in LLAMA_INSTALLS else None,
+                                   "llama_backend": a.llama_backend if a.llama_backend in LLAMA_BACKENDS else None,
+                                   "approved": a.approved if a.approved in APPROVED else None,
+                                   "models": a.models if a.models in MODEL_COUNTS else None})
         print(json.dumps(out))
         return 0
     payload = json.loads(Path(a.file).read_text())

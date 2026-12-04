@@ -555,6 +555,19 @@ def test_cli_payload_provider_keeps_known_values_only(tmp_path):
     assert "provider" not in payload("ollama")
 
 
+def test_cli_payload_agent_run_facts_keep_known_values_only(tmp_path):
+    def payload(*extra):
+        return json.loads(subprocess.run([sys.executable, "-I", str(BACKEND / "telemetry.py"), "payload",
+                                          "--event", "update", "--channel", "script", "--mode", "5",
+                                          "--data-dir", str(tmp_path), "--version", "v9",
+                                          "--root", str(BACKEND.parent.parent), *extra],
+                                         capture_output=True, text=True, check=True).stdout)
+    p = payload("--llama-install", "source", "--llama-backend", "cuda", "--approved", "no", "--models", "0")
+    assert (p["llama_install"], p["llama_backend"], p["approved"], p["models"]) == ("source", "cuda", "no", "0")
+    p = payload("--llama-install", "git", "--llama-backend", "/opt/x", "--approved", "true", "--models", "3")
+    assert not {"llama_install", "llama_backend", "approved", "models"} & set(p)
+
+
 def test_install_source_falls_back_to_the_tree(cfg, tmp_path, monkeypatch):
     import companion
     monkeypatch.setattr(companion, "_installed_release", lambda: {"source": "dpkg"})

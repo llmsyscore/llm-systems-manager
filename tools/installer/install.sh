@@ -830,7 +830,11 @@ telemetry_export_source "$REPO_SRC"
 _TELEMETRY_VERSION="$(grep -E '^__version__ = ' "$REPO_SRC/llm-systems-manager/backend/llm-systems-manager.py" 2>/dev/null | head -1 | sed -E 's/.*"(.*)".*/\1/' || true)"
 if [[ "$UPDATE" != "1" && "$UNINSTALL" != "1" ]]; then
   _tele_preview_dir="$(mktemp -d)"
-  LLMSYS_TELEMETRY_PREVIEW="$(telemetry_payload install script "$MODE" ok "$_tele_preview_dir" "$_TELEMETRY_VERSION" "$REPO_SRC" 2>/dev/null \
+  # Agent-only (Mode 5) preview shows the agent fields with example values.
+  LLMSYS_TELEMETRY_PREVIEW="$( if [[ "$MODE" == "5" ]]; then export LLMSYS_TELEMETRY_PROVIDER=llama \
+      LLMSYS_TELEMETRY_LLAMA_INSTALL=prebuilt LLMSYS_TELEMETRY_LLAMA_BACKEND=vulkan \
+      LLMSYS_TELEMETRY_APPROVED=yes LLMSYS_TELEMETRY_MODELS=1; fi
+    telemetry_payload install script "$MODE" ok "$_tele_preview_dir" "$_TELEMETRY_VERSION" "$REPO_SRC" 2>/dev/null \
     | python3 -c 'import json,sys; p=json.load(sys.stdin); p.pop("install_id", None); print(json.dumps(p, indent=1))' 2>/dev/null || true)"
   rm -rf "$_tele_preview_dir"
   export LLMSYS_TELEMETRY_PREVIEW
