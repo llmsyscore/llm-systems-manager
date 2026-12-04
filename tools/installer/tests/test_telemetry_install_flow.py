@@ -196,7 +196,7 @@ def test_agent_facts_run_before_the_banner_only_for_a_started_ok_run():
     block = AGENT[AGENT.index("# Approval and models seen, for the install report"):
                   AGENT.index("── Agent Installation Complete")]
     assert '"$_tele_outcome" == ok' in block and '"$SKIP_START" != true' in block and '-z "${CI:-}"' in block
-    assert block.index("trap '' INT") < block.index("_agent_tele_facts") < block.index('trap "$_tele_int_trap" INT')
+    assert block.index("trap '' INT") < block.index("_agent_tele_facts") < block.index("trap _tele_on_int INT")
 
 
 def test_agent_report_names_the_llama_install(tmp_path):
@@ -249,7 +249,7 @@ def test_agent_real_ctrl_c_reports_cancelled(tmp_path):
     import time
     funcs = "\n".join(re.search(rf"\n({name}\(\) \{{.*?\n\}})", AGENT, re.S).group(1)
                       for name in ("_agent_tele_report", "_agent_tele_on_exit"))
-    int_trap = re.search(r"\n(_tele_int_trap='_tele_stage=cancelled; exit 130'\ntrap \"\$_tele_int_trap\" INT)\n",
+    int_trap = re.search(r"\n(_tele_on_int\(\) \{ _tele_stage=cancelled; exit 130; \}\ntrap _tele_on_int INT)\n",
                          AGENT).group(1)
     root = tmp_path / "tree"
     (root / "agent").mkdir(parents=True)
@@ -554,6 +554,7 @@ def _fake_agent(crt, key, approved, models_status, n_models, seen, tls=True):
 
     srv = http.server.HTTPServer(("127.0.0.1", 0), H)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(str(crt), str(key))
     if tls:
         srv.socket = ctx.wrap_socket(srv.socket, server_side=True)

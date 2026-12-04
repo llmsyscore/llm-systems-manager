@@ -4254,8 +4254,8 @@ _agent_tele_on_exit() {
   fi
   _agent_tele_report "failed:$_tele_stage" >/dev/null 2>&1 || true
 }
-_tele_int_trap='_tele_stage=cancelled; exit 130'
-trap "$_tele_int_trap" INT
+_tele_on_int() { _tele_stage=cancelled; exit 130; }
+trap _tele_on_int INT
 # _agent_health_ok — 0 when the agent answers /health on its configured port, over HTTP or HTTPS.
 _agent_health_ok() {
   local port host scheme
@@ -5116,7 +5116,7 @@ if [[ "${LLMSYS_TELEMETRY:-0}" == "1" && "${LLMSYS_INSTALL_MODE:-5}" == "5" && "
   echo "  … checking whether the manager has approved this agent (about 10 s)"
   trap '' INT
   read -r _tele_appr _tele_models < <(_agent_tele_facts "$_tele_fprov") || true
-  trap "$_tele_int_trap" INT
+  trap _tele_on_int INT
   if [[ "$_tele_models" == "-" ]]; then _tele_models=""; fi
 fi
 
