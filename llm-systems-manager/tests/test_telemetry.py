@@ -53,6 +53,100 @@ def test_payload_has_schema_fields_and_no_host_names(cfg):
     assert str(cfg) not in text
 
 
+def test_gpu_mem_gb_sums_amdgpu_vram(tmp_path, monkeypatch):
+    for card, n in (("card0", 96 * 2**30), ("card1", 2**30)):
+        d = tmp_path / card / "device"
+        d.mkdir(parents=True)
+        (d / "mem_info_vram_total").write_text(f"{n}\n")
+    (tmp_path / "card2" / "device").mkdir(parents=True)
+    monkeypatch.setattr(telemetry, "_DRM", tmp_path)
+    assert telemetry._gpu_mem_gb() == 97
+    monkeypatch.setattr(telemetry, "_DRM", tmp_path / "missing")
+    assert telemetry._gpu_mem_gb() is None
+
+
+def test_gpu_mem_gb_small_carveout_reports_one(tmp_path, monkeypatch):
+    d = tmp_path / "card0" / "device"
+    d.mkdir(parents=True)
+    (d / "mem_info_vram_total").write_text(str(512 * 2**20))
+    monkeypatch.setattr(telemetry, "_DRM", tmp_path)
+    assert telemetry._gpu_mem_gb() == 1
+
+
+def _mem_blocks(root, n, online=1):
+    root.mkdir()
+    (root / "block_size_bytes").write_text("8000000\n")
+    for i in range(n):
+        (root / f"memory{i}").mkdir()
+        (root / f"memory{i}" / "online").write_text(f"{online}\n")
+
+
+def _linux_mem(tmp_path, monkeypatch, usable_gib, blocks, online=1):
+    _mem_blocks(tmp_path / "mem", blocks, online)
+    (tmp_path / "meminfo").write_text(f"MemTotal:       {usable_gib * 2**20} kB\n")
+    monkeypatch.setattr(telemetry, "_MEM_BLOCKS", tmp_path / "mem")
+    monkeypatch.setattr(telemetry, "_MEMINFO", tmp_path / "meminfo")
+    monkeypatch.setattr(telemetry.sys, "platform", "linux")
+
+
+def _udev(monkeypatch, text):
+    monkeypatch.setattr(telemetry.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=text))
+
+
+def test_installed_ram_gb_trusts_dimm_table_covering_usable(tmp_path, monkeypatch):
+    _linux_mem(tmp_path, monkeypatch, usable_gib=115, blocks=1056)
+    _udev(monkeypatch, "MEMORY_ARRAY_MAX_CAPACITY=999999999999\nMEMORY_DEVICE_0_SIZE=68719476736\n"
+                       "MEMORY_DEVICE_0_VOLATILE_SIZE=68719476736\nMEMORY_DEVICE_1_SIZE=68719476736\n"
+                       "MEMORY_DEVICE_1_LOGICAL_SIZE=68719476736\n")
+    assert telemetry._installed_ram_gb() == 128
+
+
+def test_installed_ram_gb_uses_blocks_when_dimm_table_short(tmp_path, monkeypatch):
+    _linux_mem(tmp_path, monkeypatch, usable_gib=5, blocks=48)
+    _udev(monkeypatch, "MEMORY_DEVICE_0_SIZE=1073741824\n")
+    assert telemetry._installed_ram_gb() == 6
+    _udev(monkeypatch, "")
+    assert telemetry._installed_ram_gb() == 6
+
+
+def test_installed_ram_gb_skips_unreadable_block(tmp_path, monkeypatch):
+    _linux_mem(tmp_path, monkeypatch, usable_gib=5, blocks=48)
+    (tmp_path / "mem" / "memory0" / "online").unlink()
+    _udev(monkeypatch, "")
+    assert telemetry._installed_ram_gb() == round(47 * 128 / 1024)
+
+
+@pytest.mark.parametrize("err", [FileNotFoundError("udevadm"), subprocess.TimeoutExpired("udevadm", 3)])
+def test_installed_ram_gb_unknown_is_none(tmp_path, monkeypatch, err):
+    _linux_mem(tmp_path, monkeypatch, usable_gib=4, blocks=4, online=0)
+
+    def boom(*a, **k):
+        raise err
+    monkeypatch.setattr(telemetry.subprocess, "run", boom)
+    assert telemetry._installed_ram_gb() is None
+
+
+def test_installed_ram_gb_on_mac_is_memsize(monkeypatch):
+    monkeypatch.setattr(telemetry.sys, "platform", "darwin")
+    _udev(monkeypatch, str(36 * 2**30))
+    assert telemetry._installed_ram_gb() == 36
+
+
+def test_install_payload_carries_memory_fields(cfg, monkeypatch):
+    monkeypatch.setattr(telemetry, "_installed_ram_gb", lambda: 128)
+    monkeypatch.setattr(telemetry, "_gpu_mem_gb", lambda: 96)
+    monkeypatch.setattr(telemetry, "_gpu", lambda: ("amd", 1))
+    for ev in ("install", "update", "heartbeat"):
+        p = telemetry.build_payload(ev, data_dir=cfg, version="v1", channel="script", mode="3")
+        assert (p["installed_ram_gb"], p["gpu_mem_gb"]) == (128, 96), ev
+    assert "gpu_mem_gb" not in telemetry.build_payload("checkin", data_dir=cfg, version="v1", channel="script")
+    monkeypatch.setattr(telemetry, "_gpu", lambda: ("nvidia", 1))
+    assert "gpu_mem_gb" not in telemetry.build_payload("install", data_dir=cfg, version="v1", channel="script")
+    monkeypatch.setattr(telemetry, "_gpu", lambda: ("amd", 1))
+    monkeypatch.setattr(telemetry, "_gpu_mem_gb", lambda: None)
+    assert "gpu_mem_gb" not in telemetry.build_payload("install", data_dir=cfg, version="v1", channel="script")
+
+
 def test_heartbeat_payload_includes_host_facts(cfg):
     telemetry.configure(settings=telemetry._settings, data_dir=cfg, version="v1",
                         root=BACKEND.parent.parent,
