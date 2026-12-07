@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -187,6 +188,68 @@ def _ram_gb() -> Optional[int]:
     return None
 
 
+_DRM = Path("/sys/class/drm")
+_MEM_BLOCKS = Path("/sys/devices/system/memory")
+_MEMINFO = Path("/proc/meminfo")
+_DIMM_SIZE = re.compile(r"MEMORY_DEVICE_\d+_SIZE")
+
+
+def _gb(n: int) -> Optional[int]:
+    return max(1, round(n / 2**30)) if n > 0 else None
+
+
+def _gpu_mem_gb() -> Optional[int]:
+    # Dedicated GPU memory the amdgpu driver exposes (an iGPU's carve-out or a card's VRAM).
+    total = 0
+    try:
+        for p in _DRM.glob("card[0-9]*/device/mem_info_vram_total"):
+            try:
+                total += int(p.read_text().strip())
+            except Exception:
+                pass  # unreadable card
+    except Exception:
+        pass  # no drm sysfs
+    return _gb(total)
+
+
+def _block_online(b: Path) -> bool:
+    try:
+        return (b / "online").read_text().strip() == "1"
+    except Exception:
+        return False
+
+
+def _installed_ram_gb() -> Optional[int]:
+    # Firmware DIMM table (via udev) when it covers usable memory, else online kernel memory blocks; Mac: hw.memsize.
+    if sys.platform == "darwin":
+        return _ram_gb()
+    dimms = blocks = usable = 0
+    try:
+        out = subprocess.run(["udevadm", "info", "-q", "property", "-p", "/sys/class/dmi/id"],
+                             capture_output=True, text=True, timeout=3,
+                             env={"LC_ALL": "C", "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}).stdout
+        for line in out.splitlines():
+            k, _, v = line.partition("=")
+            if _DIMM_SIZE.fullmatch(k) and v.strip().isdigit():
+                dimms += int(v)
+    except Exception:
+        pass  # udev has no DIMM table
+    try:
+        for line in _MEMINFO.read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                usable = int(line.split()[1]) * 1024
+    except Exception:
+        pass  # usable memory unknown
+    if dimms and dimms >= usable:
+        return _gb(dimms)
+    try:
+        size = int((_MEM_BLOCKS / "block_size_bytes").read_text().strip(), 16)
+        blocks = size * sum(1 for b in _MEM_BLOCKS.glob("memory[0-9]*") if _block_online(b))
+    except Exception:
+        pass  # no memory block sysfs
+    return _gb(max(dimms, blocks))
+
+
 def _gpu() -> tuple[str, int]:
     if sys.platform == "darwin":
         return "apple", 1
@@ -217,8 +280,9 @@ def host_facts() -> dict:
     os_id, os_ver = _os_release()
     vendor, count = _gpu()
     return {"os": os_id, "os_version": os_ver, "arch": platform.machine(),
-            "cpu_model": _cpu_model(), "ram_gb": _ram_gb(),
-            "gpu_vendor": vendor, "gpu_count": count}
+            "cpu_model": _cpu_model(), "ram_gb": _ram_gb(), "installed_ram_gb": _installed_ram_gb(),
+            "gpu_vendor": vendor, "gpu_count": count,
+            "gpu_mem_gb": _gpu_mem_gb() if vendor == "amd" else None}
 
 
 _channel_cache: dict = {}
@@ -258,7 +322,8 @@ _KEYS = ("schema", "event", "install_id", "installed_at", "sent_at", "version", 
          "manager_version", "alarm_engine_version", "agent_versions", "channel", "mode", "source", "features",
          "os", "os_version", "arch", "cpu_model", "ram_gb", "gpu_vendor", "gpu_count", "provider",
          "outcome", "agent_count", "provider_mix", "uptime_days", "component", "exc_type", "frames",
-         "crash_hash", "uptime_s", "llama_install", "llama_backend", "approved", "models")
+         "crash_hash", "uptime_s", "llama_install", "llama_backend", "approved", "models",
+         "installed_ram_gb", "gpu_mem_gb")
 
 
 def _blank(event: str, data_dir: Path, version: str, channel: str) -> dict:
