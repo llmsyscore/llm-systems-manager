@@ -232,6 +232,17 @@ def _sample_ram(sample: dict) -> dict:
     return sample.get("ram") or (sample.get("system") or {}).get("ram") or {}
 
 
+def loaded_now(agent_id: str, caps: dict) -> "dict[str, list]":
+    """Models each capable provider's latest sample shows loaded on the agent."""
+    import provider_state  # type: ignore[import-not-found]  # sibling
+    out: "dict[str, list]" = {}
+    for prov in _PROVIDERS:
+        if caps.get(prov):
+            sample = (provider_state.STORE.get(prov, agent_id) or {}).get("sample") or {}
+            out[prov] = _LOADED_BY_PROVIDER[prov](sample)
+    return out
+
+
 def build_observed(deps: dict) -> dict:
     """Snapshot agents.json + per-provider STORE samples into the agent
     dict shape autopilot_planner.plan() consumes."""
@@ -239,7 +250,16 @@ def build_observed(deps: dict) -> dict:
     data = deps["agents"]() or {}
     agents_map = data.get("agents") or {}
     out: "dict[str, dict]" = {}
+    held: "dict[str, dict]" = {}
     for aid, agent in agents_map.items():
+        until = agent_registry.hold_until(agent)
+        if until is not None:
+            # A held host is left out: no placement, no count, no failover onto it.
+            caps = agent.get("capabilities") or {}
+            held[aid] = {"until": until, "reason": agent.get("hold_reason") or "",
+                         "caps": [p for p in _PROVIDERS if caps.get(p)],
+                         "loaded": agent.get("hold_loaded") if isinstance(agent.get("hold_loaded"), dict) else {}}
+            continue
         caps = agent.get("capabilities") or {}
         provider_caps = [p for p in _PROVIDERS if caps.get(p)]
         loaded: "dict[str, list]" = {}
@@ -302,7 +322,7 @@ def build_observed(deps: dict) -> dict:
     glob = data.get("global") or {}
     route_pins = {p: (glob.get(sp.pin_dict_key) if isinstance(glob.get(sp.pin_dict_key), dict) else {})
                   for p, sp in providers.PROVIDERS.items() if sp.pin_dict_key}
-    return {"agents": out, "model_sizes_mb": sizes,
+    return {"agents": out, "held": held, "model_sizes_mb": sizes,
             "model_gpu_layers": deps["model_gpu_layers"]() or {},
             "route_pins": route_pins,
             "speed": _speed_tables(deps.get("speed"), glob, agents_map)}
@@ -614,12 +634,13 @@ def route_sync_writes(desired: dict, observed: dict, glob: dict,
 
 class Reconciler:
     def __init__(self, get_state, build_observed, executor, route_sync=None,
-                 busy_agents=None):
+                 busy_agents=None, is_held=None):
         self._get_state = get_state
         self._observe = build_observed
         self._exec = executor
         self._route_sync = route_sync
         self._busy_agents = busy_agents
+        self._is_held = is_held
         self._proposals: "dict[str, dict]" = {}
         self._unanswered_seen: "set[tuple[str, str]]" = set()
         self._sat_history: "dict[str, list]" = {}
@@ -682,6 +703,8 @@ class Reconciler:
         """One INFO line when a capable agent's provider sample turns stale or unknown, one when it reports again (#967)."""
         now_set = {(aid, prov) for aid, a in observed["agents"].items()
                    for prov in a.get("provider_caps") or [] if pl._unanswered(a, prov)}
+        held = observed.get("held") or {}
+        now_set |= {(aid, prov) for aid, prov in self._unanswered_seen if aid in held}
         for aid, prov in sorted(now_set - self._unanswered_seen):
             log.info("autopilot: agent:%s %s sample stale or unknown (%s) — skipping placement until it reports again",
                      aid[:8], prov, _sample_detail(observed["agents"][aid], prov))
@@ -717,13 +740,14 @@ class Reconciler:
             for k in list(d):
                 if k not in keys:
                     del d[k]
+        known = set(observed["agents"]) | set(observed.get("held") or {})
         for d in (self.ledger["unload_backoff"], self.ledger["blank_since"]):
             for amap in d.values():
                 for aid in list(amap):
-                    if aid not in observed["agents"]:
+                    if aid not in known:
                         del amap[aid]
         for aid in list(self.ledger["last_action_ts"]):
-            if aid not in observed["agents"]:
+            if aid not in known:
                 del self.ledger["last_action_ts"][aid]
 
     def _debounce_blank(self, observed: dict, now: float, record: bool) -> None:
@@ -775,10 +799,13 @@ class Reconciler:
         """Confirm placed_at rows a reporting agent shows loaded; past the grace
         window drop rows a live agent no longer reports or whose agent is gone."""
         confirmed = self.ledger["confirmed"]
+        held = observed.get("held") or {}
         for k, amap in list(self.ledger["placed_at"].items()):
             model, _, provider = k.rpartition("/")
             reported = set(pl._placements({"model": model, "provider": provider}, observed))
             for aid, ts in list(amap.items()):
+                if aid in held:
+                    continue
                 agent = observed["agents"].get(aid)
                 if aid in reported:
                     if aid not in confirmed.setdefault(k, set()):
@@ -829,6 +856,10 @@ class Reconciler:
         # slot; skip without backoff so the next tick retries (#776).
         if self._busy_agents and action.agent_id in self._busy_agents():
             log.info("autopilot: skip %s on agent:%s — tool run in flight",
+                     action.kind, (action.agent_id or "")[:8])
+            return False
+        if self._is_held and self._is_held(action.agent_id):
+            log.info("autopilot: skip %s on agent:%s — host on hold",
                      action.kind, (action.agent_id or "")[:8])
             return False
         # Brackets only failover-class (reason startswith "failover:") actions.
@@ -1226,11 +1257,21 @@ def _prod_busy_agents() -> "set[str]":
         return set()
 
 
+def _prod_is_held(agent_id: str) -> bool:
+    """True while the agent's hold runs; False when agents.json is unreadable."""
+    try:
+        agent = (agent_registry.load_agents().get("agents") or {}).get(agent_id)
+    except Exception:
+        return False
+    return agent_registry.hold_until(agent) is not None
+
+
 RECONCILER = Reconciler(get_state=get_state,
                         build_observed=lambda: build_observed(_prod_deps()),
                         executor=_prod_executor,
                         route_sync=_prod_route_sync,
-                        busy_agents=_prod_busy_agents)
+                        busy_agents=_prod_busy_agents,
+                        is_held=_prod_is_held)
 
 
 # ── Routes: mount /api/autopilot* on the manager app ──────────────────

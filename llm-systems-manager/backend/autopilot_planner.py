@@ -324,6 +324,17 @@ def _live_capable(entry, candidates, observed) -> "list[str]":
             out.append(aid)
     return out
 
+def _held_placements(entry, observed) -> "list[str]":
+    """Held hosts that had entry's model loaded when the hold began; they count as placed."""
+    return [aid for aid, h in (observed.get("held") or {}).items()
+            if entry["model"] in ((h.get("loaded") or {}).get(entry["provider"]) or [])]
+
+def _held_capable(entry, observed) -> "list[str]":
+    """Reasons of the held hosts that could take entry (its pinned host only, when pinned)."""
+    return [h.get("reason") or "" for aid, h in (observed.get("held") or {}).items()
+            if entry["provider"] in (h.get("caps") or ())
+            and entry["placement"] in ("auto", aid)]
+
 def entry_status(desired: dict, observed: dict,
                  ledger: "dict | None" = None,
                  now: "float | None" = None) -> dict:
@@ -334,15 +345,20 @@ def entry_status(desired: dict, observed: dict,
     for e in entries:
         k = _key(e)
         placed = _effective_placements(e, k, observed, ledger, now)
+        held_n = len(_held_placements(e, observed))
         want = e["min_replicas"]
-        need = want - len(placed)
+        need = want - len(placed) - held_n
         blocked = None
         candidates = [aid for aid in _candidates(e, observed, desired, now) if aid not in placed]
         speed_st = _speed_status(e, _speed_pick(e, placed, candidates, free, free_ram, observed,
                                                 residents, managed, desired, now), observed, desired, now)
         if need > 0:
             live_capable = _live_capable(e, candidates, observed)
-            if not live_capable:
+            held = _held_capable(e, observed)
+            if not live_capable and held:
+                blocked = (f"{len(held)} capable host(s) on hold"
+                           + (f": {held[0]}" if held[0] else ""))
+            elif not live_capable:
                 blocked = "no live agent supports this provider"
             else:
                 size = _model_size_mb(observed, e["provider"], e["model"])
@@ -390,7 +406,8 @@ def entry_status(desired: dict, observed: dict,
                                 f"{size + VRAM_HEADROOM_MB} MB incl. "
                                 f"{VRAM_HEADROOM_MB} MB headroom; best candidate has "
                                 f"{best} MB free)")
-        out[k] = {"placed": len(placed), "want": want, "blocked": blocked, **speed_st}
+        out[k] = {"placed": len(placed) + held_n, "held": held_n, "want": want, "blocked": blocked,
+                  **speed_st}
     return out
 
 def plan(desired: dict, observed: dict, ledger: dict, now: float) -> "list[Action]":
@@ -408,7 +425,7 @@ def plan(desired: dict, observed: dict, ledger: dict, now: float) -> "list[Actio
             continue
         observed_by_k[k] = _placements(e, observed)
         placed = _with_fresh(observed_by_k[k], k, observed, ledger, now)
-        want = e["min_replicas"]
+        want = max(0, e["min_replicas"] - len(_held_placements(e, observed)))
         if len(placed) >= want:
             continue
         candidates = _candidates(e, observed, desired, now)

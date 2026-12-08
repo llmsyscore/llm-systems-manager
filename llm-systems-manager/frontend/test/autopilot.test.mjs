@@ -397,6 +397,12 @@ describe("statusChip reports honest placement/blocked status (#472)", () => {
     expect(chip.className).toContain("pill dim");
   });
 
+  it("a copy on a held host reads as on hold, not a plain placed (#1505)", () => {
+    const chip = AP.statusChip(entry, [], { placed: 1, want: 1, held: 1, blocked: null });
+    expect(chip.textContent).toBe("1/1 · 1 on hold");
+    expect(chip.className).toContain("pill warn");
+  });
+
   it("shows muted (not ok) when pending placement — under want but not blocked", () => {
     const chip = AP.statusChip(entry, [], { placed: 0, want: 1, blocked: null });
     expect(chip.textContent).toBe("0/1 placed");

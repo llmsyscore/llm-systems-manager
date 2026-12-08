@@ -291,6 +291,55 @@ describe('#793 row + drawer markup', () => {
     expect(d.querySelector('[data-row="dn"] .ag-seen').className).toBe('ag-seen gone');
     expect(d.querySelector('[data-row="p"] .ag-seen').textContent).toMatch(/^seen \d+ m/);
   });
+  test('a host on hold shows when the hold ends and why; an ended hold shows nothing (#1505)', () => {
+    const win = harness(boot([approved('h', { hold_until: NOW / 1000 + 1800, hold_reason: 'mactest run 7' }),
+      approved('old', { hold_until: NOW / 1000 - 60, hold_reason: 'done' })]));
+    const d = win.document;
+    expect(d.querySelector('[data-row="h"] .ag-ep .ag-hold').textContent)
+      .toMatch(/^on hold until ([A-Z][a-z]{2} \d+ )?\d+:\d\d:\d\d [AP]M · mactest run 7$/);
+    expect(d.querySelector('[data-row="old"] .ag-hold')).toBeNull();
+    win.Date.now = () => NOW + 1801 * 1000;
+    win.AgentsView.tick();
+    expect(d.querySelector('[data-row="h"] .ag-hold')).toBeNull();
+  });
+  test('the row menu offers Put on hold, or End hold while held, and dispatches them (#1505)', () => {
+    const win = harness(boot([approved('h', { hold_until: NOW / 1000 + 600 }), approved('f')], {},
+      `window.__calls = [];
+       for (const fn of ['adminHold','adminEndHold']) window[fn] = (...a) => window.__calls.push([fn, ...a]);`));
+    const d = win.document;
+    expect(d.querySelector('[data-row="h"] .mc-menu [data-act="hold"]')).toBeNull();
+    expect(d.querySelector('[data-row="f"] .mc-menu [data-act="unhold"]')).toBeNull();
+    d.querySelector('[data-row="h"] .mc-menu [data-act="unhold"]').click();
+    d.querySelector('[data-row="f"] .mc-menu [data-act="hold"]').click();
+    expect(win.__calls).toEqual([['adminEndHold', 'h'], ['adminHold', 'f']]);
+  });
+  test('Put on hold posts the chosen length and reason; End hold deletes it (#1505)', async () => {
+    const win = harness(boot([approved('f')], {},
+      `window.__req = []; adminLoadAgents = () => {}; _adminLog = () => {};
+       window.fetch = async (u, o) => { window.__req.push([u, o.method, o.body || null]);
+         return { ok: true, status: 200, json: async () => ({ ok: true }) }; };`));
+    const d = win.document;
+    const p = win.adminHold('f');
+    d.getElementById('ahMin').value = '120';
+    d.getElementById('ahReason').value = '  mac tests ';
+    d.getElementById('ahOk').click();
+    await p;
+    await win.adminEndHold('f');
+    expect(win.__req).toEqual([
+      ['/api/agents/f/hold', 'POST', JSON.stringify({ minutes: 120, reason: 'mac tests' })],
+      ['/api/agents/f/hold', 'DELETE', null]]);
+    const q = win.adminHold('f');
+    d.getElementById('ahCancel').click();
+    expect(await q).toBeUndefined();
+    expect(win.__req.length).toBe(2);
+  });
+  test('a hold ending on another day names the date (#1505)', () => {
+    const V2 = harness('').AgentsView;
+    const noon = new Date(NOW); noon.setHours(12, 0, 0, 0);
+    const t = noon.getTime();
+    expect(V2.holdEnd(t + 3600e3, t)).toBe('1:00:00 PM');
+    expect(V2.holdEnd(t + 24 * 3600e3, t)).toMatch(/^[A-Z][a-z]{2} \d+ 12:00:00 PM$/);
+  });
   test('co-located services collapse into one chip; the drawer lists them all', () => {
     const infra = [{ role: 'manager', version: 'v9' }, { role: 'alarm_engine', version: 'v8' }, { role: 'influxdb', version: '2.7' }];
     const win = harness(boot([approved('h', { colocated_infra: infra })]));

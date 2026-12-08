@@ -752,6 +752,17 @@ def agent_request(method: str, agent: dict, path: str, **kwargs
 
 
 # ── Public API: liveness + capability rollups ────────────────────────
+HOLD_MAX_MIN = 240
+
+
+def hold_until(agent: "dict | None", now: "float | None" = None) -> "float | None":
+    """Epoch second an agent's hold ends, or None when it is not on hold (unset or expired)."""
+    v = (agent or {}).get("hold_until")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return float(v) if v > (time.time() if now is None else now) else None
+
+
 def agent_liveness(agent: dict) -> str:
     """Returns 'live' | 'stale' | 'down' | 'pending' | 'disabled'."""
     status = agent.get("status")
@@ -2177,6 +2188,9 @@ def _agents_list():
         if a.get("token"):
             a["token"] = "<redacted>"
         a["liveness"] = agent_liveness(agent)
+        if hold_until(agent) is None:
+            for k in _HOLD_KEYS:
+                a.pop(k, None)
         # Convenience flag for the admin tab — true iff the manager's local
         # copy is strictly newer than the agent's reported version.
         a["update_available"] = agent_update_available(a.get("version"), latest)
@@ -2448,6 +2462,68 @@ def _agents_set_pool(agent_id: str, provider: str):
     return jsonify({"ok": True, pool_key: pool})
 
 
+_HOLD_KEYS = ("hold_until", "hold_reason", "hold_loaded")
+
+
+def _hold_loaded(agent_id: str, caps: dict) -> dict:
+    """{provider: [models]} the host's latest samples show loaded; {} when unreadable."""
+    try:
+        import autopilot  # type: ignore[import-not-found]  # sibling; imports this module
+        return autopilot.loaded_now(agent_id, caps)
+    except Exception as e:
+        log.warning("hold: loaded models of %s unreadable: %s", agent_id, e)
+        return {}
+
+
+def _agents_hold(agent_id: str):
+    """POST sets a hold ending minutes from now, replacing any earlier end ({minutes, reason});
+    DELETE clears it."""
+    deny = _deps.require_admin()
+    if deny is not None:
+        return deny
+    if flask_request.method == "DELETE":
+        with _agents_lock:
+            data = load_agents()
+            agent = data["agents"].get(agent_id)
+            if not agent:
+                return jsonify({"ok": False, "error": "unknown agent"}), 404
+            had = hold_until(agent) is not None
+            if any(k in agent for k in _HOLD_KEYS):
+                for k in _HOLD_KEYS:
+                    agent.pop(k, None)
+                save_agents(data)
+        log.info("agent hold cleared by %s: agent=%s host=%s",
+                 flask_request.remote_addr, agent_id, agent.get("hostname"))
+        return jsonify({"ok": True, "cleared": had})
+    body = flask_request.get_json(silent=True)
+    body = body if isinstance(body, dict) else {}
+    minutes = body.get("minutes")
+    if isinstance(minutes, bool) or not isinstance(minutes, (int, float)) \
+            or not 1 <= minutes <= HOLD_MAX_MIN:
+        return jsonify({"ok": False, "error": f"minutes must be a number from 1 to {HOLD_MAX_MIN}"}), 400
+    reason = body.get("reason") or ""
+    if not isinstance(reason, str):
+        return jsonify({"ok": False, "error": "reason must be text"}), 400
+    reason = reason.strip()[:200]
+    until = round(time.time() + float(minutes) * 60, 1)
+    with _agents_lock:
+        data = load_agents()
+        agent = data["agents"].get(agent_id)
+        if not agent:
+            return jsonify({"ok": False, "error": "unknown agent"}), 404
+        if hold_until(agent) is None:
+            # A new hold records the models the host has loaded now.
+            agent["hold_loaded"] = _hold_loaded(agent_id, agent.get("capabilities") or {})
+        agent["hold_until"] = until
+        agent["hold_reason"] = reason
+        save_agents(data)
+    log.info("agent hold set by %s: agent=%s host=%s minutes=%s reason=%r",
+             flask_request.remote_addr, agent_id, agent.get("hostname"), minutes, reason)
+    return jsonify({"ok": True, "hold_until": until,
+                    "hold_until_iso": datetime.fromtimestamp(until, timezone.utc).isoformat(),
+                    "hold_reason": reason})
+
+
 def _agents_issue_cert(agent_id: str):
     deny = _deps.require_admin()
     if deny is not None:
@@ -2700,6 +2776,7 @@ def register_routes(app) -> None:
       POST   /api/agents/<id>/llama-state
       POST   /api/agents/<id>/llama-pool
       POST   /api/agents/<id>/cert-bundle
+      POST   /api/agents/<id>/hold, DELETE /api/agents/<id>/hold
       POST   /api/admin/push-ca-to-agents
       POST   /api/agents/<id>/stream-token
       POST   /api/agents/<id>/collection
@@ -2735,6 +2812,8 @@ def register_routes(app) -> None:
                          endpoint=f"agents_set_{_pname}_pool",
                          view_func=functools.partial(_agents_set_pool, provider=_pname),
                          methods=["POST"])
+    app.add_url_rule("/api/agents/<agent_id>/hold", endpoint="agents_hold",
+                     view_func=_agents_hold, methods=["POST", "DELETE"])
     app.add_url_rule("/api/agents/<agent_id>/cert-bundle", endpoint="agents_issue_cert",
                      view_func=_agents_issue_cert, methods=["POST"])
     app.add_url_rule("/api/admin/push-ca-to-agents", endpoint="admin_push_ca_to_agents",

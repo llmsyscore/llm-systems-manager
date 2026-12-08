@@ -799,6 +799,68 @@ async function adminDisable(aid) {
   else      _adminLog(`✗ disable ${name} failed (HTTP ${r.status})`, 'err');
   adminLoadAgents();
 }
+// Hold dialog: length dropdown + reason. Resolves {minutes, reason} or null.
+function _adminHoldDialog(name) {
+  return new Promise(resolve => {
+    const overlay = document.createElement('div');
+    overlay.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.6);'
+      + 'z-index:9999;display:flex;align-items:center;justify-content:center;'
+      + 'backdrop-filter:blur(4px);';
+    const box = document.createElement('div');
+    box.style.cssText = 'background:var(--bg-card);border:1px solid var(--border);border-radius:8px;'
+      + 'padding:20px 22px;min-width:380px;max-width:520px;color:var(--fg);'
+      + 'font-family:system-ui,-apple-system,sans-serif;box-shadow:0 8px 32px rgba(0,0,0,0.5);';
+    const field = 'width:100%;box-sizing:border-box;background:var(--bg-card-alt);color:var(--fg);'
+      + 'border:1px solid var(--border);border-radius:5px;padding:8px 10px;font-size:0.9em;margin-bottom:12px;';
+    const btn = 'border:1px solid var(--border);border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;';
+    box.innerHTML = `
+      <div style="font-size:1.05em;font-weight:600;margin-bottom:10px;">Put ${adminEsc(name)} on hold</div>
+      <div style="font-size:0.88em;margin-bottom:12px;line-height:1.5;">Model Autopilot and the gateway leave this host alone until the hold ends. The models it has loaded now stay counted as placed.</div>
+      <label style="font-size:0.82em;display:block;margin-bottom:4px;">How long</label>
+      <select id="ahMin" style="${field}">
+        <option value="15">15 minutes</option><option value="30" selected>30 minutes</option>
+        <option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option>
+      </select>
+      <label style="font-size:0.82em;display:block;margin-bottom:4px;">Reason</label>
+      <input id="ahReason" type="text" maxlength="200" placeholder="optional" style="${field}margin-bottom:16px;">
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button id="ahCancel" style="background:var(--bg-card-alt);color:var(--fg);${btn}">Cancel</button>
+        <button id="ahOk" style="background:var(--accent);color:#fff;font-weight:500;${btn}">Put on hold</button>
+      </div>`;
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    const cleanup = (v) => { document.removeEventListener('keydown', keyHandler); overlay.remove(); resolve(v); };
+    const submit = () => cleanup({ minutes: Number(box.querySelector('#ahMin').value), reason: box.querySelector('#ahReason').value.trim() });
+    const keyHandler = (e) => {
+      if (e.key === 'Escape') cleanup(null);
+      else if (e.key === 'Enter') submit();
+    };
+    document.addEventListener('keydown', keyHandler);
+    overlay.addEventListener('click', (e) => { if (e.target === overlay) cleanup(null); });
+    box.querySelector('#ahCancel').addEventListener('click', () => cleanup(null));
+    box.querySelector('#ahOk').addEventListener('click', submit);
+    setTimeout(() => box.querySelector('#ahMin').focus(), 0);
+  });
+}
+async function adminHold(aid) {
+  const name = _adminAgentName(aid);
+  const v = await _adminHoldDialog(name);
+  if (!v) return;
+  const r = await fetch(`/api/agents/${aid}/hold`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(v),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (r.ok) _adminLog(`✓ ${name} on hold for ${v.minutes} min`);
+  else      _toastErr(`Hold ${name} failed: ${d.error || 'HTTP ' + r.status}`);
+  adminLoadAgents();
+}
+async function adminEndHold(aid) {
+  const name = _adminAgentName(aid);
+  const r = await fetch(`/api/agents/${aid}/hold`, {method: 'DELETE'});
+  if (r.ok) _adminLog(`✓ ${name} hold ended`);
+  else      _toastErr(`End hold for ${name} failed (HTTP ${r.status})`);
+  adminLoadAgents();
+}
 async function adminDelete(aid) {
   const name = _adminAgentName(aid);
   const ok = await _themedConfirm({
