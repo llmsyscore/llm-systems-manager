@@ -69,7 +69,8 @@ def test_hold_sets_and_clears(store):
     r = c.delete(f"/api/agents/{aid}/hold")
     assert r.status_code == 200 and r.get_json() == {"ok": True, "cleared": True}
     assert "hold_until" not in store["agents"][aid] and "hold_reason" not in store["agents"][aid]
-    assert c.delete(f"/api/agents/{aid}/hold").get_json()["cleared"] is False
+    again = c.delete(f"/api/agents/{aid}/hold")
+    assert again.get_json()["cleared"] is False
 
 
 @pytest.mark.parametrize("minutes", [0, 241, "30", True, None, -5])
@@ -82,7 +83,8 @@ def test_hold_rejects_bad_minutes(store, minutes):
 def test_hold_unknown_agent_is_404(store):
     c = _admin_client()
     assert c.post("/api/agents/nope/hold", json={"minutes": 5}).status_code == 404
-    assert c.delete("/api/agents/nope/hold").status_code == 404
+    gone = c.delete("/api/agents/nope/hold")
+    assert gone.status_code == 404
 
 
 def test_hold_needs_admin(store):
@@ -167,7 +169,8 @@ def test_clear_needs_admin(store):
     with c.session_transaction() as s:
         s["auth_ok"] = True
         s["role"] = "operator"
-    assert c.delete(f"/api/agents/{L1['agent_id']}/hold").status_code == 403
+    denied = c.delete(f"/api/agents/{L1['agent_id']}/hold")
+    assert denied.status_code == 403
     assert store["agents"][L1["agent_id"]]["hold_reason"] == "r"
 
 
