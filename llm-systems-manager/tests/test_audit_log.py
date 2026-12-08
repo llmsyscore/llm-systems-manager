@@ -204,6 +204,8 @@ def test_audit_hook_records_error_detail(monkeypatch):
 
 @pytest.mark.parametrize("method,path,action,event", [
     ("POST",   "/api/agents/a1/collection", "agent.collection", "agent.collection"),
+    ("POST",   "/api/agents/a1/hold", "agent.hold", "agent.control"),
+    ("DELETE", "/api/agents/a1/hold", "agent.hold-clear", "agent.control"),
     ("POST",   "/api/agents/a1/host-role", "agent.host-role", "agent.roles"),
     ("POST",   "/api/account/password", "account.password", "account.password"),
     ("POST",   "/api/llm/server/wake", "llama.server.wake", "llama.server"),

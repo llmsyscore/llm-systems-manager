@@ -83,6 +83,12 @@
     const p2 = n => String(n).padStart(2, '0');
     return `${h}:${p2(d.getMinutes())}:${p2(d.getSeconds())} ${ap}`;
   }
+  // Clock time of a hold's end, with the date when it ends on another day.
+  function holdEnd(ms, nowMs) {
+    const d = new Date(ms);
+    const same = d.toDateString() === new Date(nowMs == null ? Date.now() : nowMs).toDateString();
+    return (same ? '' : `${d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' })} `) + clock(d);
+  }
   function fingerprintShort(fp) {
     const s = String(fp || '').replace(/^sha256:/i, '').replace(/[^0-9a-f]/gi, '');
     if (!s) return '—';
@@ -332,7 +338,10 @@
         '', ` data-prov="${esc(p.name)}"`)));
       items.push('<hr>');
       if (!a.update_available) items.push(item('update', '⇈', busy ? 'Update running…' : 'Re-deploy current version', '', busy));
-      items.push(item('config', '✎', 'Edit agent config…'), '<hr>', item('disable', '⊘', 'Disable agent'));
+      const held = typeof a.hold_until === 'number' && a.hold_until * 1000 > Date.now();
+      items.push(item('config', '✎', 'Edit agent config…'),
+        held ? item('unhold', '▶', 'End hold') : item('hold', '◷', 'Put on hold…'),
+        '<hr>', item('disable', '⊘', 'Disable agent'));
     }
     items.push(item('delete', '⊗', 'Delete agent', 'danger'));
     return `<div class="mc-menu" data-menu="${aid}">${items.join('')}</div>`;
@@ -367,6 +376,9 @@
       : '<span class="cur">no version</span>';
     const upd = a.update_available ? `<div class="ag-upd">↑ update to <span class="v">${esc(c.latest || '?')}</span></div>` : '';
     const meta = [esc(a.os || '?'), esc(a.role || '?')].join('<i>·</i>');
+    const heldMs = typeof a.hold_until === 'number' ? a.hold_until * 1000 : 0;
+    const hold = heldMs > (nowMs == null ? Date.now() : nowMs)
+      ? `<div class="ag-hold" data-hold-until="${heldMs}">on hold until ${holdEnd(heldMs, nowMs)}${a.hold_reason ? ' · ' + esc(a.hold_reason) : ''}</div>` : '';
     let seen = '';
     if (a.status === 'approved' && (a.liveness === 'down' || a.liveness === 'stale')) {
       seen = `<div class="ag-seen ${a.liveness === 'down' ? 'gone' : 'old'}"><span class="lbl">${a.liveness}</span> · <span data-seen="${esc(a.last_heartbeat || '')}">${fmtAgo(a.last_heartbeat, nowMs)}</span></div>`;
@@ -380,7 +392,7 @@
         <div class="sub">${showDesc(a) ? `<div class="d">${esc(a.description)}</div>` : ''}<div class="m">${meta}</div></div>
       </div>
       <div class="ag-caps">${capsHtml(a)}</div>
-      <div class="ag-ep"><div class="ip">${esc(ipOf(a))}</div><div class="m-ver">${ver}</div>${upd}${seen}</div>
+      <div class="ag-ep"><div class="ip">${esc(ipOf(a))}</div><div class="m-ver">${ver}</div>${upd}${hold}${seen}</div>
       <div class="ag-act">${actionsHtml(a)}</div>
       ${open ? drawerHtml(a) : ''}
     </div>`;
@@ -506,6 +518,7 @@
     if (!host) return;
     const now = Date.now();
     host.querySelectorAll('[data-seen]').forEach(el => { el.textContent = fmtAgo(el.dataset.seen, now); });
+    host.querySelectorAll('[data-hold-until]').forEach(el => { if (Number(el.dataset.holdUntil) <= now) el.remove(); });
   }
   // Refresh outcome from adminLoadAgents: ok, failed (HTTP error) or unreachable.
   function stamp(r) {
@@ -562,6 +575,8 @@
       case 'update': closeMenus(); call('adminUpdate', aid); break;
       case 'config': closeMenus(); call('adminEditConfig', aid); break;
       case 'disable': closeMenus(); call('adminDisable', aid); break;
+      case 'hold': closeMenus(); call('adminHold', aid); break;
+      case 'unhold': closeMenus(); call('adminEndHold', aid); break;
       case 'delete': closeMenus(); call('adminDelete', aid); break;
       case 'primary': call('adminTogglePrimary', aid, prov, !on); break;
       case 'pool': call('adminTogglePool', prov, aid, !on); break;
@@ -639,7 +654,7 @@
     enrollText, secretChipText, installCommand,
     FRESH_MS, ipOf, infraList, rowState, tlsInfo, showDesc, fmtAgo, clock, fingerprintShort,
     parseFilter, matches, summary, stampState, capsHtml, rolesHtml, connectionHtml, shortcutsHtml,
-    drawerHtml, infraHtml, gpuHtml, menuHtml, actionsHtml, rowHtml, render, stamp, init, openIds, refreshNow,
+    drawerHtml, infraHtml, gpuHtml, menuHtml, actionsHtml, rowHtml, render, tick, holdEnd, stamp, init, openIds, refreshNow,
     setFilter: q => { filterQ = q; }, setSort: (key, dir) => { sort = { key, dir }; },
     getSort: () => ({ ...sort }),
   };

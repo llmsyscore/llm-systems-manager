@@ -400,6 +400,7 @@ function statusChip(entry, placements, status) {
       chip.title = status.blocked;
       return chip;
     }
+    if (status.held) return el('span', 'pill warn ap-entry-chip', `${placed}/${want} · ${status.held} on hold`);
     const cls = placed >= want ? 'pill ok ap-entry-chip' : 'pill dim ap-entry-chip';
     return el('span', cls, `${placed}/${want} placed`);
   }

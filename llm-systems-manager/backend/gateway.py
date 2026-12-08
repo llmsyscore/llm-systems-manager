@@ -224,8 +224,10 @@ def _proxied_to_header(agent: dict) -> dict:
     return {}
 
 
-def _candidates(model_id, agent_id, provider="llama", advance_rr=True, affinity=None) -> list:
-    """Failover list: pin/picker (unless cooling), live hosts serving model_id, other live, non-live.
+def _candidates(model_id, agent_id, provider="llama", advance_rr=True, affinity=None,
+                include_held=False) -> list:
+    """Failover list: pin/picker (unless cooling), live hosts serving model_id, other live, non-live;
+    hosts on hold are left out unless include_held.
     With advance_rr, cooling hosts go last within their group, then least busy (RR breaks ties),
     and the conversation's host (affinity() -> key) follows the pin/picker when healthy and no
     busier; advance_rr=False resolves pin/picker but never advances pool RR (#625, #652)."""
@@ -233,7 +235,7 @@ def _candidates(model_id, agent_id, provider="llama", advance_rr=True, affinity=
 
     def _add(agent):
         aid = (agent or {}).get("agent_id")
-        if agent and aid and aid not in seen:
+        if agent and aid and aid not in seen and (include_held or agent_registry.hold_until(agent) is None):
             seen.add(aid)
             ordered.append(agent)
 
@@ -272,6 +274,9 @@ def _candidates(model_id, agent_id, provider="llama", advance_rr=True, affinity=
     for a in ordered:
         (live if agent_registry.agent_liveness(a) == "live" else rest).append(a)
     srv = _serving_agent_ids(provider, model_id) if model_id else set()
+    if (model_id and not include_held and _held_placed(provider, model_id)
+            and not any(a.get("agent_id") in srv for a in ordered)):
+        return []
     explicit = (_explicit_primary_id(primary, agent_id, provider, model_id)
                 if primary else None)
     # Stable sort: non-cooling explicit primary, serving hosts, not cooling, least busy
@@ -559,7 +564,30 @@ def _resolve(body: dict, provider):
     return model_id, (provider or _provider_for_model(model_id))
 
 
-def _no_backend(provider: str, errors: list) -> GatewayError:
+def _held_placed(provider: str, model_id: str) -> bool:
+    """True when a host on hold had model_id loaded when its hold began."""
+    try:
+        agents = (agent_registry.load_agents().get("agents") or {}).values()
+    except Exception as e:
+        _warn_pool_read_failed(e)
+        return False
+    return any(agent_registry.hold_until(a) is not None
+               and model_id in (((a or {}).get("hold_loaded") or {}).get(provider) or [])
+               for a in agents)
+
+
+def _hold_emptied(provider: str, model_id) -> bool:
+    """True when hosts on hold are why no candidate is left."""
+    try:
+        return bool(_candidates(model_id, None, provider, advance_rr=False, include_held=True))
+    except Exception as e:
+        log.warning("gateway: hold check failed: %s", e)
+        return False
+
+
+def _no_backend(provider: str, errors: list, model_id=None) -> GatewayError:
+    if not errors and _hold_emptied(provider, model_id):
+        return GatewayError(f"every {provider} backend is on hold", 503)
     if not errors:
         return GatewayError(f"no {provider} backend registered", 404, "no_backend")
     return GatewayError(f"no {provider} backend available", 503)
@@ -645,7 +673,7 @@ def complete_json(body: dict, *, label: str, provider=None) -> dict:
                       label, "timeout" if timed_out else "no_backend", "; ".join(errors) or "-")
         if timed_out:
             raise GatewayError("upstream timeout", 504, "timeout")
-        raise _no_backend(provider, errors)
+        raise _no_backend(provider, errors, model_id)
     finally:
         gateway_usage.client_end(client)
 
@@ -837,7 +865,7 @@ def _stream_chunks(model_id, provider: str, path: str, stream_body: dict, *, lab
                       label, "timeout" if timed_out else "no_backend", "; ".join(errors) or "-")
         if timed_out:
             raise GatewayError("upstream timeout", 504, "timeout")
-        raise _no_backend(provider, errors)
+        raise _no_backend(provider, errors, model_id)
     finally:
         gateway_usage.client_end(client)
 
@@ -938,6 +966,8 @@ def _handle_completion(sub: str, provider=None) -> Response:
                       caller, "; ".join(errors) or "-")
         gateway_usage.record_error()
         forecast_wiring.count_gateway(model_id, "errors")
+        if not errors and _hold_emptied(provider, model_id):
+            return _oai_error(f"every {provider} backend is on hold", 503)
         if not errors:
             # Zero candidates = nothing registered/configured for the provider —
             # a config state, not transient: non-retryable status + distinct type.
@@ -1091,7 +1121,7 @@ def _fetch_provider_models(provider: str, serving: "dict | None" = None,
     """Provider-tagged model entries merged from every candidate agent.
     serving accumulates model_id -> [agent_ids] of resident entries; catalog every listed entry."""
     merged, seen = [], {}
-    for agent in _candidates(None, None, provider, advance_rr=False):
+    for agent in _candidates(None, None, provider, advance_rr=False, include_held=True):
         r, _tried, _err = agent_registry.agent_request(
             "GET", agent, _MODELS_PATHS[provider],
             headers={"Authorization": f"Bearer {agent.get('token') or ''}"},

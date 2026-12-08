@@ -107,6 +107,7 @@
 #admin-agents .ag-ep .m-ver { font-size: 10.5px; color: var(--fg-dim); margin-top: 2px; }
 #admin-agents .ag-ep .ag-upd { font-size: 10.5px; color: var(--warn); font-weight: 600; margin-top: 2px; white-space: normal; line-height: 1.3; }
 #admin-agents .ag-ep .ag-upd .v { white-space: nowrap; }
+#admin-agents .ag-ep .ag-hold { font-size: 10.5px; color: var(--warn); font-weight: 600; margin-top: 2px; white-space: normal; line-height: 1.3; }
 #admin-agents .ag-ep .m-ver .cur { color: var(--fg-faint); }
 #admin-agents .ag-seen { font-family: var(--font-mono); font-size: 10.5px; color: var(--fg-muted); font-variant-numeric: tabular-nums; white-space: nowrap; margin-top: 2px; }
 #admin-agents .ag-seen .lbl { font-weight: 600; }

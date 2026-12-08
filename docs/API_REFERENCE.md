@@ -992,6 +992,17 @@ Controls whether this agent participates in the given provider's load-balancing 
 
 ---
 
+### `POST /api/agents/<agent_id>/hold` · `DELETE /api/agents/<agent_id>/hold`
+Puts a host on hold for a set time, or takes it off hold. A new hold records the models the host has loaded at that moment. While a host is on hold, Model Autopilot loads and unloads nothing on it and the gateway sends it no requests. The models it had loaded still count as placed, so Autopilot does not load them on another host. When a request can only go to held hosts (every host for the provider is on hold, or only a held host had the model loaded), the gateway answers 503 "every <provider> backend is on hold". To free a host's memory, put it on hold first and unload its models after. The hold ends by itself when the time runs out. `GET /api/agents` shows `hold_until` (epoch seconds), `hold_reason` and `hold_loaded` (`{provider: [model ids]}`) for a host on hold, and the host's row in **Admin → Agents** shows when the hold ends. The row's ⋯ menu has **Put on hold…** (a length from 15 minutes to 4 hours and a reason) and **End hold**. On **Admin → Gateway**, a model's status shows how many of its copies are on held hosts.
+
+**Access:** [Admin]
+
+**Body (POST):** `{"minutes": 30, "reason": "mactest run"}`. `minutes` is from 1 to 240; posting again replaces the end time.
+
+**Response (POST):** `{"ok": true, "hold_until": 1765180800.0, "hold_until_iso": "2026-12-08T08:00:00+00:00", "hold_reason": "mactest run"}`. **Response (DELETE):** `{"ok": true, "cleared": true}` (`false` when the host was not on hold).
+
+---
+
 ### `POST /api/agents/<agent_id>/cert-bundle`
 Delivers a signed TLS certificate bundle to an approved agent. Called automatically during the approval flow; not a UI-facing endpoint.
 

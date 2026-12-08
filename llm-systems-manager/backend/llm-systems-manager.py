@@ -183,7 +183,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.07-1"
+__version__ = "v2026.12.08-1"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -4353,7 +4353,7 @@ _AUDIT_PURGE_STATE: dict = {"ts": None, "removed": 0}
 AUDIT_EVENT_GROUPS: list[dict] = [
     {"key": "agent", "title": "Agents", "events": [
         {"key": "agent.lifecycle", "label": "Approve / disable / delete", "default_on": True},
-        {"key": "agent.control", "label": "Restart / self-update / redeploy", "default_on": True},
+        {"key": "agent.control", "label": "Restart / self-update / redeploy / hold", "default_on": True},
         {"key": "agent.config", "label": "Config file edits", "default_on": True},
         {"key": "agent.roles", "label": "Primary / pool / host role", "default_on": True},
         {"key": "agent.collection", "label": "Pause / resume collection", "default_on": True},
@@ -4413,6 +4413,7 @@ _AUDIT_LABELS: dict[str, str] = {
     "agent.host-role": "Changed the manager host role",
     "agent.global-config": "Changed agent auth settings", "agent.push-ca": "Pushed the CA bundle to agents",
     "agent.collection": "Paused or resumed collection",
+    "agent.hold": "Put a host on hold", "agent.hold-clear": "Took a host off hold",
     "agent.enrollment-secret": "Changed the agent enrollment secret",
     "security.flood": "Request flood on the open routes",
     "llama.mode-switch": "Switched llama-server to multi-model mode",
@@ -4496,6 +4497,8 @@ _AUDIT_ROUTES: list[tuple] = [
     ("PUT",    re.compile(r"^/api/agents/(?P<t>[^/]+)/config-file$"),  "agent.config-file",  "agent.config"),
     ("POST",   re.compile(r"^/api/agents/(?P<t>[^/]+)/gpu-device$"),   "agent.gpu-device",   "agent.config"),
     ("POST",   re.compile(r"^/api/agents/(?P<t>[^/]+)/collection$"),   "agent.collection",   "agent.collection"),
+    ("POST",   re.compile(r"^/api/agents/(?P<t>[^/]+)/hold$"),         "agent.hold",         "agent.control"),
+    ("DELETE", re.compile(r"^/api/agents/(?P<t>[^/]+)/hold$"),         "agent.hold-clear",   "agent.control"),
     ("POST",   re.compile(r"^/api/admin/push-ca-to-agents$"),          "agent.push-ca",      "agent.tls"),
     ("POST",   re.compile(r"^/api/admin/service/(?P<t>[^/]+)/restart$"), "service.restart",  "service.restart"),
     ("POST",   re.compile(r"^/api/admin/auth$"),                       "auth.mode-change",   "auth.mode"),
@@ -4598,7 +4601,7 @@ _AUDIT_PATH_PREFIXES = ("/api/admin/", "/api/agents/", "/api/llm/", "/api/lmstud
 
 _AUDIT_DETAIL_BODY_KEYS = ("model", "model_id", "agent", "agent_id", "kind", "set", "enabled",
                            "context_length", "n_gpu_layers", "role", "mode", "provider",
-                           "action", "entry", "name", "profile", "alias", "unit")
+                           "action", "entry", "name", "profile", "alias", "unit", "minutes", "reason")
 
 
 _AUDIT_DEFAULT_OFF = {ev["key"] for g in AUDIT_EVENT_GROUPS for ev in g["events"] if not ev["default_on"]}
