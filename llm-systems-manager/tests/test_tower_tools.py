@@ -562,6 +562,12 @@ def new_york(monkeypatch):
     time.tzset()
 
 
+@pytest.fixture
+def sept_clock(monkeypatch):
+    # Pins the wall clock just after the fixed September 2026 fixture dates.
+    monkeypatch.setattr(tt.time, "time", lambda: tt.parse_ts("2026-09-15T12:00:00+00:00"))
+
+
 def test_local_ts_rewrites_utc_stamps_in_the_local_zone_and_passes_junk_through(new_york):
     assert tt.local_ts("2026-09-12T12:00:00Z") == "2026-09-12T08:00:00-04:00"
     assert tt.local_ts("2026-01-12T12:00:00+00:00") == "2026-01-12T07:00:00-05:00"
@@ -602,7 +608,7 @@ def _ae_deps(monkeypatch, alert_rows, csv_text=""):
                         service_health=lambda: {}, gateway_entries=lambda: [], audit_rows=lambda *a, **k: [])
 
 
-def test_alert_rows_carry_closed_and_acknowledged_times_in_local_time(monkeypatch, new_york):
+def test_alert_rows_carry_closed_and_acknowledged_times_in_local_time(monkeypatch, new_york, sept_clock):
     row = {"alert_id": "a1", "rule_name": "GPU temp high", "severity": "critical", "status": "closed", "source_host": "box",
            "message": "hot", "created_at": "2026-09-12T12:00:00+00:00", "last_evaluated_at": "2026-09-12T12:30:00+00:00",
            "acknowledged_at": "2026-09-12T12:10:00+00:00", "closed_at": "2026-09-12T12:30:00+00:00"}
@@ -773,7 +779,7 @@ def test_alarm_search_pages_filters_and_groups(monkeypatch):
     assert fast["total"] == 3 and fast["next_offset"] is None
 
 
-def test_alarm_history_honours_status_severity_search_and_then_by(monkeypatch):
+def test_alarm_history_honours_status_severity_search_and_then_by(monkeypatch, sept_clock):
     deps = _ae_deps(monkeypatch, _ae_rows(30))
     hist = deps["alarm_history"]("90d", "rule", 10, None, None, {"status": "active", "then_by": "host"})
     assert hist["total"] == 15 and hist["by"][0]["key"] == "RAM high" and "by_host" in hist["by"][0]
