@@ -8,7 +8,7 @@ name: Label PR from linked issue
 # body) onto the PR itself.
 
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, ready_for_review]
 
 permissions:
@@ -59,9 +59,15 @@ jobs:
             }
 
             console.log(`Adding labels to PR #${context.payload.pull_request.number}: ${[...toAdd].join(", ")}`);
-            await github.rest.issues.addLabels({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              issue_number: context.payload.pull_request.number,
-              labels: [...toAdd],
-            });
+            try {
+              await github.rest.issues.addLabels({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.payload.pull_request.number,
+                labels: [...toAdd],
+              });
+            } catch (e) {
+              // Fork and dependabot PRs get a read-only token: log and finish.
+              if (e.status !== 403) throw e;
+              console.log(`Token cannot write labels on this PR (${e.message}); add them by hand.`);
+            }
