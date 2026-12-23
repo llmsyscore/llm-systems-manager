@@ -263,8 +263,9 @@ arriving, since those are pushed over this connection and have no polling fallba
 
 The web dashboard requires a username and password. Passwords are stored as one-way hashes (scrypt)
 and are never written in plain text anywhere. There are two access levels: **Admin** users can manage
-agents, users, alarm rules, and system configuration; **Operator** users can monitor the lab and
-control AI models but cannot change security settings or manage other users. The system also enforces
+agents, users, and system configuration, and delete alarm rules; **Operator** users can monitor the
+lab, control AI models, and add, edit, or turn off alarm rules, but cannot delete them, change
+security settings, or manage other users. The system also enforces
 automatic lockout after repeated failed login attempts to resist brute-force attacks.
 
 A session created over the HTTPS listener is stored in a separate `__Secure-session` cookie with

@@ -19,6 +19,7 @@ registration so the hot path doesn't pay an attribute lookup per request.
 from __future__ import annotations
 
 import base64
+import copy
 import hashlib
 import hmac as _hmac
 import html
@@ -100,6 +101,10 @@ MANAGER_AUTH_FILE: Optional[Path] = None
 # ── Private module state (populated by register_auth) ─────────────────
 _AUTH_WRITE_LOCK = threading.Lock()
 
+# (file key, parsed document) of the last manager_auth.json read.
+_AUTH_FILE_CACHE: "tuple[Optional[tuple], dict]" = (None, {})
+_auth_file_warned: Optional[str] = None  # last read failure logged
+
 _trusted_cidr_deny_last_log = 0.0  # throttle for the trusted_cidr deny diagnostic
 
 # AE version cache used by the login page footer.
@@ -180,24 +185,34 @@ def scrypt_verify(password: str, stored: str) -> bool:
 def auth_runtime() -> dict:
     """UI-managed overrides in data/manager_auth.json (mode + credential).
     When present, each field overrides the [manager.auth] TOML defaults — so
-    the admin tab can change auth without rewriting the operator's config."""
-    if not (MANAGER_AUTH_FILE and MANAGER_AUTH_FILE.is_file()):
+    the admin tab can change auth without rewriting the operator's config.
+    Parsed again only when the file on disk has changed; returns a copy."""
+    global _AUTH_FILE_CACHE, _auth_file_warned
+    if MANAGER_AUTH_FILE is None:
         return {}
-    # Retry once on JSONDecodeError to suppress the rare transient where the
-    # read catches the file mid-corruption window. A second read 10ms later
-    # almost always sees the recovered content.
-    for attempt in (1, 2):
-        try:
-            return json.loads(MANAGER_AUTH_FILE.read_text()) or {}
-        except json.JSONDecodeError as e:
-            if attempt == 2:
-                log.warning("manager_auth.json unreadable after retry: %s", e)
-            else:
-                time.sleep(0.01)
-        except Exception as e:
+    try:
+        st = MANAGER_AUTH_FILE.stat()
+        key = (str(MANAGER_AUTH_FILE), st.st_mtime_ns, st.st_size, st.st_ino)
+        cached_key, doc = _AUTH_FILE_CACHE
+        if key != cached_key:
+            raw = MANAGER_AUTH_FILE.read_text()
+            try:
+                doc = json.loads(raw)
+            except ValueError as e:
+                log.warning("manager_auth.json unreadable: %s", e)
+                doc = {}
+            if not isinstance(doc, dict):
+                doc = {}
+            _AUTH_FILE_CACHE = (key, doc)
+            _auth_file_warned = None
+        return copy.deepcopy(doc)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        if str(e) != _auth_file_warned:
+            _auth_file_warned = str(e)
             log.warning("manager_auth.json unreadable: %s", e)
-            return {}
-    return {}
+        return {}
 
 
 def auth_write(updates: dict) -> None:
@@ -658,6 +673,7 @@ def _auth_gate():
                 log.info("trusted_cidr: login required — remote_addr=%r not in admin_cidrs=%s",
                          flask_request.remote_addr, _agent_admin_allow())
         if _wants_json(path):
+            g.auth_refused = True
             return jsonify({"ok": False, "error": "authentication required",
                             "auth_required": True}), 401
         # Allowlisted pages (the companion) keep their destination through
@@ -671,10 +687,10 @@ def _auth_gate():
                                 "password_change_required": True}), 403
             nxt = safe_next(path)
             return redirect(f"/login?next={nxt}" if nxt else "/login")
-    if via_session and _foreign_origin():
-        return jsonify({"ok": False, "error": "cross-origin request refused"}), 403
     g.auth_role = role
     g.auth_user = session.get("user")
+    if _foreign_origin():
+        return jsonify({"ok": False, "error": "cross-origin request refused"}), 403
     if role != "admin" and _operator_denied(path):
         if _wants_json(path):
             return jsonify({"ok": False, "error": "operator role: forbidden",

@@ -887,13 +887,26 @@ server {
 
     location ~ ^/(login|api/agents/register|api/agents/[^/]+/(status|cert-bundle))$ {
         limit_req zone=lsm_anon burst=20 nodelay;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_pass http://127.0.0.1:5000;
     }
     location / {
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_pass http://127.0.0.1:5000;
     }
 }
 ```
+
+Keep both `proxy_set_header` lines, in every login mode:
+
+- **`Host`** is the address in the visitor's browser. The manager refuses a change that comes from a page at a different address, so without this line saving in the dashboard fails with `cross-origin request refused`.
+- **`X-Forwarded-For`** tells the manager that a request came through the proxy. An agent that registers through the proxy then waits for approval. Without this line, and with the proxy on the manager's own machine, every agent that registers through it is approved automatically.
+
+Apache sends `X-Forwarded-For` by itself; add `ProxyPreserveHost On` for the host. In HAProxy, add `option forwardfor`; it keeps the host by itself.
+
+At most 10 agents registered through the proxy can wait for approval at once. Approve them in Admin › Agents to let the next ones in.
 
 The Tools tab loads the tool pages straight from the tool ports (5447, or 5448 for HTTPS), not through the dashboard address. With a reverse proxy, either open ports 5447 and 5448 on the manager host so browsers can reach them, or give the proxy a second server that forwards `<proxy-host>:5448` to the manager's port 5448 and passes the `Host` header unchanged. When the manager uses its internal certificate, each browser must accept it for that port once: open `https://<host>:5448/tools-ping` in a tab and accept the certificate.
 

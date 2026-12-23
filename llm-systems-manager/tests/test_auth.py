@@ -91,6 +91,57 @@ class TestAuthRuntime:
         assert auth.auth_runtime() == payload
 
 
+class TestAuthRuntimeCache:
+    def _count_parses(self, monkeypatch):
+        calls = []
+        real = json.loads
+        monkeypatch.setattr(auth.json, "loads", lambda *a, **k: calls.append(1) or real(*a, **k))
+        return calls
+
+    def test_unchanged_file_is_parsed_once(self, temp_auth_file, monkeypatch):
+        temp_auth_file.write_text(json.dumps({"mode": "disabled"}))
+        calls = self._count_parses(monkeypatch)
+        assert [auth.auth_runtime() for _ in range(5)] == [{"mode": "disabled"}] * 5
+        assert len(calls) == 1
+
+    def test_unreadable_file_is_parsed_once(self, temp_auth_file, monkeypatch):
+        temp_auth_file.write_text("{broken")
+        calls = self._count_parses(monkeypatch)
+        assert auth.auth_runtime() == {} and auth.auth_runtime() == {}
+        assert len(calls) == 1
+
+    def test_a_mode_change_is_seen_on_the_next_call(self, temp_auth_file):
+        auth.auth_write({"mode": "disabled"})
+        assert auth.auth_runtime()["mode"] == "disabled"
+        auth.auth_write({"mode": "required"})
+        assert auth.auth_runtime()["mode"] == "required"
+
+    def test_a_removed_file_reads_as_empty(self, temp_auth_file):
+        temp_auth_file.write_text(json.dumps({"mode": "disabled"}))
+        assert auth.auth_runtime()["mode"] == "disabled"
+        temp_auth_file.unlink()
+        assert auth.auth_runtime() == {}
+
+    def test_callers_cannot_change_the_cached_copy(self, temp_auth_file):
+        temp_auth_file.write_text(json.dumps({"mode": "required"}))
+        auth.auth_runtime()["mode"] = "disabled"
+        assert auth.auth_runtime()["mode"] == "required"
+
+    def test_a_failed_read_is_retried_and_logged_once(self, temp_auth_file, monkeypatch, caplog):
+        temp_auth_file.write_text(json.dumps({"mode": "disabled"}))
+        with monkeypatch.context() as m:
+            def _denied(*_a, **_k):
+                raise PermissionError("denied")
+            m.setattr(type(temp_auth_file), "read_text", _denied)
+            assert auth.auth_runtime() == {} and auth.auth_runtime() == {}
+        assert len([r for r in caplog.records if "unreadable" in r.getMessage()]) == 1
+        assert auth.auth_runtime()["mode"] == "disabled"
+
+    def test_content_that_is_not_an_object_reads_as_empty(self, temp_auth_file):
+        temp_auth_file.write_text("[1, 2]")
+        assert auth.auth_runtime() == {}
+
+
 class TestAuthWrite:
     def test_writes_new_file(self, temp_auth_file):
         auth.auth_write({"username": "ops"})

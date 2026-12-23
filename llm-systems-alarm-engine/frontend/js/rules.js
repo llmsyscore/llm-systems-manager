@@ -3,6 +3,8 @@
 const RuleManager = {
     _unitOptions: ['%', '°C', 'W', 'ms', 'count', 'tps', 'Mbps', 'bytes', 'sessions'],
 
+    _canDelete: true,
+
     get rules() { return AppState.rules; },
 
     byId(id) { return AppState.rules.find(r => String(r.rule_id) === String(id)) || null; },
@@ -38,6 +40,17 @@ const RuleManager = {
             });
         }
         document.getElementById('rulesBody')?.addEventListener('click', (e) => this._onClick(e));
+        this.loadRole();
+    },
+
+    // Hides "Delete rule" when the manager reports a non-admin login.
+    async loadRole() {
+        try {
+            const r = await fetch('/api/me');
+            const me = r.ok ? await r.json() : null;
+            this._canDelete = !me?.role || me.role === 'admin';
+        } catch (_) { this._canDelete = true; }
+        if (!this._canDelete) this.render();
     },
 
     async _onClick(e) {
@@ -193,8 +206,7 @@ const RuleManager = {
             { act: 'quiet', glyph: '◔', label: 'Quiet hours…' },
             { act: 'metric', glyph: '↗', label: 'View metric' },
             { act: 'alerts', glyph: '≡', label: 'Open alerts for this rule' },
-            'hr',
-            { act: 'delete', glyph: '×', label: 'Delete rule', danger: true },
+            ...(this._canDelete ? ['hr', { act: 'delete', glyph: '×', label: 'Delete rule', danger: true }] : []),
         ]);
         return `<tr class="${r.enabled ? '' : 'off'}" data-id="${id}">
             <td class="c-sel">${toggleHtml(!!r.enabled, '', 'data-tip="' + (r.enabled ? 'Turn off' : 'Turn on') + '"')}</td>
@@ -248,7 +260,7 @@ const RuleManager = {
         const rule = this.byId(id);
         const ok = await ModalManager.confirm({
             title: 'Delete rule',
-            message: `Delete "${rule?.name || 'this rule'}"? Its open alerts stay in the ledger; nothing new will trigger.`,
+            message: `Delete "${rule?.name || 'this rule'}"? Its open alerts are closed and stay in the ledger; nothing new will trigger.`,
             confirmLabel: 'Delete', danger: true,
         });
         if (!ok) return;

@@ -105,6 +105,12 @@ def _fresh_anon_budget():
 
 
 @pytest.fixture(autouse=True)
+def _fresh_audit_refused(monkeypatch):
+    """Each test starts with no pending refused-request summary (#1519)."""
+    monkeypatch.setattr(manager_mod, "_AUDIT_REFUSED", manager_mod._AuditRefused())
+
+
+@pytest.fixture(autouse=True)
 def _no_enrollment_secret(monkeypatch):
     """Registration tests assume no enrollment secret unless they set one."""
     import agent_registry

@@ -65,12 +65,21 @@ def test_audit_match_skips_unaudited(method, path):
     assert manager_mod._audit_match(method, path) is None
 
 
+def _role_refused(monkeypatch):
+    """Admits every request without a login, then refuses it by role before any route runs."""
+    import auth
+    monkeypatch.setattr(auth, "auth_mode", lambda: "disabled")
+    monkeypatch.setattr(auth, "_bypass_role", lambda: "operator")
+    monkeypatch.setattr(auth, "_operator_denied", lambda _path: True)
+
+
 def test_audit_hook_records_denied_mutation(monkeypatch):
     conn = _mem_db()
     monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
+    _role_refused(monkeypatch)
     client = manager_mod.app.test_client()
     resp = client.post("/api/agents/deadbeef/approve")
-    assert resp.status_code in (401, 403)
+    assert resp.status_code == 403
     rows = conn.execute("SELECT * FROM audit_log").fetchall()
     assert len(rows) == 1
     row = rows[0]
@@ -106,9 +115,9 @@ def test_audit_record_prunes_past_cap(monkeypatch):
 def test_audit_hook_records_manual_unload_with_the_model_as_target(monkeypatch):
     conn = _mem_db()
     monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
+    _role_refused(monkeypatch)
     client = manager_mod.app.test_client()
-    resp = client.post("/api/lmstudio/unload", json={"model": "qwen3-30b"})
-    assert resp.status_code in (401, 403)
+    assert client.post("/api/lmstudio/unload", json={"model": "qwen3-30b"}).status_code == 403
     row = conn.execute("SELECT * FROM audit_log").fetchone()
     assert row["action"] == "lms.unload" and row["target"] == "qwen3-30b"
     assert row["outcome"] == "denied"
@@ -137,6 +146,7 @@ def test_audit_hook_skips_disabled_event(monkeypatch):
 
 
 def test_audit_hook_drops_test_tagged_requests_unless_saved(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     _cfg(monkeypatch, save_automated=False, disabled=set())
     c = manager_mod.app.test_client()
@@ -180,6 +190,7 @@ def test_audit_hook_keeps_failed_logins_for_automated_actors(monkeypatch):
 
 
 def test_audit_hook_records_bypass_auth_kind_and_agent_detail(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     monkeypatch.setattr(manager_mod, "_require_admin", lambda: None)
     monkeypatch.setattr(manager_mod.agent_registry, "load_agents",
@@ -192,6 +203,7 @@ def test_audit_hook_records_bypass_auth_kind_and_agent_detail(monkeypatch):
 
 
 def test_audit_hook_records_error_detail(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     monkeypatch.setattr(manager_mod, "_require_admin", lambda: None)
     c = manager_mod.app.test_client()
@@ -260,6 +272,7 @@ def test_settings_detail_records_old_and_new_and_masks_secrets(monkeypatch):
 
 
 def test_load_detail_carries_model_and_agent(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     monkeypatch.setattr(manager_mod.agent_registry, "load_agents",
                         lambda: {"agents": {"a1": {"hostname": "lms-box", "status": "approved"}}})
@@ -420,6 +433,7 @@ def test_audit_reload_config_uses_catalog_defaults_when_unset(monkeypatch):
 
 
 def test_source_header_only_counts_from_loopback(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     _cfg(monkeypatch, save_automated=False, disabled=set())
     c = manager_mod.app.test_client()
@@ -505,6 +519,7 @@ def test_lockout_is_audited_as_denied_with_reason(monkeypatch):
 
 
 def test_user_create_targets_the_new_username(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     manager_mod.app.test_client().post("/api/admin/users", json={"username": "newbie", "password": "x" * 12, "role": "operator"})
     row = conn.execute("SELECT target, detail FROM audit_log").fetchone()
@@ -545,6 +560,7 @@ def test_audit_list_never_emits_nan_or_infinity(monkeypatch):
 
 
 def test_audit_hook_stores_non_finite_detail_values_as_null(monkeypatch):
+    _role_refused(monkeypatch)
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     _cfg(monkeypatch, disabled=set())
     monkeypatch.setattr(manager_mod, "_audit_detail",
@@ -556,6 +572,7 @@ def test_audit_hook_stores_non_finite_detail_values_as_null(monkeypatch):
 
 def test_audit_hook_failure_is_logged_at_warning(monkeypatch, caplog):
     """#853: a dropped audit row must surface at the running log level."""
+    _role_refused(monkeypatch)
     def boom():
         raise sqlite3.OperationalError("database is locked")
     monkeypatch.setattr(manager_mod, "get_audit_db", boom)
@@ -594,3 +611,114 @@ def test_reportcard_build_switch_writes_the_activate_route_row(monkeypatch):
     assert (row["action"], row["event"], row["actor"], row["path"], row["outcome"]) == \
         ("llama.build-switch", "config.server", "ops", "/api/llm/builds/activate", "error")
     assert json.loads(row["detail"])["path"] == "/o/llama-b/bin/llama-server"
+
+
+# ── #1519: refused anonymous writes are summarized ───────────────────────
+
+def _refused_setup(monkeypatch):
+    import auth
+    conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
+    monkeypatch.setattr(auth, "auth_mode", lambda: "required")
+    _cfg(monkeypatch, disabled=set())
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(manager_mod, "_AUDIT_REFUSED", manager_mod._AuditRefused(now=lambda: clock["now"]))
+    return conn, clock
+
+
+def test_refused_anonymous_writes_share_one_row_per_window(monkeypatch):
+    conn, clock = _refused_setup(monkeypatch)
+    c = manager_mod.app.test_client()
+    for i in range(20):
+        r = c.post(f"/api/agents/a{i}/approve", environ_base={"REMOTE_ADDR": f"192.0.2.{i % 8}"})
+        assert r.status_code == 401
+    assert c.post("/api/admin/export/manager", headers={"Authorization": "Bearer junk"}).status_code == 401
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+    clock["now"] += 60
+    manager_mod._AUDIT_REFUSED.flush()
+    manager_mod._AUDIT_REFUSED.flush()
+    rows = conn.execute("SELECT * FROM audit_log").fetchall()
+    assert len(rows) == 1
+    row, detail = rows[0], json.loads(rows[0]["detail"])
+    assert (row["action"], row["event"], row["status"], row["outcome"], row["auth"]) == \
+        ("security.refused", "security.flood", 401, "denied", "internal")
+    assert (detail["refused"], detail["with_token"], detail["address_count"]) == (21, 1, 9)
+    assert detail["addresses"].split(", ")[0] == "192.0.2.0 ×3"
+    assert len(detail["addresses"].split(", ")) == 5
+    assert detail["actions"] == "agent.approve ×20, backup.export ×1"
+
+
+def test_a_refusal_after_the_window_writes_the_earlier_summary(monkeypatch):
+    conn, clock = _refused_setup(monkeypatch)
+    c = manager_mod.app.test_client()
+    c.post("/api/agents/a1/approve")
+    clock["now"] += 61
+    c.post("/api/agents/a1/approve")
+    row = conn.execute("SELECT detail FROM audit_log").fetchone()
+    assert json.loads(row["detail"])["refused"] == 1
+    manager_mod._AUDIT_REFUSED.flush(force=True)
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 2
+
+
+def test_refused_summary_follows_the_flood_switch(monkeypatch):
+    conn, clock = _refused_setup(monkeypatch)
+    _cfg(monkeypatch, disabled={"security.flood"})
+    manager_mod.app.test_client().post("/api/agents/a1/approve")
+    manager_mod._AUDIT_REFUSED.flush(force=True)
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0
+
+
+def test_refused_summary_never_reaches_system_health():
+    row = {"action": "security.refused", "outcome": "denied", "actor": "", "detail": None, "target": None}
+    assert "security.refused" not in manager_mod._RECENT_ACTIONS
+    assert manager_mod._recent_row(row) is None
+    assert manager_mod._audit_label("security.refused") == "Refused requests without a login"
+
+
+def test_refusals_count_even_when_their_own_event_is_off(monkeypatch):
+    conn, clock = _refused_setup(monkeypatch)
+    _cfg(monkeypatch, disabled={"config.layout"})
+    manager_mod.app.test_client().post("/api/layout", json={})
+    manager_mod._AUDIT_REFUSED.flush(force=True)
+    assert conn.execute("SELECT action FROM audit_log").fetchone()["action"] == "security.refused"
+
+
+def test_refused_address_tracking_is_bounded(monkeypatch):
+    conn, clock = _refused_setup(monkeypatch)
+    monkeypatch.setattr(manager_mod, "_AUDIT_REFUSED_MAX_KEYS", 3)
+    for i in range(10):
+        manager_mod._AUDIT_REFUSED.note(f"192.0.2.{i}", "agent.approve")
+    assert len(manager_mod._AUDIT_REFUSED._ips) == 3 and manager_mod._AUDIT_REFUSED._count == 10
+
+
+def test_the_purge_loop_writes_a_due_summary(monkeypatch):
+    conn, clock = _refused_setup(monkeypatch)
+    monkeypatch.setattr(manager_mod, "_audit_purge", lambda: 0)
+    manager_mod._AUDIT_REFUSED.note("192.0.2.1", "agent.approve")
+    clock["now"] += 60
+    monkeypatch.setattr(manager_mod, "_shutting_down", False)
+    monkeypatch.setattr(manager_mod.time, "sleep",
+                        lambda _s: setattr(manager_mod, "_shutting_down", True))
+    manager_mod._audit_purge_loop()
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 1
+
+
+def test_source_header_is_ignored_on_a_forwarded_request():
+    hdr = {"X-LLMSys-Source": "test"}
+    local = {"REMOTE_ADDR": "127.0.0.1"}
+    with manager_mod.app.test_request_context("/", headers=hdr, environ_base=local):
+        assert manager_mod._audit_auth_kind() == "test"
+    with manager_mod.app.test_request_context("/", headers={**hdr, "X-Forwarded-For": "192.0.2.7"}, environ_base=local):
+        assert manager_mod._audit_auth_kind() == "bypass"
+
+
+def test_a_cross_origin_refusal_names_the_signed_in_user(monkeypatch):
+    import auth
+    conn, clock = _refused_setup(monkeypatch)
+    monkeypatch.setattr(auth, "_live_role_for_session", lambda: ("admin", True))
+    monkeypatch.setattr(auth, "_session_must_change", lambda: False)
+    c = manager_mod.app.test_client()
+    with c.session_transaction() as s:
+        s["auth_ok"] = True; s["user"] = "ops"; s["role"] = "admin"
+    assert c.post("/api/agents/a1/approve", headers={"Origin": "http://other.example"}).status_code == 403
+    row = conn.execute("SELECT actor, role, status FROM audit_log").fetchone()
+    assert (row["actor"], row["role"], row["status"]) == ("ops", "admin", 403)
