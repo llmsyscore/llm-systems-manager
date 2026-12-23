@@ -451,6 +451,14 @@ def _remote_is_loopback(remote_addr: str) -> bool:
     return ip.is_loopback
 
 
+_FORWARDED_ADDR_HEADERS = ("X-Forwarded-For", "Forwarded", "X-Real-IP")
+
+
+def direct_local_caller(remote_addr: str, headers) -> bool:
+    """True for a loopback caller whose request carries no forwarded-address header."""
+    return _remote_is_loopback(remote_addr) and not any(h in headers for h in _FORWARDED_ADDR_HEADERS)
+
+
 def is_local_bind_url(bind_url: str) -> bool:
     """True when the agent advertises a loopback or this-host URL — eligible for auto-approval.
 
@@ -1813,10 +1821,11 @@ def _agents_register():
                 "status": agent.get("status", "pending"),
             }), 403
 
-        # The same address registering the same hostname again gets its waiting
-        # record back instead of a second row; nothing on the record changes.
-        repeat = next(((aid, a) for aid, a in matches
-                       if (a.get("registered_from") or "") == remote), None)
+        # Unless approved outright, the same address registering the same hostname
+        # again gets its waiting record back unchanged instead of a second row.
+        auto_approve = direct_local_caller(remote, flask_request.headers)
+        repeat = None if auto_approve else next(
+            ((aid, a) for aid, a in matches if (a.get("registered_from") or "") == remote), None)
         if repeat:
             agent_id, agent = repeat
             log.info("agent registration repeated while pending: id=%s hostname=%s remote=%s",
@@ -1828,9 +1837,8 @@ def _agents_register():
                 "approval_url": f"/?tab=admin#agent={agent_id}",
             })
 
-        # Auto-approve only registrations from a loopback source (co-located
-        # agent); every other caller lands in "pending" for manual approval.
-        auto_approve = _remote_is_loopback(remote)
+        # A direct registration from this host is approved; every other caller
+        # lands in "pending" for manual approval.
         if not auto_approve:
             if not enrollment_state(data)["open"]:
                 log.info("agent registration refused: enrollment closed (hostname=%s from=%s)",

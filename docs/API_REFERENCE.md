@@ -1526,6 +1526,8 @@ Returns paginated entries from the admin action audit log (who did what, from wh
 
 **Response:** `{"ok": true, "total": <count>, "page_size": <n>, "entries": [{"ts", "actor", "role", "ip", "auth": "session"|"token"|"bypass"|"test"|"internal", "method", "path", "action", "target", "status", "outcome", "event", "group", "label", "detail": {...} | null}, ...]}`. `detail` is a parsed object (e.g. settings old→new values, with secrets masked and the list clipped at 20 changes).
 
+Changes refused because the caller was not signed in are not listed one by one. They are added up, and a `security.refused` row ("Refused requests without a login") is written a minute after the first one. Its `detail` holds the count (`refused`), how many carried an unknown token (`with_token`), the number of different addresses (`address_count`), and the five busiest `addresses` and `actions`. This includes actions whose own logging is switched off. Failed logins keep their own rows. The "Request floods · refused requests without a login" switch in the Audit Log settings turns these rows on or off.
+
 ---
 
 ### `GET /api/admin/audit-log/stats`
@@ -2021,10 +2023,14 @@ Updates an existing rule's definition.
 ### `DELETE /api/alarm/rules`
 Deletes all alarm rules. Use with caution — this cannot be undone.
 
+**Access:** [Admin]
+
 ---
 
 ### `DELETE /api/alarm/rules/<rule_id>`
-Deletes a single alarm rule.
+Deletes a single alarm rule and closes its open alerts.
+
+**Access:** [Admin]
 
 ---
 

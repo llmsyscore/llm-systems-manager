@@ -457,6 +457,25 @@ class TestOriginCheck:
             r = self._post(c, Origin="http://mgr.example:5447")
         assert r.status_code == 403 and r.get_json()["error"] == "cross-origin request refused"
 
+    @pytest.mark.parametrize("mode", ["disabled", "trusted_cidr"])
+    def test_modes_without_a_login_check_the_origin_too(self, monkeypatch, mode):
+        monkeypatch.setattr(auth, "auth_mode", lambda: mode)
+        monkeypatch.setattr(auth, "_bypass_role", lambda: "admin")
+        monkeypatch.setattr(auth, "_admin_ip_allowed", lambda _ip: True)
+        with M.app.test_client() as c:
+            r = self._post(c, Origin="http://other.example")
+            assert r.status_code == 403 and r.get_json()["error"] == "cross-origin request refused"
+            assert self._post(c, Origin="null").status_code == 403
+            assert self._post(c, Origin="http://mgr.example:5000").status_code == 405
+            assert self._post(c).status_code == 405
+
+    def test_a_gateway_key_call_from_another_origin_passes_the_gate(self, monkeypatch):
+        monkeypatch.setattr(auth, "auth_mode", lambda: "disabled")
+        monkeypatch.setattr(auth, "_gateway_api_keys", lambda: ["k-one"])
+        with M.app.test_request_context("/api/gateway/v1/chat/completions", method="POST",
+                                        headers={"Origin": "http://other.example", "Authorization": "Bearer k-one"}):
+            assert auth._auth_gate() is None
+
     def test_null_origin_is_refused(self):
         with M.app.test_client() as c:
             _admin(c, host="mgr.example:5000")

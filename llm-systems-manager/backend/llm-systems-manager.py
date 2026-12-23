@@ -183,7 +183,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.11-1"
+__version__ = "v2026.12.22-2"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -4381,7 +4381,7 @@ AUDIT_EVENT_GROUPS: list[dict] = [
     {"key": "service", "title": "Services", "events": [
         {"key": "service.restart", "label": "Service restart", "default_on": True},
         {"key": "alarm.actions", "label": "Alarm acknowledge · rules", "default_on": True},
-        {"key": "security.flood", "label": "Request flood on the open routes", "default_on": True}]},
+        {"key": "security.flood", "label": "Request floods · refused requests without a login", "default_on": True}]},
     {"key": "auto", "title": "Autopilot", "events": [
         {"key": "autopilot.toggle", "label": "Enable / disable", "default_on": True},
         {"key": "autopilot.proposal", "label": "Proposal apply / dismiss", "default_on": True},
@@ -4416,6 +4416,7 @@ _AUDIT_LABELS: dict[str, str] = {
     "agent.hold": "Put a host on hold", "agent.hold-clear": "Took a host off hold",
     "agent.enrollment-secret": "Changed the agent enrollment secret",
     "security.flood": "Request flood on the open routes",
+    "security.refused": "Refused requests without a login",
     "llama.mode-switch": "Switched llama-server to multi-model mode",
     "llama.settings-save": "Saved the detected llama-server settings",
     "lms.settings-save": "Saved the detected LM Studio settings",
@@ -4631,7 +4632,8 @@ def _audit_reload_config() -> None:
 _AUDIT_EVENT_BY_ACTION: dict[str, str] = {"tower.violation": "tower.violation", "tower.playbook.auto": "tower.action",
                                           "jobs.failed": "jobs", "forecast.run": "forecast.run",
                                           "forecast.dismiss": "forecast.dismiss",
-                                          "security.flood": "security.flood"}
+                                          "security.flood": "security.flood",
+                                          "security.refused": "security.flood"}
 
 
 def _audit_event_for(action: str) -> str:
@@ -4689,13 +4691,11 @@ def _audit_match(method: str, path: str) -> "tuple[str, str | None, str] | None"
     return None
 
 
-_AUDIT_LOOPBACK = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-
-
 def _audit_auth_kind() -> str:
-    """How the caller was admitted: session | token | bypass | test (loopback only)."""
+    """How the caller was admitted: session | token | bypass | test (direct local callers only)."""
     src = (flask_request.headers.get("X-LLMSys-Source") or "").lower()
-    if src.startswith(("test", "smoke")) and (flask_request.remote_addr or "") in _AUDIT_LOOPBACK:
+    if src.startswith(("test", "smoke")) and agent_registry.direct_local_caller(
+            flask_request.remote_addr or "", flask_request.headers):
         return "test"
     if (flask_request.headers.get("Authorization") or "").lower().startswith("bearer "):
         return "token"
@@ -4828,6 +4828,62 @@ def _audit_flood(requests: int, refused: int, limit: int) -> None:
         log.warning("audit row dropped for security.flood", exc_info=True)
 
 
+_AUDIT_REFUSED_WINDOW_S = 60
+_AUDIT_REFUSED_SHOWN = 5
+_AUDIT_REFUSED_MAX_KEYS = 1000
+
+
+class _AuditRefused:
+    """Counts refused anonymous writes; flush() writes one summary row per window."""
+
+    def __init__(self, now=time.monotonic) -> None:
+        self._now = now
+        self._lock = threading.Lock()
+        self._reset()
+
+    def _reset(self) -> None:
+        self._since = 0.0
+        self._count = 0
+        self._with_token = 0
+        self._ips: dict = {}
+        self._actions: dict = {}
+
+    def note(self, ip: str, action: str, with_token: bool = False) -> None:
+        """Counts one refusal by address and by action."""
+        self.flush()
+        with self._lock:
+            if not self._count:
+                self._since = self._now()
+            self._count += 1
+            self._with_token += bool(with_token)
+            for seen, value in ((self._ips, ip), (self._actions, action[:80])):
+                if value and (value in seen or len(seen) < _AUDIT_REFUSED_MAX_KEYS):
+                    seen[value] = seen.get(value, 0) + 1
+
+    def flush(self, force: bool = False) -> None:
+        """Writes the summary row once the window is over; force skips the wait."""
+        def top(seen):
+            busiest = sorted(seen.items(), key=lambda kv: -kv[1])[:_AUDIT_REFUSED_SHOWN]
+            return ", ".join(f"{k} ×{n}" for k, n in busiest)
+        with self._lock:
+            if not self._count or not (force or self._now() - self._since >= _AUDIT_REFUSED_WINDOW_S):
+                return
+            detail = {"refused": self._count, "with_token": self._with_token, "address_count": len(self._ips),
+                      "addresses": top(self._ips), "actions": top(self._actions)}
+            self._reset()
+        if "security.flood" in _AUDIT_CFG["disabled"]:
+            return
+        try:
+            _audit_record((
+                datetime.now(timezone.utc).isoformat(timespec="seconds"), "", "", "-", "internal", "", "",
+                "security.refused", None, 401, "denied", json.dumps(detail, ensure_ascii=False), "security.flood"))
+        except Exception:
+            log.warning("audit row dropped for security.refused", exc_info=True)
+
+
+_AUDIT_REFUSED = _AuditRefused()
+
+
 def _audit_purge(now=None) -> int:
     """Delete rows older than retention_days; returns the count removed."""
     days = int(_AUDIT_CFG.get("retention_days") or 0)
@@ -4855,6 +4911,7 @@ def _audit_purge_loop() -> None:
         while slept < _AUDIT_PURGE_INTERVAL_S and not _shutting_down:
             time.sleep(0.5)
             slept += 0.5
+            _AUDIT_REFUSED.flush()
 
 
 def _start_audit_purge_thread() -> None:
@@ -4874,10 +4931,13 @@ def _audit_after_request(resp):
         if matched is None:
             return resp
         action, target, event = matched
-        if event in _AUDIT_CFG["disabled"]:
-            return resp
         auth_kind = _audit_auth_kind()
         if auth_kind == "test" and not _AUDIT_CFG["save_automated"]:
+            return resp
+        if getattr(_flask_g, "auth_refused", False):
+            _AUDIT_REFUSED.note(flask_request.remote_addr or "", action, auth_kind == "token")
+            return resp
+        if event in _AUDIT_CFG["disabled"]:
             return resp
         if target is None and action in _AUDIT_BODY_TARGET_ACTIONS:
             target = _audit_body_target()
@@ -11401,6 +11461,8 @@ if __name__ == "__main__":
             agent_registry.save_agents(agent_registry.load_agents())
         except Exception as e:
             log.warning("registry flush on shutdown failed: %s", e)
+        with best_effort("graceful stop: write refused-request summary", log=log):
+            _AUDIT_REFUSED.flush(force=True)
         # Wake every SSE generator so its queue.get() returns and the
         # `while not _shutting_down` guard exits the loop.
         with best_effort("graceful stop: wake SSE subscribers", log=log):

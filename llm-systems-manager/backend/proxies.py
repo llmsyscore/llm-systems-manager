@@ -936,6 +936,9 @@ def _alarm_admin_required(path: str) -> bool:
     # that already lives behind the same reasoning.
     if flask_request.method == "DELETE" and p.startswith("alerts"):
         return True
+    # Deleting one rule or all of them.
+    if flask_request.method == "DELETE" and (p == "rules" or p.startswith("rules/")):
+        return True
     # bulk carries the verb in the body, so the path alone can't classify it.
     if p == "alerts/bulk":
         body = flask_request.get_json(silent=True)
@@ -1145,7 +1148,7 @@ def register_routes(app, ctx, *,
     def proxy_alarm_engine(path):
         """Catch-all proxy for /api/alarm/... → alarm engine. admin/* and
         dbstats (DB internals) get the same IP gate as native admin routes
-        before forwarding (security #124), as does retiring an alert."""
+        before forwarding (security #124), as do retiring an alert and deleting a rule."""
         if _alarm_path_ambiguous(path):
             return _proxy_error("Invalid alarm engine path", 400)
         if _alarm_admin_required(path):

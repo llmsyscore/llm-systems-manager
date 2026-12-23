@@ -1338,6 +1338,32 @@ class TestAlarmProxyAdminGate:
     def test_policy_writes_stay_open_to_operators(self, path, method):
         assert self._ctx(path, method=method) is False
 
+    @pytest.mark.parametrize("path", ["rules", "rules/", "rules/abc"])
+    def test_deleting_rules_requires_admin(self, path):
+        assert self._ctx(path, method="DELETE") is True
+
+    @pytest.mark.parametrize("path,method", [("rules", "POST"), ("rules/abc", "PUT"), ("rules/abc/toggle", "PATCH")])
+    def test_other_rule_writes_stay_open_to_operators(self, path, method):
+        assert self._ctx(path, method=method) is False
+
+    def test_an_admin_can_still_delete_rules(self, monkeypatch):
+        import proxies
+        monkeypatch.setattr(proxies, "_proxy_alarm_engine", lambda path: ("relayed", 200))
+        monkeypatch.setattr(auth, "auth_mode", lambda: "required")
+        monkeypatch.setattr(M, "_admin_ip_allowed", lambda _ip: True)
+        with M.app.test_client() as c:
+            with c.session_transaction() as s:
+                s["auth_ok"] = True
+                s["role"] = "admin"
+            one = c.delete("/api/alarm/rules/abc")
+            every = c.delete("/api/alarm/rules")
+        assert (one.status_code, every.status_code) == (200, 200)
+
+    def test_the_operator_cannot_delete_rules_end_to_end(self, operator):
+        every = operator.delete("/api/alarm/rules")
+        one = operator.delete("/api/alarm/rules/abc")
+        assert (one.status_code, every.status_code) == (403, 403)
+
     def test_delete_of_an_alert_is_gated(self):
         assert self._ctx("alerts/abc-123", method="DELETE") is True
 

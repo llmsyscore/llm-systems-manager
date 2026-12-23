@@ -114,6 +114,27 @@ class TestUntouchedPaths:
             r = _register(c, remote="127.0.0.1", bind_url="http://127.0.0.1:8765")
         assert r.status_code == 200 and r.get_json()["status"] == "approved"
 
+    @pytest.mark.parametrize("header", ["X-Forwarded-For", "Forwarded", "X-Real-IP"])
+    def test_forwarded_loopback_registration_is_not_auto_approved(self, store, mode, header):
+        fwd = {header: "for=192.0.2.7" if header == "Forwarded" else "192.0.2.7"}
+        mode("closed")
+        with M.app.test_client() as c:
+            assert _register(c, remote="127.0.0.1", headers=fwd).status_code == 503
+        assert store["agents"] == {}
+        mode("open")
+        with M.app.test_client() as c:
+            r = _register(c, remote="127.0.0.1", headers=fwd)
+        assert r.get_json()["status"] == "pending" and "token" not in r.get_json()
+
+    def test_a_forwarded_pending_row_does_not_hold_up_the_local_agent(self, store, mode):
+        mode("open")
+        with M.app.test_client() as c:
+            fwd = _register(c, remote="127.0.0.1", headers={"X-Forwarded-For": "192.0.2.7"}).get_json()
+            own = _register(c, remote="127.0.0.1", fingerprint="sha256:" + "ee" * 32).get_json()
+        assert fwd["status"] == "pending" and own["status"] == "approved"
+        assert own["agent_id"] != fwd["agent_id"]
+        assert store["agents"][fwd["agent_id"]]["status"] == "pending"
+
     def test_approved_agent_re_registers_with_its_token(self, store, mode):
         mode("closed")
         store["agents"]["a1"] = _rec("a1", status="approved")
