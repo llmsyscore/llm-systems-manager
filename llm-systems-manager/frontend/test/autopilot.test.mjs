@@ -181,6 +181,27 @@ describe("model/placement datalists (#472)", () => {
   });
 });
 
+describe("a refused proposal action shows why (#1533)", () => {
+  it.each(["applyProposal", "dismissProposal"])("%s puts the server's reason on the status line", async fn => {
+    document.body.innerHTML = '<span id="apSaveStatus"></span>';
+    vi.stubGlobal("fetch", vi.fn(url => Promise.resolve(String(url).includes("/proposals/")
+      ? {ok: false, status: 409, json: () => Promise.resolve({error: "Autopilot is busy"})}
+      : {ok: true, json: () => Promise.resolve(
+        {state: {enabled: false, entries: [], hosts: {}}, proposals: [], last_plan_ts: null})})));
+    await AP[fn]("p1");
+    expect(document.getElementById("apSaveStatus").textContent).toBe("✗ Autopilot is busy");
+  });
+  it("shows a network failure", async () => {
+    document.body.innerHTML = '<span id="apSaveStatus"></span>';
+    vi.stubGlobal("fetch", vi.fn(url => String(url).includes("/proposals/")
+      ? Promise.reject(new Error("offline"))
+      : Promise.resolve({ok: true, json: () => Promise.resolve(
+        {state: {enabled: false, entries: [], hosts: {}}, proposals: [], last_plan_ts: null})})));
+    await AP.applyProposal("p1");
+    expect(document.getElementById("apSaveStatus").textContent).toBe("✗ offline");
+  });
+});
+
 describe("plan now surfaces the tick result (#472)", () => {
   it("reports a satisfied fleet when the tick finds zero actions", async () => {
     document.body.innerHTML = '<span id="apSaveStatus"></span>';

@@ -14,8 +14,10 @@ A1, A2 = "a" * 32, "b" * 32
 
 
 @pytest.fixture(autouse=True)
-def _reset_sizes_cache():
-    """Module-level cache/guard must not leak state between tests."""
+def _reset_sizes_cache(monkeypatch):
+    """Module-level cache/guard must not leak state between tests; fake agents count as live."""
+    monkeypatch.setattr(agent_registry, "agent_liveness", lambda a: "live")
+    monkeypatch.setattr(ap, "_sizes_skipped", set())
     ap._sizes_cache["ts"] = 0.0
     ap._sizes_cache["sizes"] = {}
     ap._sizes_cache["layers"] = {}
@@ -245,8 +247,8 @@ def test_prod_model_sizes_no_refetch_within_ttl(monkeypatch):
     ap._sizes_cache["ts"] = ap.time.time()
     ap._sizes_cache["sizes"] = {"llama:m1": 4096}
     monkeypatch.setattr(ap, "_refresh_model_sizes", lambda: (calls.append(1), ({}, {}))[1])
-    assert ap._prod_model_sizes() == {"llama:m1": 4096}
-    assert ap._prod_model_sizes() == {"llama:m1": 4096}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:m1": 4096}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:m1": 4096}
     assert calls == []
 
 
@@ -256,43 +258,77 @@ def test_prod_model_sizes_refetches_after_ttl_expires(monkeypatch):
     ap._sizes_cache["sizes"] = {"llama:old": 1}
     monkeypatch.setattr(ap, "_refresh_model_sizes",
                         lambda: (calls.append(1), ({"llama:new": 2}, {}))[1])
-    assert ap._prod_model_sizes() == {"llama:new": 2}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:new": 2}
     assert len(calls) == 1
     # Cache is fresh now — a second call must not fan out again.
-    assert ap._prod_model_sizes() == {"llama:new": 2}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:new": 2}
     assert len(calls) == 1
 
 
-def test_prod_model_gpu_layers_shares_cache_no_double_fanout(monkeypatch):
-    """Calling sizes then gpu_layers in the same cycle triggers exactly one
-    fan-out — gpu_layers never re-fetches what sizes already refreshed."""
+def test_one_refresh_fills_both_readers(monkeypatch):
     calls = []
-    ap._sizes_cache["ts"] = 0.0
-
-    def _fake_refresh():
-        calls.append(1)
-        return {"llama:m1": 4096}, {"llama:m1": 0}
-    monkeypatch.setattr(ap, "_refresh_model_sizes", _fake_refresh)
-
+    monkeypatch.setattr(ap, "_refresh_model_sizes",
+                        lambda: (calls.append(1), ({"llama:m1": 4096}, {"llama:m1": 0}))[1])
+    ap._prod_model_sizes_and_layers()
     assert ap._prod_model_sizes() == {"llama:m1": 4096}
     assert ap._prod_model_gpu_layers() == {"llama:m1": 0}
-    assert len(calls) == 1
+    assert calls == [1]
 
 
-def test_prod_model_gpu_layers_triggers_refresh_when_called_first(monkeypatch):
-    """Order independence: gpu_layers can be the one that triggers the
-    (only) fan-out if sizes hasn't been called yet this cycle."""
-    calls = []
-    ap._sizes_cache["ts"] = 0.0
+def test_background_pass_refreshes_sizes_before_the_tick(monkeypatch):
+    seen = []
+    monkeypatch.setattr(ap, "_refresh_model_sizes", lambda: ({"llama:m1": 5}, {}))
+    monkeypatch.setattr(ap.RECONCILER, "tick", lambda now: seen.append(ap._prod_model_sizes()))
+    ap._sizes_ready.clear()
+    try:
+        assert ap.wait_model_sizes(0) is False
+        ap._background_pass()
+        assert ap.wait_model_sizes(0) is True
+    finally:
+        ap._sizes_ready.set()
+    assert seen == [{"llama:m1": 5}]
 
-    def _fake_refresh():
-        calls.append(1)
-        return {"llama:m1": 4096}, {"llama:m1": 32}
-    monkeypatch.setattr(ap, "_refresh_model_sizes", _fake_refresh)
 
-    assert ap._prod_model_gpu_layers() == {"llama:m1": 32}
-    assert ap._prod_model_sizes() == {"llama:m1": 4096}
-    assert len(calls) == 1
+def test_a_failed_refresh_still_remembers_the_down_agents(monkeypatch):
+    agents = {A2: {"status": "approved", "capabilities": {"llama": True}, "hostname": "h2"}}
+    monkeypatch.setattr(agent_registry, "load_agents", lambda: {"agents": agents})
+    monkeypatch.setattr(agent_registry, "agent_liveness", lambda a: "down")
+
+    def boom():
+        raise RuntimeError("bad body")
+    monkeypatch.setattr(ap, "_refresh_model_sizes", boom)
+    ap._prod_model_sizes_and_layers()
+    assert ap._sizes_skipped == {A2} and ap._skipped_agent_is_back() is False
+    monkeypatch.setattr(agent_registry, "agent_liveness", lambda a: "live")
+    assert ap._skipped_agent_is_back() is True
+
+
+def test_an_unreadable_agent_list_does_not_stop_the_tick(monkeypatch):
+    monkeypatch.setattr(ap, "_sizes_skipped", {A1})
+
+    def boom():
+        raise OSError("x")
+    monkeypatch.setattr(agent_registry, "load_agents", boom)
+    ticks = []
+    monkeypatch.setattr(ap.RECONCILER, "tick", ticks.append)
+    ap._background_pass()
+    assert len(ticks) == 1
+
+
+def test_an_agent_back_from_down_is_read_on_the_next_pass(monkeypatch):
+    """A refresh that skipped a down agent does not hold for the full TTL once it checks in."""
+    agents = {A1: {"status": "approved", "capabilities": {"llama": True}, "hostname": "h1"}}
+    state, calls = {"v": "down"}, []
+    monkeypatch.setattr(agent_registry, "load_agents", lambda: {"agents": agents})
+    monkeypatch.setattr(agent_registry, "agent_liveness", lambda a: state["v"])
+    monkeypatch.setattr(ap, "_llama_agent_sizes_and_layers", lambda a: (calls.append(1), ({"m1": 9}, {}))[1])
+    ap._prod_model_sizes_and_layers()
+    ap._prod_model_sizes_and_layers()
+    assert calls == [] and ap._prod_model_sizes() == {}
+    state["v"] = "live"
+    ap._prod_model_sizes_and_layers()
+    ap._prod_model_sizes_and_layers()
+    assert calls == [1] and ap._prod_model_sizes() == {"llama:m1": 9}
 
 
 def test_prod_model_sizes_inflight_guard_short_circuits(monkeypatch):
@@ -301,7 +337,7 @@ def test_prod_model_sizes_inflight_guard_short_circuits(monkeypatch):
     ap._sizes_cache["refreshing"] = True
     calls = []
     monkeypatch.setattr(ap, "_refresh_model_sizes", lambda: (calls.append(1), ({}, {}))[1])
-    assert ap._prod_model_sizes() == {"llama:stale": 9}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:stale": 9}
     assert calls == []
     assert ap._sizes_cache["refreshing"] is True     # untouched by the short-circuiting caller
 
@@ -313,7 +349,7 @@ def test_prod_model_sizes_serves_stale_cache_on_refresh_failure(monkeypatch):
     def _boom():
         raise RuntimeError("agent fleet unreachable")
     monkeypatch.setattr(ap, "_refresh_model_sizes", _boom)
-    assert ap._prod_model_sizes() == {"llama:old": 42}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:old": 42}
     assert ap._sizes_cache["refreshing"] is False     # guard released so a later call can retry
 
 
@@ -338,8 +374,8 @@ def test_prod_model_sizes_backs_off_after_failed_refresh_within_ttl(monkeypatch)
         return _Resp(), [], None
     monkeypatch.setattr(agent_registry, "agent_request", _fake_request)
 
-    assert ap._prod_model_sizes() == {"llama:old": 42}
-    assert ap._prod_model_sizes() == {"llama:old": 42}   # no manual ts reset
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:old": 42}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:old": 42}   # no manual ts reset
     assert len(calls) == 1        # second call served stale, no re-fan-out
 
 
@@ -354,10 +390,26 @@ def test_prod_model_sizes_recovers_after_failed_refresh(monkeypatch):
             raise RuntimeError("boom")
         return {"llama:m1": 1234}, {"llama:m1": None}
     monkeypatch.setattr(ap, "_refresh_model_sizes", _flaky)
-    assert ap._prod_model_sizes() == {}
+    assert ap._prod_model_sizes_and_layers()[0] == {}
     ap._sizes_cache["ts"] = 0.0                # force another stale-triggered refresh
-    assert ap._prod_model_sizes() == {"llama:m1": 1234}
-    assert ap._prod_model_gpu_layers() == {"llama:m1": None}
+    assert ap._prod_model_sizes_and_layers()[0] == {"llama:m1": 1234}
+    assert ap._prod_model_sizes_and_layers()[1] == {"llama:m1": None}
+
+
+def test_size_reads_never_call_an_agent(monkeypatch):
+    """#1533: request threads read the cache as it is, however old."""
+    ap._sizes_cache.update(ts=0.0, sizes={"llama:m1": 7}, layers={"llama:m1": 3})
+    monkeypatch.setattr(ap, "_refresh_model_sizes", lambda: pytest.fail("refreshed from a reader"))
+    assert ap._prod_model_sizes() == {"llama:m1": 7}
+    assert ap._prod_model_gpu_layers() == {"llama:m1": 3}
+
+
+def test_refresh_model_sizes_skips_down_agents(monkeypatch):
+    agents = {A1: {"status": "approved", "capabilities": {"llama": True}, "hostname": "h1"}}
+    monkeypatch.setattr(agent_registry, "load_agents", lambda: {"agents": agents})
+    monkeypatch.setattr(agent_registry, "agent_liveness", lambda a: "down")
+    monkeypatch.setattr(agent_registry, "agent_request", lambda *a, **k: pytest.fail("called a down agent"))
+    assert ap._refresh_model_sizes() == ({}, {})
 
 
 # ── build_observed: ram_free_mb + model_gpu_layers observer fields ─────

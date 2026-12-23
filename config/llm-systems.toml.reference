@@ -47,8 +47,8 @@ http_threads = 64
 listen_backlog = 1024
 
 # Workers reserved for non-stream (control/health/heartbeat) requests. Each
-# live SSE stream pins one worker, so concurrent streams are capped at
-# http_threads - stream_reserve_threads; over the cap → 503 + retry.
+# live SSE stream or gateway completion pins one worker, so together they are
+# capped at http_threads - stream_reserve_threads; over the cap → 503 + retry.
 stream_reserve_threads = 24
 
 # Proxied SSE relay reaping: keepalive every stream_keepalive_s detects a

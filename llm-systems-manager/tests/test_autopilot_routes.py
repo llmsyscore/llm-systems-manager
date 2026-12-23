@@ -1,5 +1,6 @@
 """#472: route contract over a stubbed reconciler."""
 from __future__ import annotations
+import threading
 import pytest
 import autopilot as ap
 
@@ -80,3 +81,40 @@ def test_get_reports_entry_status_for_unplaceable_entry(client):
     core = {k: v for k, v in j["entry_status"]["m1/llama"].items() if k in ("placed", "want", "blocked")}
     assert {"m1/llama": core} == {"m1/llama": {"placed": 0, "want": 1,
                                               "blocked": "no live agent supports this provider"}}
+
+
+@pytest.mark.parametrize("path", ["proposals/x/apply", "proposals/x/dismiss", "tick"])
+def test_writes_answer_409_while_a_pass_runs(client, monkeypatch, path):
+    """#1533: a request gives up on a pass that is loading a model; GET still answers."""
+    monkeypatch.setattr(ap, "_REQUEST_LOCK_WAIT_S", 0.05)
+    taken, done = threading.Event(), threading.Event()
+
+    def _hold():
+        with ap.RECONCILER._lock:
+            taken.set()
+            done.wait(5.0)
+    t = threading.Thread(target=_hold)
+    t.start()
+    try:
+        assert taken.wait(2.0)
+        r = client.post(f"/api/autopilot/{path}")
+        assert r.status_code == 409 and "busy" in r.get_json()["error"]
+        assert client.get("/api/autopilot").status_code == 200
+    finally:
+        done.set()
+        t.join(5.0)
+    assert client.post("/api/autopilot/tick").status_code == 200
+
+
+def test_tick_answers_409_until_the_first_size_read(client, monkeypatch):
+    monkeypatch.setattr(ap, "_REQUEST_LOCK_WAIT_S", 0.05)
+    ap._sizes_ready.clear()
+    try:
+        assert client.post("/api/autopilot/tick").status_code == 409
+    finally:
+        ap._sizes_ready.set()
+
+
+def test_tick_answers_409_while_a_returned_agent_is_unread(client, monkeypatch):
+    monkeypatch.setattr(ap, "_skipped_agent_is_back", lambda: True)
+    assert client.post("/api/autopilot/tick").status_code == 409

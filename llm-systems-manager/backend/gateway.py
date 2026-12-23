@@ -904,7 +904,9 @@ def _handle_completion(sub: str, provider=None) -> Response:
     caller = "session" if label == GATEWAY_SESSION_LABEL else "api-key"
     client = gateway_usage.client_begin(*_client_identity(), model=model_id)
     t0 = time.perf_counter()
+    # A relayed stream closes the client entry and the pool slot itself.
     stream_owns_client = False
+    slot_held = False
     timeouts = 0
     _dbg = log.isEnabledFor(logging.DEBUG)
     try:
@@ -914,6 +916,14 @@ def _handle_completion(sub: str, provider=None) -> Response:
         if _dbg:
             log.debug("gateway completion caller=%s model=%s provider=%s stream=%s candidates=%d",
                       caller, model_id or "-", provider, wants_stream, len(cands))
+        if cands:
+            slot_held = stream_pool.POOL.try_acquire()
+            if not slot_held:
+                log.warning("gateway: stream pool at capacity, rejecting %s: %s", sub, stream_pool.POOL.stats())
+                gateway_usage.record_error()
+                resp = _oai_error("manager at stream capacity; retry shortly", 503)
+                resp.headers["Retry-After"] = str(_POOL_RETRY_AFTER_S)
+                return resp
         for i, agent in enumerate(cands):
             if wants_stream:
                 resp = _stream_from(agent, path, stream_body, errors, provider,
@@ -992,13 +1002,16 @@ def _handle_completion(sub: str, provider=None) -> Response:
     finally:
         if not stream_owns_client:
             gateway_usage.client_end(client)
+            if slot_held:
+                stream_pool.POOL.release()
 
 
 def _stream_from(agent: dict, path: str, body: dict, errors: list,
                  provider: str = "llama", injected: bool = False,
                  client=None, t0=None, label: str = "-", model_id=None, affinity=None, last=False):
     """One streaming attempt; None means try the next candidate, _TIMED_OUT the same after no first
-    token within first_token_timeout_s (read_timeout_s for the last candidate)."""
+    token within first_token_timeout_s (read_timeout_s for the last candidate). The caller holds the
+    pool slot; a returned stream (gw_client_owned) releases it on close."""
     _dbg = log.isEnabledFor(logging.DEBUG)
     upstream = _dial_stream(agent, path, body)
     if upstream is None:
@@ -1039,14 +1052,6 @@ def _stream_from(agent: dict, path: str, body: dict, errors: list,
             _affinity_note(provider, model_id, affinity, agent.get("agent_id"))
         return Response(content, status=status,
                         mimetype=proxies.agent_reply_ctype(ctype))
-    if not stream_pool.POOL.try_acquire():
-        upstream.close()
-        log.warning("gateway: stream pool at capacity, rejecting %s: %s",
-                    _label(agent), stream_pool.POOL.stats())
-        gateway_usage.record_error()
-        resp = _oai_error("manager at stream capacity; retry shortly", 503)
-        resp.headers["Retry-After"] = str(_POOL_RETRY_AFTER_S)
-        return resp
     handed_off = False
     drain = None
     tally = {"p": "-", "g": "-"}
@@ -1099,16 +1104,15 @@ def _stream_from(agent: dict, path: str, body: dict, errors: list,
                 "gateway completion end label=%s host=%s total_ms=%d prompt_tokens=%s completion_tokens=%s "
                 "finish=%s", label, _label(agent),
                 int((time.perf_counter() - (t0 or time.perf_counter())) * 1000), tally["p"], tally["g"], "-"))
-        resp.gw_client_owned = True
-        handed_off = True
         _note_ok(gw_aid)
         _affinity_note(provider, model_id, affinity, gw_aid)
+        resp.gw_client_owned = True
+        handed_off = True
         return resp
     finally:
-        # Failover or a construction error after the slot is taken: release, close and end here.
+        # Failover or a construction error: close and end here.
         if not handed_off:
             (drain.close if drain is not None else upstream.close)()
-            stream_pool.POOL.release()
             gateway_usage.end(gw_aid)
 
 

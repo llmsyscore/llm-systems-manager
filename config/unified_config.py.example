@@ -358,7 +358,7 @@ class ManagerConfig(BaseModel):
     # net.core.somaxconn. Cheroot's own default (5) stalls simultaneous connects.
     listen_backlog: int = 1024
     # Workers reserved for non-stream (control/health/heartbeat) requests.
-    # Concurrent SSE streams are capped at http_threads - stream_reserve_threads
+    # Concurrent SSE streams + gateway completions are capped at http_threads - stream_reserve_threads
     # so healthy long-lived streams can never exhaust the pool and hang control.
     stream_reserve_threads: int = 24
     # Proxied SSE relay reaping: manager-emitted keepalive cadence + hard

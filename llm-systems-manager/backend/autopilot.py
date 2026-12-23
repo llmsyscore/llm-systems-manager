@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -431,6 +432,11 @@ _SIZES_CACHE_TTL_S = 600.0
 _sizes_cache: "dict[str, float | dict | bool]" = {"ts": 0.0, "sizes": {},
                                                   "layers": {}, "refreshing": False}
 _sizes_lock = threading.Lock()
+# Llama agents the last refresh left out as down, reassigned whole; one coming back makes a refresh due.
+_sizes_skipped: "set[str]" = set()
+# Clear only between start_thread() and the end of the first refresh.
+_sizes_ready = threading.Event()
+_sizes_ready.set()
 
 
 def _llama_agent_sizes_and_layers(agent: dict) -> "tuple[dict, dict]":
@@ -524,6 +530,8 @@ def _refresh_model_sizes() -> "tuple[dict, dict]":
             continue
         if not (agent.get("capabilities") or {}).get("llama"):
             continue
+        if agent_registry.agent_liveness(agent) == "down":
+            continue
         a_sizes, a_layers = _llama_agent_sizes_and_layers(agent)
         for mid, mb in a_sizes.items():
             key = f"llama:{mid}"
@@ -537,15 +545,46 @@ def _refresh_model_sizes() -> "tuple[dict, dict]":
     return sizes_merged, layers_merged
 
 
+def _down_llama_agents() -> "set[str]":
+    agents_map = agent_registry.load_agents().get("agents") or {}
+    return {aid for aid, a in agents_map.items()
+            if a.get("status") == "approved" and (a.get("capabilities") or {}).get("llama")
+            and agent_registry.agent_liveness(a) == "down"}
+
+
+def _skipped_agent_is_back() -> bool:
+    """True when an agent the last refresh left out is live or stale again; False on a failed read."""
+    skipped = _sizes_skipped
+    if not skipped:
+        return False
+    try:
+        agents_map = agent_registry.load_agents().get("agents") or {}
+        return any(aid in agents_map and agent_registry.agent_liveness(agents_map[aid]) in ("live", "stale")
+                   for aid in skipped)
+    except Exception as e:
+        log.warning("model-size check for returning agents failed: %s", e)
+        return False
+
+
+def wait_model_sizes(timeout_s: float) -> bool:
+    """True once the first size refresh after startup has ended."""
+    return _sizes_ready.wait(timeout_s)
+
+
 def _prod_model_sizes_and_layers() -> "tuple[dict, dict]":
-    """Cache-refresh core shared by _prod_model_sizes/_prod_model_gpu_layers:
-    one fan-out, TTL >=600s, in-flight guard, stale-on-failure serving."""
+    """Refreshes the cache behind _prod_model_sizes/_prod_model_gpu_layers; reconciler thread only.
+    One fan-out, TTL >=600s, in-flight guard, stale-on-failure serving."""
+    global _sizes_skipped
     now = time.time()
+    back = _skipped_agent_is_back()
     with _sizes_lock:
-        if now - _sizes_cache["ts"] < _SIZES_CACHE_TTL_S or _sizes_cache["refreshing"]:
+        fresh = now - _sizes_cache["ts"] < _SIZES_CACHE_TTL_S and not back
+        if fresh or _sizes_cache["refreshing"]:
             return dict(_sizes_cache["sizes"]), dict(_sizes_cache["layers"])
         _sizes_cache["refreshing"] = True
+    down: "set[str]" = set()
     try:
+        down = _down_llama_agents()
         sizes, layers = _refresh_model_sizes()
     except Exception as e:
         log.warning("model-size refresh failed, serving stale cache: %s", e)
@@ -554,27 +593,27 @@ def _prod_model_sizes_and_layers() -> "tuple[dict, dict]":
             # TTL window instead of re-fanning-out on every subsequent call.
             _sizes_cache["ts"] = time.time()
             _sizes_cache["refreshing"] = False
+            _sizes_skipped = down
         return dict(_sizes_cache["sizes"]), dict(_sizes_cache["layers"])
     with _sizes_lock:
         _sizes_cache["ts"] = time.time()
         _sizes_cache["sizes"] = sizes
         _sizes_cache["layers"] = layers
         _sizes_cache["refreshing"] = False
+        _sizes_skipped = down
     return dict(sizes), dict(layers)
 
 
 def _prod_model_sizes() -> dict:
-    """Fleet-wide {provider}:{model} -> size_mb map; see
-    _prod_model_sizes_and_layers for the TTL/in-flight/stale-cache design."""
-    sizes, _layers = _prod_model_sizes_and_layers()
-    return sizes
+    """Fleet-wide {provider}:{model} -> size_mb map, read from the cache; never calls an agent."""
+    with _sizes_lock:
+        return dict(_sizes_cache["sizes"])
 
 
 def _prod_model_gpu_layers() -> dict:
-    """Fleet-wide {provider}:{model} -> gpu_layers (int|None); shares
-    _prod_model_sizes()'s cache, so it never triggers a second fan-out."""
-    _sizes, layers = _prod_model_sizes_and_layers()
-    return layers
+    """Fleet-wide {provider}:{model} -> gpu_layers (int|None), read from the same cache."""
+    with _sizes_lock:
+        return dict(_sizes_cache["layers"])
 
 
 def _state_size_overrides() -> dict:
@@ -692,6 +731,14 @@ def route_sync_writes(desired: dict, observed: dict, glob: dict,
     return writes
 
 
+# How long a request waits for a running pass before it is refused.
+_REQUEST_LOCK_WAIT_S = 2.0
+
+
+class ReconcilerBusy(RuntimeError):
+    """The reconciler lock stayed taken for the caller's whole wait."""
+
+
 class Reconciler:
     def __init__(self, get_state, build_observed, executor, route_sync=None,
                  busy_agents=None, is_held=None):
@@ -715,8 +762,18 @@ class Reconciler:
         self._snapshot: "list[dict]" = []
         self.ledger_view: dict = _empty_ledger()
 
-    def tick(self, now: float) -> dict:
-        with self._lock:
+    @contextmanager
+    def _locked(self, wait_s: "float | None"):
+        """Holds the lock; raises ReconcilerBusy after wait_s (None waits without limit)."""
+        if not self._lock.acquire(timeout=-1 if wait_s is None else wait_s):
+            raise ReconcilerBusy("Autopilot is busy, for example loading a model. Try again shortly.")
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    def tick(self, now: float, wait_s: "float | None" = None) -> dict:
+        with self._locked(wait_s):
             desired = self._get_state()
             observed = self._observe()
             self._log_unanswered(observed)
@@ -984,9 +1041,9 @@ class Reconciler:
                              record=False)
         return observed
 
-    def apply(self, pid: str, now: float = None) -> dict:
+    def apply(self, pid: str, now: float = None, wait_s: "float | None" = None) -> dict:
         import time as _t
-        with self._lock:
+        with self._locked(wait_s):
             p = self._proposals.pop(pid, None)
             if not p:
                 raise KeyError(pid)
@@ -995,8 +1052,8 @@ class Reconciler:
             self._refresh_snapshot()
             return {"ok": ok, "action": p["action"]}
 
-    def dismiss(self, pid: str) -> None:
-        with self._lock:
+    def dismiss(self, pid: str, wait_s: "float | None" = None) -> None:
+        with self._locked(wait_s):
             self._proposals.pop(pid, None)
             self._refresh_snapshot()
 
@@ -1366,21 +1423,40 @@ def register_routes(app, ctx, auth) -> None:
     @auth
     def autopilot_apply(pid):
         try:
-            result = RECONCILER.apply(pid)
+            result = RECONCILER.apply(pid, wait_s=_REQUEST_LOCK_WAIT_S)
         except KeyError:
             return jsonify({"error": "unknown proposal"}), 404
+        except ReconcilerBusy as e:
+            return jsonify({"error": str(e)}), 409
         return jsonify(result)
 
     @app.route("/api/autopilot/proposals/<pid>/dismiss", methods=["POST"])
     @auth
     def autopilot_dismiss(pid):
-        RECONCILER.dismiss(pid)
+        try:
+            RECONCILER.dismiss(pid, wait_s=_REQUEST_LOCK_WAIT_S)
+        except ReconcilerBusy as e:
+            return jsonify({"error": str(e)}), 409
         return jsonify({"ok": True})
 
     @app.route("/api/autopilot/tick", methods=["POST"])
     @auth
     def autopilot_tick():
-        return jsonify(RECONCILER.tick(time.time()))
+        if not wait_model_sizes(_REQUEST_LOCK_WAIT_S) or _skipped_agent_is_back():
+            return jsonify({"error": "Autopilot is still reading model sizes. Try again shortly."}), 409
+        try:
+            return jsonify(RECONCILER.tick(time.time(), wait_s=_REQUEST_LOCK_WAIT_S))
+        except ReconcilerBusy as e:
+            return jsonify({"error": str(e)}), 409
+
+
+def _background_pass() -> None:
+    """One reconciler-thread pass: model sizes when due, then a tick."""
+    try:
+        _prod_model_sizes_and_layers()
+    finally:
+        _sizes_ready.set()
+    RECONCILER.tick(time.time())
 
 
 def start_thread(ctx=None) -> None:
@@ -1392,9 +1468,10 @@ def start_thread(ctx=None) -> None:
     def _loop():
         while True:
             try:
-                RECONCILER.tick(time.time())
+                _background_pass()
             except Exception as e:
                 log.warning("reconciler tick failed: %s", e)
             time.sleep(_TICK_PERIOD_S)
 
+    _sizes_ready.clear()
     threading.Thread(target=_loop, name="autopilot-reconciler", daemon=True).start()

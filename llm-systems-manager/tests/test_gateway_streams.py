@@ -162,7 +162,7 @@ def test_silent_host_fails_over_to_the_next(monkeypatch, _cfg):
     assert set(gateway._cooldown) == {"a1"} and "timeouts" in _cfg.counts
     assert silent.closed and silent.shutdowns == 1 and silent.finished.wait(_FAST)
     r.close()
-    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 2
+    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 1
 
 
 def test_data_line_split_across_chunks_counts_as_first_token():
@@ -178,7 +178,7 @@ def test_every_host_silent_is_504_timeout(monkeypatch, _cfg):
     ups = {"a1": _Up(block_s=_BLOCK), "a2": _Up(block_s=_BLOCK)}
     r = _post(_client(monkeypatch, [A1, A2], lambda a, p, b: ups[a["agent_id"]]))
     assert r.status_code == 504 and r.get_json()["error"]["type"] == "timeout"
-    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 2
+    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 1
     assert all(u.closed and u.finished.wait(_FAST) for u in ups.values())
 
 
@@ -357,3 +357,56 @@ def test_in_process_chunked_encoding_error_maps_like_a_drop(monkeypatch, _cfg, b
         next(gen)
     expected = (504, "timeout") if before_first else (502, "upstream")
     assert (ei.value.status, ei.value.err_type) == expected
+
+
+@pytest.mark.parametrize("reply, status", [(200, 200), (400, 400), (None, 503), (502, 503)])
+def test_non_stream_holds_one_slot_and_frees_it(monkeypatch, _cfg, reply, status):
+    """#1513: a non-streaming completion takes one pool slot across all its hosts."""
+    held = []
+
+    def forward(agent, path, body):
+        held.append(_cfg.pool["taken"] - _cfg.pool["freed"])
+        if reply is None:
+            return None, "down"
+        return types.SimpleNamespace(status_code=reply, content=b"{}",
+                                     headers={"content-type": "application/json"}), None
+    c = _client(monkeypatch, [A1, A2], lambda a, p, b: None)
+    monkeypatch.setattr(gateway, "_forward_json", forward)
+    r = c.post("/api/gateway/v1/chat/completions", json={"model": "m", "messages": []})
+    assert r.status_code == status and set(held) == {1}
+    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 1
+
+
+def test_non_stream_frees_its_slot_when_the_forward_raises(monkeypatch, _cfg):
+    c = _client(monkeypatch, [A1], lambda a, p, b: None)
+
+    def boom(*a):
+        raise RuntimeError("x")
+    monkeypatch.setattr(gateway, "_forward_json", boom)
+    assert c.post("/api/gateway/v1/chat/completions", json={"model": "m"}).status_code == 500
+    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 1
+
+
+def test_stream_holds_its_slot_while_waiting_for_the_host(monkeypatch, _cfg):
+    held = []
+
+    def dial(a, p, b):
+        held.append(_cfg.pool["taken"] - _cfg.pool["freed"])
+        return None
+    assert _post(_client(monkeypatch, [A1, A2], dial)).status_code == 503
+    assert held == [1, 1] and _cfg.pool["taken"] == _cfg.pool["freed"] == 1
+
+
+def test_no_candidates_takes_no_slot(monkeypatch, _cfg):
+    assert _post(_client(monkeypatch, [], lambda a, p, b: None)).status_code == 404
+    assert _cfg.pool == {"taken": 0, "freed": 0}
+
+
+def test_a_failure_after_the_first_token_closes_the_host_and_frees_the_slot(monkeypatch, _cfg):
+    def boom(aid):
+        raise RuntimeError("x")
+    monkeypatch.setattr(gateway, "_note_ok", boom)
+    up = _Up([_DATA])
+    assert _post(_client(monkeypatch, [A1], lambda a, p, b: up)).status_code == 500
+    assert up.closed and gateway.gateway_usage.inflight("a1") == 0
+    assert _cfg.pool["taken"] == _cfg.pool["freed"] == 1

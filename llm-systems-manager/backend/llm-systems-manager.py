@@ -182,7 +182,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.23-4"
+__version__ = "v2026.12.23-5"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -7960,6 +7960,7 @@ def _forecast_agent_rows() -> list:
 
 def _forecast_catalog() -> list:
     """{host, model, size_gb, pinned} for every model an approved host holds."""
+    autopilot.wait_model_sizes(10.0)
     sizes = autopilot._prod_model_sizes() or {}
     rows = []
     for e in _tower_gateway_entries():
@@ -9488,7 +9489,14 @@ def agents_log_tail(agent_id: str):
     )
     if r is None:
         return _err_json("upstream agent request failed", 502, detail=err, tried=tried)
-    return jsonify(r.json() if r.ok else {"ok": False, "error": "upstream agent error"}), r.status_code
+    if not r.ok:
+        return jsonify({"ok": False, "error": "upstream agent error"}), r.status_code
+    try:
+        payload = r.json()
+    except Exception:
+        log.warning("agent log tail: non-JSON upstream response (status %s)", r.status_code)
+        return jsonify({"ok": False, "error": "upstream returned a non-JSON body"}), 502
+    return jsonify(payload), r.status_code
 
 
 @app.route("/api/agents/<agent_id>/log/stream", methods=["GET"])

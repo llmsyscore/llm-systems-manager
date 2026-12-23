@@ -728,18 +728,26 @@ async function save() {
   }
 }
 
-async function applyProposal(id) {
+// POSTs one proposal action; a refusal shows its reason on the status line.
+async function _postProposal(id, verb) {
   try {
-    await fetch(`/api/autopilot/proposals/${encodeURIComponent(id)}/apply`, { method: 'POST' });
-  } catch (_) { /* surfaced by the next fetchState() render */ }
+    const r = await fetch(`/api/autopilot/proposals/${encodeURIComponent(id)}/${verb}`, { method: 'POST' });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      _setStatus('✗ ' + (d.error || ('HTTP ' + r.status)), true);
+    }
+  } catch (e) {
+    _setStatus('✗ ' + e.message, true);
+  }
   fetchState();
 }
 
+async function applyProposal(id) {
+  await _postProposal(id, 'apply');
+}
+
 async function dismissProposal(id) {
-  try {
-    await fetch(`/api/autopilot/proposals/${encodeURIComponent(id)}/dismiss`, { method: 'POST' });
-  } catch (_) { /* surfaced by the next fetchState() render */ }
-  fetchState();
+  await _postProposal(id, 'dismiss');
 }
 
 // Surfaces the tick result on apSaveStatus; zero actions only reads as
