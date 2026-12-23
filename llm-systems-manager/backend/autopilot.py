@@ -733,6 +733,7 @@ def route_sync_writes(desired: dict, observed: dict, glob: dict,
 
 # How long a request waits for a running pass before it is refused.
 _REQUEST_LOCK_WAIT_S = 2.0
+_BUSY_MSG = "Autopilot is busy, for example loading a model. Try again shortly."
 
 
 class ReconcilerBusy(RuntimeError):
@@ -766,7 +767,7 @@ class Reconciler:
     def _locked(self, wait_s: "float | None"):
         """Holds the lock; raises ReconcilerBusy after wait_s (None waits without limit)."""
         if not self._lock.acquire(timeout=-1 if wait_s is None else wait_s):
-            raise ReconcilerBusy("Autopilot is busy, for example loading a model. Try again shortly.")
+            raise ReconcilerBusy(_BUSY_MSG)
         try:
             yield
         finally:
@@ -1426,8 +1427,8 @@ def register_routes(app, ctx, auth) -> None:
             result = RECONCILER.apply(pid, wait_s=_REQUEST_LOCK_WAIT_S)
         except KeyError:
             return jsonify({"error": "unknown proposal"}), 404
-        except ReconcilerBusy as e:
-            return jsonify({"error": str(e)}), 409
+        except ReconcilerBusy:
+            return jsonify({"error": _BUSY_MSG}), 409
         return jsonify(result)
 
     @app.route("/api/autopilot/proposals/<pid>/dismiss", methods=["POST"])
@@ -1435,8 +1436,8 @@ def register_routes(app, ctx, auth) -> None:
     def autopilot_dismiss(pid):
         try:
             RECONCILER.dismiss(pid, wait_s=_REQUEST_LOCK_WAIT_S)
-        except ReconcilerBusy as e:
-            return jsonify({"error": str(e)}), 409
+        except ReconcilerBusy:
+            return jsonify({"error": _BUSY_MSG}), 409
         return jsonify({"ok": True})
 
     @app.route("/api/autopilot/tick", methods=["POST"])
@@ -1446,8 +1447,8 @@ def register_routes(app, ctx, auth) -> None:
             return jsonify({"error": "Autopilot is still reading model sizes. Try again shortly."}), 409
         try:
             return jsonify(RECONCILER.tick(time.time(), wait_s=_REQUEST_LOCK_WAIT_S))
-        except ReconcilerBusy as e:
-            return jsonify({"error": str(e)}), 409
+        except ReconcilerBusy:
+            return jsonify({"error": _BUSY_MSG}), 409
 
 
 def _background_pass() -> None:
