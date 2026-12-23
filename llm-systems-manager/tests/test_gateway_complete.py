@@ -363,3 +363,15 @@ def test_native_chat_stream_missing_route_raises_upstream_error(monkeypatch):
     with pytest.raises(gateway.GatewayError) as ei:
         list(gateway.native_chat_stream({"model": "m", "input": "hi"}, label="forecast"))
     assert ei.value.status == 404
+
+
+@pytest.mark.parametrize("call", [
+    lambda b: gateway.complete_json(b, label="tower"),
+    lambda b: list(gateway.complete_stream(b, label="tower")),
+    lambda b: list(gateway.native_chat_stream(b, label="tower")),
+])
+def test_model_that_is_not_a_string_raises_400(call):
+    # #1522
+    with pytest.raises(gateway.GatewayError) as ei:
+        call({"model": ["x"], "messages": []})
+    assert ei.value.status == 400 and ei.value.err_type == "invalid_request_error"

@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 import time
+from concurrent.futures import Future
 from typing import Any, Callable, Optional
 
 HF_HOST = "https://huggingface.co"
@@ -313,6 +314,54 @@ class MetaCache:
             conn.commit()
 
 
+class SingleFlight:
+    """One running call per key; callers that arrive meanwhile share its result or error."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._running: dict[str, Future] = {}
+
+    def do(self, key: str, fn: Callable[[], Any]) -> Any:
+        with self._lock:
+            fut = self._running.get(key)
+            leader = fut is None
+            if fut is None:
+                fut = self._running[key] = Future()
+        if leader:
+            try:
+                fut.set_result(fn())
+            except Exception as e:  # noqa: BLE001  # re-raised by result() below
+                fut.set_exception(e)
+            finally:
+                # Releases waiters when fn ended without a result or an Exception.
+                fut.cancel()
+                with self._lock:
+                    self._running.pop(key, None)
+        return fut.result()
+
+
+def cached_or_built(cache: MetaCache, flight: SingleFlight, key: str, ttl_s: int, refresh: bool,
+                    build: Callable[[], dict]) -> tuple[dict, bool]:
+    """(document, served from cache); concurrent misses for one key share a single build."""
+    def lookup() -> Optional[dict]:
+        doc = None if refresh else cache.get(key, ttl_s)
+        if doc is not None and int(time.time()) - int(doc["fetched_ts"]) >= ttl_for(doc, ttl_s):
+            return None
+        return doc
+
+    def fetch() -> tuple[dict, bool]:
+        # Reads the cache again before building.
+        hit = lookup()
+        if hit is not None:
+            return hit, True
+        doc = build()
+        cache.put(key, doc)
+        return doc, False
+
+    doc = lookup()
+    return (doc, True) if doc is not None else flight.do(key, fetch)
+
+
 def _cfg(ctx) -> tuple[str, int]:
     """(hf_token, ttl_s) with getattr guards for older unified_config copies."""
     mm_cfg = getattr(getattr(getattr(ctx, "settings", None), "manager", None), "model_meta", None)
@@ -341,6 +390,7 @@ def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
 
     cache = MetaCache(conn_factory)
     cache.init()
+    flight = SingleFlight()
 
     @app.route("/api/llm/model-meta")
     def llm_model_meta():
@@ -361,11 +411,6 @@ def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
             return jsonify({"ok": False, "error": "repo missing or malformed"}), 400
         token, ttl_s = _cfg(ctx)
         refresh = flask_request.args.get("refresh") in ("1", "true", "yes")
-        doc = None if refresh else cache.get(repo, ttl_s)
-        if doc is not None and int(time.time()) - int(doc["fetched_ts"]) >= ttl_for(doc, ttl_s):
-            doc = None
-        cached = doc is not None
-        if doc is None:
-            doc = build_meta(repo, fetcher_factory(token).get)
-            cache.put(repo, doc)
+        doc, cached = cached_or_built(cache, flight, repo, ttl_s, refresh,
+                                      lambda: build_meta(repo, fetcher_factory(token).get))
         return jsonify({"ok": True, "cached": cached, **doc})

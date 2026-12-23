@@ -10,7 +10,7 @@ import time
 import urllib.parse
 from typing import Any, Callable, Optional
 
-from model_meta import HF_HOST, Fetcher, MetaCache, resolve_repo, ttl_for, valid_repo, _cfg
+from model_meta import HF_HOST, Fetcher, MetaCache, SingleFlight, cached_or_built, resolve_repo, valid_repo, _cfg
 
 MAX_DRAFT_RATIO = 0.25
 SEARCH_LIMIT = 50
@@ -158,6 +158,7 @@ def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
 
     cache = MetaCache(conn_factory)
     cache.init()
+    flight = SingleFlight()
 
     @app.route("/api/llm/draft-candidates")
     def llm_draft_candidates():
@@ -185,11 +186,6 @@ def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
             max_bytes = None
         key = f"draft:{repo}:{max_bytes or 0}"
         refresh = flask_request.args.get("refresh") in ("1", "true", "yes")
-        doc = None if refresh else cache.get(key, ttl_s)
-        if doc is not None and int(time.time()) - int(doc["fetched_ts"]) >= ttl_for(doc, ttl_s):
-            doc = None
-        cached = doc is not None
-        if doc is None:
-            doc = build_candidate(repo, fetcher_factory(token).get, max_bytes)
-            cache.put(key, doc)
+        doc, cached = cached_or_built(cache, flight, key, ttl_s, refresh,
+                                      lambda: build_candidate(repo, fetcher_factory(token).get, max_bytes))
         return jsonify({"ok": True, "cached": cached, **doc})

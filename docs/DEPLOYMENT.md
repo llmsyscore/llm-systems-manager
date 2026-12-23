@@ -654,7 +654,7 @@ Each entry names a model, its provider (`llama`, `vllm`, or `lms`), and a placem
 | `min_replicas` / `max_replicas` | How many copies to keep resident | `1` / same as min |
 | `priority` | Lower wins when hosts are contended | `100` |
 | `size_mb` | Size override for models the manager can't measure | *(unset)* |
-| `autoscale` | `target_saturation`, `up_window_s`, `down_window_s` | `0.75`, `120`, `900` |
+| `autoscale` | Used when max is above min: `target_saturation` (above 0, up to 1), `up_window_s` and `down_window_s` (30 to 1200 seconds) | `0.75`, `120`, `900` |
 
 A separate opt-in toggle, **Protect other models** (`protect_unmanaged`, off by default), sits beside Autopilot on the Gateway card: when on, a host whose single resident slot holds a model Autopilot doesn't manage is blocked from displacement, and freed-memory credit from displacing a model is never counted toward it. Route sync also skips busy hosts.
 

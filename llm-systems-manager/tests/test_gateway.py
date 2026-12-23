@@ -2,6 +2,7 @@
 import json
 import types
 
+import pytest
 from flask import Flask
 
 import forecast_wiring
@@ -64,6 +65,22 @@ def test_invalid_body_400():
     r = _client().post("/api/gateway/v1/chat/completions",
                        data="notjson", content_type="application/json")
     assert r.status_code == 400
+
+
+@pytest.mark.parametrize("model", [["x"], {"a": 1}, 5, [], {}, False])
+@pytest.mark.parametrize("path", ["v1/chat/completions", "v1/completions", "lms/v1/chat/completions"])
+def test_model_that_is_not_a_string_400(path, model, caplog):
+    # #1522
+    r = _client().post(f"/api/gateway/{path}", json={"model": model})
+    assert r.status_code == 400
+    assert r.get_json()["error"]["type"] == "invalid_request_error"
+    assert not [rec for rec in caplog.records if rec.exc_info]
+
+
+@pytest.mark.parametrize("body", [{}, {"model": None}, {"model": ""}])
+def test_missing_model_is_still_routed(monkeypatch, body):
+    monkeypatch.setattr(gateway, "_candidates", lambda m, a, p="llama", **kw: [])
+    assert _client().post("/api/gateway/v1/chat/completions", json=body).status_code == 404
 
 
 def test_disabled_503(monkeypatch):
