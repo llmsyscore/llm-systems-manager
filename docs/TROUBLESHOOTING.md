@@ -83,6 +83,9 @@ Too many live streams are open at once, for example many dashboard tabs. Close t
 **Saving in the dashboard fails with `cross-origin request refused`.**
 The dashboard is open through a reverse proxy that does not pass on the address in your browser. In nginx, add `proxy_set_header Host $http_host;` to each `location` block; in Apache, add `ProxyPreserveHost On`. This check applies in every login mode. See the [nginx example](DEPLOYMENT.md#protecting-the-manager-from-request-floods).
 
+**Saved model names, profiles or accounts are gone, or there is a file with `.corrupt-` and a date in its name.**
+The manager could not read the saved file, so it started an empty one and kept the damaged file next to it in the `data` folder. The manager log names the file. If there is no `.corrupt-` file yet, nothing has been saved since the damage: the log says which file is unreadable, and it is still under its original name. Stop the manager, repair the damaged file or restore a backup, put it back under its original name, and start the manager. Delete the `.corrupt-` file when you no longer need it.
+
 **An agent on the manager's own machine waits for approval.**
 It reaches the manager through a proxy. Approve it in Admin › Agents, or point it straight at the manager's own port.
 

@@ -24,10 +24,10 @@ class _Resp:
 
 @pytest.fixture(autouse=True)
 def _fresh(monkeypatch):
-    lms_native.forget()
+    lms_native._cache.clear()
     lms_native.wire(lambda model_id: [AGENT])
     yield
-    lms_native.forget()
+    lms_native._cache.clear()
 
 
 def test_models_are_fetched_once_per_ttl_and_a_404_means_no_native_api(monkeypatch):
@@ -57,7 +57,7 @@ def test_thinking_options_and_availability_read_through_the_agents(monkeypatch):
     assert lms_native.thinking_options("solo-7b") is None
     assert lms_native.available("solo-7b") is True
     assert lms_native.available("missing") is False
-    lms_native.forget()
+    lms_native._cache.clear()
     monkeypatch.setattr(agent_registry, "agent_request", lambda m, a, p, **kw: (None, [], None))
     assert lms_native.thinking_options("qwen3.5-9b@q6_k") is None
     assert lms_native.available("qwen3.5-9b@q6_k") is False

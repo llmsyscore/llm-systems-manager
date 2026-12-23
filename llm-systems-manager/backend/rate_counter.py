@@ -38,9 +38,6 @@ class RateCounter:
     def per_s(self, now: "float | None" = None) -> float:
         return self.total(now) / self.window_s if self.window_s > 0 else 0.0
 
-    def per_min(self, now: "float | None" = None) -> float:
-        return self.per_s(now) * 60.0
-
     def reset(self) -> None:
         with self._lock:
             self._events.clear()
@@ -69,12 +66,6 @@ class SampleWindow:
         with self._lock:
             self._samples.append((t, v))
             self._prune(t)
-
-    def count(self, now: "float | None" = None) -> int:
-        t = time.time() if now is None else float(now)
-        with self._lock:
-            self._prune(t)
-            return len(self._samples)
 
     def percentile(self, q: float = 0.5,
                    now: "float | None" = None) -> "float | None":
@@ -116,9 +107,6 @@ class TimestampRing:
         cutoff = t - float(seconds)
         with self._lock:
             return sum(1 for ts in self._ts if ts >= cutoff)
-
-    def count(self, now: "float | None" = None) -> int:
-        return self.count_since(self.window_s, now)
 
     def reset(self) -> None:
         with self._lock:

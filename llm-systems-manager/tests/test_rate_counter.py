@@ -12,7 +12,6 @@ def test_rate_counter_reports_per_second_over_its_window():
     c.add(30, now=1030.0)
     assert c.total(now=1030.0) == 60
     assert c.per_s(now=1030.0) == pytest.approx(1.0)
-    assert c.per_min(now=1030.0) == pytest.approx(60.0)
 
 
 def test_rate_counter_prunes_the_trailing_window():
@@ -38,7 +37,6 @@ def test_sample_window_percentile_and_pruning():
     for v in (10.0, 20.0, 300.0):
         w.add(v, now=1000.0)
     assert w.percentile(0.5, now=1000.0) == 20.0
-    assert w.count(now=1000.0) == 3
     assert w.percentile(0.5, now=2000.0) is None
 
 
@@ -46,7 +44,7 @@ def test_sample_window_skips_non_numeric():
     w = rc.SampleWindow(900.0)
     w.add("nope", now=1000.0)
     w.add(None, now=1000.0)
-    assert w.count(now=1000.0) == 0
+    assert w.percentile(0.5, now=1000.0) is None
 
 
 def test_timestamp_ring_counts_a_sub_window():
@@ -54,5 +52,5 @@ def test_timestamp_ring_counts_a_sub_window():
     for i in range(5):
         r.add(now=1000.0 + i * 30)
     assert r.count_since(60.0, now=1120.0) == 3   # 1060, 1090, 1120
-    assert r.count(now=1120.0) == 5
-    assert r.count(now=3000.0) == 0
+    assert r.count_since(900.0, now=1120.0) == 5
+    assert r.count_since(900.0, now=3000.0) == 0

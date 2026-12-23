@@ -27,26 +27,26 @@ class TestAcquireRelease:
         assert pool.try_acquire() is True
         assert pool.try_acquire() is True
         assert pool.try_acquire() is True
-        assert pool.active() == 3
+        assert pool.stats()["active"] == 3
         # Over the limit — refused, count unchanged.
         assert pool.try_acquire() is False
-        assert pool.active() == 3
+        assert pool.stats()["active"] == 3
 
     def test_release_frees_a_slot(self, pool):
         for _ in range(3):
             assert pool.try_acquire() is True
         assert pool.try_acquire() is False
         pool.release()
-        assert pool.active() == 2
+        assert pool.stats()["active"] == 2
         assert pool.try_acquire() is True
-        assert pool.active() == 3
+        assert pool.stats()["active"] == 3
 
     def test_release_never_goes_negative(self, pool):
         pool.release()
         pool.release()
-        assert pool.active() == 0
+        assert pool.stats()["active"] == 0
         assert pool.try_acquire() is True
-        assert pool.active() == 1
+        assert pool.stats()["active"] == 1
 
 
 class TestLimitFromConfig:
@@ -79,9 +79,9 @@ class TestReleaseOnResponseClose:
         assert pool.try_acquire() is True
         resp = Response("snapshot")
         resp.call_on_close(pool.release)
-        assert pool.active() == 1
+        assert pool.stats()["active"] == 1
         resp.close()                      # WSGI server closes the response
-        assert pool.active() == 0
+        assert pool.stats()["active"] == 0
 
     def test_call_on_close_releases_without_iterating_body(self, pool):
         """Client disconnects before any chunk is pulled — close() still
@@ -94,9 +94,9 @@ class TestReleaseOnResponseClose:
         assert pool.try_acquire() is True
         resp = Response(gen(), mimetype="text/event-stream")
         resp.call_on_close(pool.release)
-        assert pool.active() == 1
+        assert pool.stats()["active"] == 1
         resp.close()                      # body generator never advanced
-        assert pool.active() == 0
+        assert pool.stats()["active"] == 0
 
 
 class TestControlStaysResponsiveWhenStreamsSaturate:
@@ -128,12 +128,12 @@ class TestControlStaysResponsiveWhenStreamsSaturate:
         # Fill the (limit=3) stream pool with held streams — don't close them.
         held = [client.get("/sse") for _ in range(3)]
         assert all(r.status_code == 200 for r in held)
-        assert pool.active() == 3
+        assert pool.stats()["active"] == 3
         # Next stream is refused, NOT queued behind a full pool.
         assert client.get("/sse").status_code == 503
         # Control request still answered — this is the whole point of the fix.
         assert client.get("/health").status_code == 200
         # Closing a held stream frees a slot for the next one.
         held[0].close()
-        assert pool.active() == 2
+        assert pool.stats()["active"] == 2
         assert client.get("/sse").status_code == 200

@@ -3,6 +3,7 @@ cache invalidation on import, pre-import backup pruning."""
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 
@@ -101,8 +102,25 @@ def test_import_apply_prunes_backups_and_invalidates_cache(tmp_path, monkeypatch
     baks = [n for n in os.listdir(cfg.parent) if ".preimport." in n]
     assert len(baks) == ae._AE_PREIMPORT_KEEP
     assert os.path.basename(r.json()["backups"][0]) in baks
+    assert os.stat(cfg).st_mode & 0o777 == 0o600
+    assert os.stat(r.json()["backups"][0]).st_mode & 0o777 == 0o600
     assert ae._SQLITE_STATS_CACHE["at"] == 0.0 and ae._SQLITE_STATS_CACHE["payload"] == {}
     assert ae._SQLITE_STATS_STALE_UNTIL_RESTART is True
+
+
+def test_import_files_are_private_while_they_are_written(tmp_path):
+    seen, p = [], tmp_path / "x"
+
+    class Src(io.BytesIO):
+        def read(self, *a):
+            seen.append(os.stat(p).st_mode & 0o777)
+            return super().read(*a)
+    old = os.umask(0o022)
+    try:
+        ae._write_private(str(p), Src(b"data"))
+    finally:
+        os.umask(old)
+    assert p.read_bytes() == b"data" and set(seen) == {0o600}
 
 
 def test_uvicorn_loop_falls_back_without_uvloop(monkeypatch):

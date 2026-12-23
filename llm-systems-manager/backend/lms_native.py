@@ -25,11 +25,6 @@ def wire(candidates: Callable[[str], list]) -> None:
     _candidates = candidates
 
 
-def forget() -> None:
-    with _lock:
-        _cache.clear()
-
-
 def _fetch(agent: dict) -> Optional[list]:
     r, _tried, _err = agent_registry.agent_request(
         "GET", agent, MODELS_PATH, headers={"Authorization": f"Bearer {agent.get('token') or ''}"}, timeout=(4, 8))

@@ -299,12 +299,12 @@ def test_list_auto_backups_skips_files_without_a_run_stamp(backup_dir):
 def test_mirror_failure_is_reported_per_archive(backup_dir, tmp_path, monkeypatch):
     monkeypatch.setattr(manager_mod, "_ae_backup_coverage", lambda: None)
     monkeypatch.setattr(manager_mod, "_fetch_ae_export_blob", _fake_ae_blob)
-    real_copy = manager_mod.shutil.copy2
-    def copy2(src, dst):
+    real_copy = manager_mod.copy_private
+    def copy_private(src, dst):
         if "lsm-auto-ae-" in str(src):
             raise OSError("disk full")
         return real_copy(src, dst)
-    monkeypatch.setattr(manager_mod.shutil, "copy2", copy2)
+    monkeypatch.setattr(manager_mod, "copy_private", copy_private)
     mirror = tmp_path / "mirror"
     st = manager_mod._run_scheduled_backup("", 5, str(mirror))
     assert st["ok"] is True and st["mirrored"] is False

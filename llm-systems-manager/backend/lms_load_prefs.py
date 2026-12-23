@@ -3,11 +3,15 @@ manager because LM Studio's API cannot store per-model defaults. data/lms_load_p
 from __future__ import annotations
 
 import json
-import os
+import logging
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+from durable_io import keep_damaged, read_object, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
+
+log = logging.getLogger("llm-systems-manager.lms-prefs")
 
 # Native load keys LM Studio accepts, with the value type each takes.
 KEYS: dict = {
@@ -63,19 +67,11 @@ class PrefStore:
         self._lock = threading.RLock()
 
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                data = json.load(f)
-        except (FileNotFoundError, ValueError):
-            return {}
-        return data if isinstance(data, dict) else {}
+        return read_object(self._path, log)
 
     def _save(self, data: dict) -> None:
-        tmp = f"{self._path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self._path)
+        keep_damaged(self._path, log)
+        write_durable(self._path, json.dumps(data, indent=2))
 
     @staticmethod
     def _key(agent_id: str, model_id: str) -> str:

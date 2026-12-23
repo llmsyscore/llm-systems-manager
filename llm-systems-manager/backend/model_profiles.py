@@ -8,9 +8,13 @@ written to the agent's config.ini by the frontend via the existing
 from __future__ import annotations
 
 import json
-import os
+import logging
 import threading
 from pathlib import Path
+
+from durable_io import keep_damaged, read_object, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
+
+log = logging.getLogger("llm-systems-manager.profiles")
 
 
 class ProfileStore:
@@ -19,18 +23,11 @@ class ProfileStore:
         self._lock = threading.RLock()
 
     def _load(self) -> dict:
-        try:
-            with open(self._path) as f:
-                return json.load(f)
-        except (FileNotFoundError, ValueError):
-            return {}
+        return read_object(self._path, log)
 
     def _save(self, data: dict) -> None:
-        tmp = f"{self._path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(data, f, indent=2)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, self._path)
+        keep_damaged(self._path, log)
+        write_durable(self._path, json.dumps(data, indent=2))
 
     def get_agent(self, agent_id: str) -> dict:
         with self._lock:

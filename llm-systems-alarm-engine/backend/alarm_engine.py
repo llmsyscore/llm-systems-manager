@@ -20,12 +20,14 @@ from __future__ import annotations
 import asyncio
 import hmac
 import importlib.util
+import io
 import json
 import math
 import logging
 import logging.handlers
 import os
 import re
+import shutil
 import sys
 import time
 from contextlib import asynccontextmanager
@@ -74,7 +76,7 @@ from .storage.influxdb_client import InfluxDBClient
 # (-1, -2, …) for same-day iterations; roll the date for a new day's first
 # change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.22-1"
+__version__ = "v2026.12.23-1"
 from .storage import influx_monitor as _influx_monitor
 from .models.alarm_rule import (
     AlarmRuleCreate,
@@ -1686,6 +1688,16 @@ async def ae_admin_import_preview(file: UploadFile = File(...),
             "topology_error": topology_error, "host_remap": host_remap}
 
 
+def _write_private(path: str, src) -> None:
+    """Copies the open binary file `src` to `path`, 0600 from creation, flushed to disk."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        os.fchmod(f.fileno(), 0o600)
+        shutil.copyfileobj(src, f)
+        f.flush()
+        os.fsync(f.fileno())
+
+
 @app.post("/api/alarm/admin/import/apply")
 async def ae_admin_import_apply(file: UploadFile = File(...),
                                 password: str = Form(""),
@@ -1744,15 +1756,12 @@ async def ae_admin_import_apply(file: UploadFile = File(...),
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             bak = f"{dest}.preimport.{ts}.bak"
-            import shutil as _sh
-            _sh.copy2(dest, bak)
-            os.chmod(bak, 0o600)
+            with open(dest, "rb") as src:
+                _write_private(bak, src)
             backups.append(bak)
             _ae_archive.prune_preimport_backups(str(dest), keep=_AE_PREIMPORT_KEEP)
         tmp = f"{dest}.{ts}.tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.chmod(tmp, 0o600)
+        _write_private(tmp, io.BytesIO(data))
         # See manager-side _import_apply_manager: stale sidecars must
         # go before the os.replace, not after, to close the race
         # window where a fresh SQLite opener could land on

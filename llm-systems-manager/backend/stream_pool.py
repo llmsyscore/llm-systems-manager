@@ -69,10 +69,6 @@ class StreamPool:
             if self._active > 0:
                 self._active -= 1
 
-    def active(self) -> int:
-        with self._lock:
-            return self._active
-
     def stats(self) -> dict:
         with self._lock:
             self._prune(self._now())
