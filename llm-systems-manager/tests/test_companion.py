@@ -1355,12 +1355,14 @@ class TestAlarmProxyAdminGate:
             with c.session_transaction() as s:
                 s["auth_ok"] = True
                 s["role"] = "admin"
-            assert c.delete("/api/alarm/rules/abc").status_code == 200
-            assert c.delete("/api/alarm/rules").status_code == 200
+            one = c.delete("/api/alarm/rules/abc")
+            every = c.delete("/api/alarm/rules")
+        assert (one.status_code, every.status_code) == (200, 200)
 
     def test_the_operator_cannot_delete_rules_end_to_end(self, operator):
-        assert operator.delete("/api/alarm/rules").status_code == 403
-        assert operator.delete("/api/alarm/rules/abc").status_code == 403
+        every = operator.delete("/api/alarm/rules")
+        one = operator.delete("/api/alarm/rules/abc")
+        assert (one.status_code, every.status_code) == (403, 403)
 
     def test_delete_of_an_alert_is_gated(self):
         assert self._ctx("alerts/abc-123", method="DELETE") is True

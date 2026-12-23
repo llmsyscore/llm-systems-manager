@@ -683,7 +683,7 @@ def test_refusals_count_even_when_their_own_event_is_off(monkeypatch):
 
 
 def test_refused_address_tracking_is_bounded(monkeypatch):
-    conn, clock = _refused_setup(monkeypatch)
+    _refused_setup(monkeypatch)
     monkeypatch.setattr(manager_mod, "_AUDIT_REFUSED_MAX_KEYS", 3)
     for i in range(10):
         manager_mod._AUDIT_REFUSED.note(f"192.0.2.{i}", "agent.approve")
