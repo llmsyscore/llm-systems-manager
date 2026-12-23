@@ -330,9 +330,11 @@ class SingleFlight:
         if leader:
             try:
                 fut.set_result(fn())
-            except BaseException as e:  # noqa: BLE001  # re-raised by result() below
+            except Exception as e:  # noqa: BLE001  # re-raised by result() below
                 fut.set_exception(e)
             finally:
+                # Releases waiters when fn ended without a result or an Exception.
+                fut.cancel()
                 with self._lock:
                     self._running.pop(key, None)
         return fut.result()

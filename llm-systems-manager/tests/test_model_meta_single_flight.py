@@ -5,7 +5,7 @@ import configparser
 import threading
 import time
 import types
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 
 import pytest
 from flask import Flask
@@ -93,6 +93,30 @@ def test_an_error_reaches_every_waiter_and_the_next_call_runs_again(monkeypatch)
                 f.result(WAIT_S)
     assert len(runs) == 1 and flight._running == {}
     assert flight.do("k", lambda: 7) == 7
+
+
+def test_a_fetch_that_exits_early_releases_its_waiters(monkeypatch):
+    waits = _count_waits(monkeypatch)
+    flight, gate, runs = mm.SingleFlight(), threading.Event(), []
+
+    def leave():
+        runs.append(1)
+        gate.wait(WAIT_S)
+        raise SystemExit
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(flight.do, "k", leave)
+        _wait_for(lambda: runs)
+        second = pool.submit(flight.do, "k", leave)
+        try:
+            _wait_for(lambda: waits)
+        finally:
+            gate.set()
+        with pytest.raises(SystemExit):
+            first.result(WAIT_S)
+        with pytest.raises(CancelledError):
+            second.result(WAIT_S)
+    assert len(runs) == 1 and flight._running == {}
 
 
 def test_a_caller_that_missed_just_before_the_write_reads_the_cache():
