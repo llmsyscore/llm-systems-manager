@@ -45,6 +45,26 @@ def test_put_rejects_non_numeric_min_replicas_400_not_500(client):
         {"model": "m1", "provider": "llama", "min_replicas": ["x"]}], "hosts": {}})
     assert r.status_code == 400 and "min_replicas" in r.get_json()["error"]
 
+def test_put_rejects_bad_autoscale_and_ticks_keep_running(client):
+    # #1530
+    entry = {"model": "m1", "provider": "llama", "max_replicas": 2}
+    r = client.put("/api/autopilot", json={"enabled": True, "entries": [
+        {**entry, "autoscale": {"target_saturation": "high"}}]})
+    assert r.status_code == 400 and "target_saturation" in r.get_json()["error"]
+    assert client.get("/api/autopilot").get_json()["state"]["entries"] == []
+    r = client.put("/api/autopilot", json={"enabled": True, "entries": [
+        {**entry, "autoscale": {"target_saturation": 0.5}}]})
+    assert r.status_code == 200
+    assert client.post("/api/autopilot/tick").status_code == 200
+
+@pytest.mark.parametrize("body", ["not json", "[]", "[1]", "null"])
+def test_put_rejects_a_body_that_is_not_an_object(client, body):
+    client.put("/api/autopilot", json={"enabled": True, "entries": [
+        {"model": "m1", "provider": "llama"}]})
+    r = client.put("/api/autopilot", data=body, content_type="application/json")
+    assert r.status_code == 400
+    assert len(client.get("/api/autopilot").get_json()["state"]["entries"]) == 1
+
 def test_apply_unknown_proposal_404(client):
     assert client.post("/api/autopilot/proposals/nope/apply").status_code == 404
 

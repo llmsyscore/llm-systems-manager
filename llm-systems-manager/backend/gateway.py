@@ -557,9 +557,19 @@ class GatewayError(RuntimeError):
         self.status, self.err_type = status, err_type
 
 
+_BAD_MODEL = "model must be a string"
+
+
+def _model_ok(body: dict) -> bool:
+    """True when `model` is absent, null or a string."""
+    return isinstance(body.get("model"), (str, type(None)))
+
+
 def _resolve(body: dict, provider):
     if not _gw_enabled():
         raise GatewayError("gateway disabled", 503, "disabled")
+    if not _model_ok(body):
+        raise GatewayError(_BAD_MODEL, 400, "invalid_request_error")
     model_id = body.get("model") or None
     return model_id, (provider or _provider_for_model(model_id))
 
@@ -876,6 +886,8 @@ def _handle_completion(sub: str, provider=None) -> Response:
     body = flask_request.get_json(silent=True)
     if not isinstance(body, dict):
         return _oai_error("invalid JSON body", 400, "invalid_request_error")
+    if not _model_ok(body):
+        return _oai_error(_BAD_MODEL, 400, "invalid_request_error")
     model_id = body.get("model") or None
     if provider is None:
         provider = _provider_for_model(model_id)

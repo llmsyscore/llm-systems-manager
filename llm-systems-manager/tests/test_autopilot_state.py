@@ -93,6 +93,42 @@ def test_non_dict_autoscale_rejected():
              "max_replicas": 2, "autoscale": "fast"}], "hosts": {}})
 
 
+def _with_autoscale(asc):
+    return {"enabled": True, "entries": [
+        {"model": "m1", "provider": "llama", "max_replicas": 2, "autoscale": asc}]}
+
+
+@pytest.mark.parametrize("bad", [
+    {"target_saturation": "high"}, {"target_saturation": 0}, {"target_saturation": 1.01},
+    {"target_saturation": float("nan")}, {"target_saturation": float("inf")},
+    {"target_saturation": True}, {"target_saturation": None}, {"target_saturation": [0.5]},
+    {"up_window_s": 0}, {"up_window_s": 29}, {"up_window_s": 1201}, {"up_window_s": "soon"},
+    {"up_window_s": True}, {"down_window_s": 3600}, {"down_window_s": float("inf")},
+    {"down_window_s": None}, {"up_window_s": 1200.9},
+])
+def test_bad_autoscale_values_rejected(bad):
+    # #1530: the message names the field.
+    with pytest.raises(ValueError, match=next(iter(bad))):
+        ap.validate_state(_with_autoscale(bad))
+
+
+def test_autoscale_values_coerced_and_unknown_keys_dropped():
+    st = ap.validate_state(_with_autoscale(
+        {"target_saturation": "1", "up_window_s": "30", "down_window_s": 1200.0, "junk": 1}))
+    assert st["entries"][0]["autoscale"] == {
+        "target_saturation": 1.0, "up_window_s": 30, "down_window_s": 1200}
+
+
+@pytest.mark.parametrize("bad", [
+    {"enabled": True, "entries": [{"model": ["x"], "provider": "llama"}]},
+    {"enabled": True, "entries": [{"model": "m", "provider": "llama", "priority": float("inf")}]},
+    ["not", "an", "object"], None,
+])
+def test_malformed_state_is_a_value_error(bad):
+    with pytest.raises(ValueError):
+        ap.validate_state(bad)
+
+
 def _patch_registry(monkeypatch):
     """Fake registry store standing in for agents.json, wired the same
     way load_agents()/save_agents() read/write it."""
@@ -128,6 +164,42 @@ def test_set_state_get_state_roundtrip(monkeypatch):
     ap.set_state(st)
     assert store["global"]["autopilot"] == st
     assert ap.get_state() == st
+
+
+@pytest.mark.parametrize("saved, want", [
+    ({"target_saturation": "high", "up_window_s": 0, "down_window_s": 600},
+     {"target_saturation": 0.75, "up_window_s": 120, "down_window_s": 600}),
+    ("junk", {"target_saturation": 0.75, "up_window_s": 120, "down_window_s": 900}),
+])
+def test_get_state_repairs_saved_autoscale(monkeypatch, saved, want):
+    # #1530: a value saved before the check existed reads back usable and saves again.
+    store = _patch_registry(monkeypatch)
+    store["global"]["autopilot"] = _with_autoscale(saved)
+    st = ap.get_state()
+    assert st["entries"][0]["autoscale"] == want
+    assert ap.validate_state(st)["entries"][0]["autoscale"] == want
+    assert store["global"]["autopilot"]["entries"][0]["autoscale"] == saved
+
+
+@pytest.mark.parametrize("saved, text", [
+    ({"down_window_s": 3600}, "down_window_s 3600"), ("junk", "autoscale 'junk'")])
+def test_a_repaired_value_is_logged_once(monkeypatch, caplog, saved, text):
+    store = _patch_registry(monkeypatch)
+    monkeypatch.setattr(ap, "_repairs_logged", set())
+    store["global"]["autopilot"] = _with_autoscale(saved)
+    with caplog.at_level("WARNING", logger=ap.log.name):
+        ap.get_state()
+        ap.get_state()
+    msgs = [r.getMessage() for r in caplog.records]
+    assert len(msgs) == 1 and "m1/llama" in msgs[0] and text in msgs[0]
+
+
+def test_get_state_skips_saved_junk(monkeypatch):
+    store = _patch_registry(monkeypatch)
+    store["global"]["autopilot"] = {"enabled": True, "entries": [None, 5, {"model": "m", "provider": "llama"}]}
+    assert ap.get_state()["entries"] == [{"model": "m", "provider": "llama"}]
+    store["global"]["autopilot"] = ["junk"]
+    assert ap.get_state() == ap._default_state()
 
 
 # ── #500 follow-up: route sync — pins/pools converge to placements ──────

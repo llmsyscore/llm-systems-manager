@@ -1,5 +1,6 @@
 """#472: hysteresis windows for scale decisions."""
 from __future__ import annotations
+import autopilot as ap
 import autopilot_planner as pl
 
 E = {"model": "m1", "provider": "llama", "placement": "auto",
@@ -120,3 +121,16 @@ def test_plan_scale_down_falls_back_to_a_live_placement_when_ledger_is_stale():
     led["placed_at"]["m1/llama"] = {"d" * 32: 100.0, A2: 500.0}
     acts = pl.plan(_desired([e]), obs, led, now=1000.0)
     assert [a.agent_id for a in acts if a.kind == "scale_down"] == [A1]
+
+
+def test_longest_window_can_fire():
+    # #1530: a 1200 s window with ticks 30.4 s apart.
+    r = ap.Reconciler(get_state=lambda: {}, build_observed=lambda: {}, executor=lambda a: True)
+    e = {**E, "autoscale": {"target_saturation": 0.75, "up_window_s": 1200, "down_window_s": 1200}}
+    got = []
+    for i in range(60):
+        now = i * 30.4
+        obs = {"agents": _agents(**{A1: {"loaded": {"llama": ["m1"]}, "saturation": {"llama": 0.95}}})}
+        r._refresh_sat_history({"entries": [e]}, obs, now)
+        got.append(pl.evaluate_autoscale(e, [A1], obs["sat_history"]["m1/llama"], now))
+    assert got[:39] == ["hold"] * 39 and got[-1] == "up"

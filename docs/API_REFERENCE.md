@@ -858,6 +858,7 @@ Replaces the autopilot state document. The submitted document is validated befor
 - `placement`: `"auto"` or a specific agent id
 - `failover`: `"semi"` (propose, wait for apply) or `"auto"` (apply automatically)
 - `min_replicas` / `max_replicas`: replica bounds; `max_replicas > min_replicas` enables `autoscale`
+- `autoscale`: `target_saturation` above 0 and at most 1; `up_window_s` and `down_window_s` from 30 to 1200 seconds. Missing fields take the defaults shown; other values return 400
 - `size_mb`: optional explicit model size override used for placement sizing
 - `hosts`: reserved; any submitted value is currently ignored (idle sleep is llama-server's own `--sleep-idle-seconds`, not autopilot-managed)
 

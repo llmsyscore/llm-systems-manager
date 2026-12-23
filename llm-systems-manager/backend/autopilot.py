@@ -26,6 +26,8 @@ _PROVIDERS = ("llama", "vllm", "lms")
 _RANK_BY = ("speed", "energy", "capacity")
 _AUTOSCALE_DEFAULTS = {"target_saturation": 0.75, "up_window_s": 120,
                        "down_window_s": 900}
+_AUTOSCALE_WINDOW_MIN_S, _AUTOSCALE_WINDOW_MAX_S = 30, 1200
+_TICK_PERIOD_S = 30
 
 
 def _default_state() -> dict:
@@ -38,8 +40,54 @@ def _coerce_int(val, field: str) -> int:
     ValueError naming the field, not a TypeError the PUT route can't catch."""
     try:
         return int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(f"bad {field} {val!r}")
+
+
+def _autoscale_value(field: str, val) -> "int | float":
+    """One autoscale setting: target_saturation in (0, 1], a window in 30..1200 s."""
+    if isinstance(val, bool):
+        raise ValueError(f"bad {field} {val!r}")
+    if field == "target_saturation":
+        try:
+            num = float(val)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"bad {field} {val!r}")
+        if not 0 < num <= 1:
+            raise ValueError(f"{field} must be above 0 and at most 1, got {val!r}")
+        return num
+    secs = _coerce_int(val, field)
+    if isinstance(val, float) and val != secs:
+        raise ValueError(f"{field} must be a whole number, got {val!r}")
+    if not _AUTOSCALE_WINDOW_MIN_S <= secs <= _AUTOSCALE_WINDOW_MAX_S:
+        raise ValueError(f"{field} must be {_AUTOSCALE_WINDOW_MIN_S}..{_AUTOSCALE_WINDOW_MAX_S}, got {val!r}")
+    return secs
+
+
+_repairs_logged: set = set()
+
+
+def _log_repair(entry: str, field: str, val, used) -> None:
+    """One warning per entry, field and unusable saved value."""
+    seen = (entry, field, repr(val))
+    if seen not in _repairs_logged:
+        _repairs_logged.add(seen)
+        log.warning("autopilot: %s: saved %s %r is not usable; using %s", entry, field, val, used)
+
+
+def _repaired_autoscale(raw, entry: str) -> dict:
+    """Saved autoscale settings with each unusable value replaced by its default."""
+    if not isinstance(raw, dict):
+        _log_repair(entry, "autoscale", raw, _AUTOSCALE_DEFAULTS)
+        return dict(_AUTOSCALE_DEFAULTS)
+    out = {}
+    for field, default in _AUTOSCALE_DEFAULTS.items():
+        try:
+            out[field] = _autoscale_value(field, raw.get(field, default))
+        except ValueError:
+            out[field] = default
+            _log_repair(entry, field, raw[field], default)
+    return out
 
 
 def _validate_placement(val) -> str:
@@ -50,6 +98,8 @@ def _validate_placement(val) -> str:
 
 
 def validate_state(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("body must be an object")
     out = {"enabled": bool(raw.get("enabled")),
            "protect_unmanaged": bool(raw.get("protect_unmanaged")),
            "entries": [], "hosts": {}}
@@ -65,7 +115,10 @@ def validate_state(raw: dict) -> dict:
     for e in entries:
         if not isinstance(e, dict):
             raise ValueError("each entry must be an object")
-        model = (e.get("model") or "").strip()
+        model = e.get("model") or ""
+        if not isinstance(model, str):
+            raise ValueError(f"bad model {model!r}")
+        model = model.strip()
         prov = e.get("provider")
         if not model:
             raise ValueError("entry missing model")
@@ -99,7 +152,8 @@ def validate_state(raw: dict) -> dict:
             asc = e.get("autoscale")
             if asc is not None and not isinstance(asc, dict):
                 raise ValueError(f"bad autoscale {asc!r}")
-            ne["autoscale"] = {**_AUTOSCALE_DEFAULTS, **(asc or {})}
+            ne["autoscale"] = {f: _autoscale_value(f, (asc or {}).get(f, d))
+                               for f, d in _AUTOSCALE_DEFAULTS.items()}
         out["entries"].append(ne)
     # Any submitted hosts config is ignored (idle sleep is llama-server's
     # own --sleep-idle-seconds).
@@ -108,7 +162,13 @@ def validate_state(raw: dict) -> dict:
 
 def get_state() -> dict:
     data = agent_registry.load_agents()
-    return (data.get("global") or {}).get("autopilot") or _default_state()
+    state = (data.get("global") or {}).get("autopilot")
+    if not state or not isinstance(state, dict):
+        return _default_state()
+    return {**state, "entries": [
+        {**e, "autoscale": _repaired_autoscale(e["autoscale"], f"{e.get('model')}/{e.get('provider')}")}
+        if "autoscale" in e else e
+        for e in state.get("entries") or [] if isinstance(e, dict)]}
 
 
 def set_state(state: dict) -> None:
@@ -563,7 +623,7 @@ def _prod_deps() -> dict:
 
 # ── Reconciler: observe -> plan -> execute/propose, with a ledger ────
 
-_SAT_HISTORY_WINDOW_S = 1200.0  # 20 minutes
+_SAT_HISTORY_WINDOW_S = _AUTOSCALE_WINDOW_MAX_S + 1.5 * _TICK_PERIOD_S
 _UNLOAD_KINDS = ("scale_down", "unload")
 # A confirmed placement survives blank provider samples this long.
 BLANK_GRACE_S = 90.0
@@ -835,7 +895,7 @@ class Reconciler:
 
     def _refresh_sat_history(self, desired: dict, observed: dict, now: float) -> None:
         """Append (now, max saturation across placed replicas) per entry,
-        trimmed to the last 20 minutes, feeding evaluate_autoscale."""
+        trimmed to _SAT_HISTORY_WINDOW_S, feeding evaluate_autoscale."""
         cutoff = now - _SAT_HISTORY_WINDOW_S
         for e in desired.get("entries") or []:
             k = f"{e['model']}/{e['provider']}"
@@ -1294,7 +1354,7 @@ def register_routes(app, ctx, auth) -> None:
     @app.route("/api/autopilot", methods=["PUT"])
     @auth
     def autopilot_put():
-        body = flask_request.get_json(silent=True) or {}
+        body = flask_request.get_json(silent=True)
         try:
             state = validate_state(body)
         except ValueError as e:
@@ -1321,9 +1381,6 @@ def register_routes(app, ctx, auth) -> None:
     @auth
     def autopilot_tick():
         return jsonify(RECONCILER.tick(time.time()))
-
-
-_TICK_PERIOD_S = 30
 
 
 def start_thread(ctx=None) -> None:
