@@ -54,7 +54,7 @@ from flask import Response, jsonify, request as flask_request
 import provider_state  # type: ignore[import-not-found]  # sibling — leaf module, no cycle
 import providers  # type: ignore[import-not-found]  # sibling — leaf package, no cycle
 import tls_roles  # type: ignore[import-not-found]  # sibling — leaf module, no cycle
-from durable_io import write_durable  # type: ignore[import-not-found]  # sibling — leaf module
+from durable_io import set_aside, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
 from _best_effort import best_effort  # type: ignore[import-not-found]  # sibling
 
 log = logging.getLogger("llm-systems-manager.agent_registry")
@@ -327,12 +327,11 @@ def _keep_previous_registry() -> None:
 
 def _recover_unreadable_registry(err: Exception) -> dict:
     """Sets a damaged registry file aside and loads the previous copy if it parses."""
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    aside: "Path | None" = AGENTS_FILE.with_name(f"{AGENTS_FILE.name}.corrupt-{stamp}")
+    aside: "Path | None" = None
     try:
-        os.replace(AGENTS_FILE, aside)
+        aside = set_aside(AGENTS_FILE)
     except OSError:
-        aside = None
+        pass  # reported as None in the log lines below
     bak = _registry_bak_path()
     try:
         data = _read_registry(bak)

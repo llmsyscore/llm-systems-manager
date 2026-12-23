@@ -17,7 +17,7 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from durable_io import write_durable  # type: ignore[import-not-found]  # sibling — leaf module
+from durable_io import keep_damaged, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
 
 log = logging.getLogger("llm-systems-manager.users")
 
@@ -52,7 +52,13 @@ class UserStore:
             try:
                 with open(self._path) as f:
                     d = json.load(f)
-            except (FileNotFoundError, ValueError):
+            except FileNotFoundError:
+                d = {}
+            except ValueError as e:
+                log.error("%s unreadable: %s", self._path.name, e)
+                d = {}
+            if not isinstance(d, dict):
+                log.error("%s unreadable: not a JSON object", self._path.name)
                 d = {}
             d.setdefault("schema_version", 1)
             d.setdefault("users", {})
@@ -64,6 +70,7 @@ class UserStore:
         return copy.deepcopy(self._doc())
 
     def _save(self, data: dict) -> None:
+        keep_damaged(self._path, log)
         write_durable(self._path, json.dumps(data, indent=2))
         self._cache, self._cache_key = None, None
 
@@ -101,10 +108,6 @@ class UserStore:
             row["username"] = name
             out.append(row)
         return out
-
-    def count_enabled_admins(self) -> int:
-        with self._lock:
-            return self._enabled_admins(self._doc()["users"])
 
     def password_pending(self) -> bool:
         """True when an enabled admin still has a temporary password or needs a new one."""

@@ -71,7 +71,8 @@ class Reconciler:
 
     def __init__(self, store, load_aliases: Callable[[], dict], save_aliases: Callable[[dict], None],
                  load_agents: Callable[[], dict], index_snapshot: Callable[[], Optional[tuple]],
-                 refresh_index: Optional[Callable[[], None]] = None, now: Callable[[], float] = time.time) -> None:
+                 refresh_index: Optional[Callable[[], None]] = None, now: Callable[[], float] = time.time,
+                 aliases_lock=None) -> None:
         self._store = store
         self._load_aliases = load_aliases
         self._save_aliases = save_aliases
@@ -79,6 +80,7 @@ class Reconciler:
         self._index_snapshot = index_snapshot
         self._refresh_index = refresh_index
         self._now = now
+        self._aliases_lock = aliases_lock if aliases_lock is not None else threading.RLock()
         self._lock = threading.Lock()
         self.last: Optional[dict] = None
 
@@ -105,10 +107,11 @@ class Reconciler:
             removed["profiles"] = self._store.drop_model(agent_id, model_id)
             index = self._index_snapshot()
             elsewhere = any(model_id in ids for aid, ids in by_agent(*index).items() if aid != agent_id) if index else False
-            aliases = dict(self._load_aliases() or {})
-            if not elsewhere and aliases.pop(model_id, None) is not None:
-                self._save_aliases(aliases)
-                removed["alias"] = True
+            with self._aliases_lock:
+                aliases = dict(self._load_aliases() or {})
+                if not elsewhere and aliases.pop(model_id, None) is not None:
+                    self._save_aliases(aliases)
+                    removed["alias"] = True
         if any(removed.values()):
             log.info("stores: model %s deleted on agent %s — dropped %s", model_id, agent_id[:8],
                      ", ".join(k for k, v in removed.items() if v))
@@ -155,12 +158,13 @@ class Reconciler:
                     removed["models"] += 1
             wanted = [m for m in (sel.get("aliases") or []) if isinstance(m, str)]
             if wanted:
-                aliases = dict(self._load_aliases() or {})
-                for mid in wanted:
-                    if aliases.pop(mid, None) is not None:
-                        removed["aliases"] += 1
-                if removed["aliases"]:
-                    self._save_aliases(aliases)
+                with self._aliases_lock:
+                    aliases = dict(self._load_aliases() or {})
+                    for mid in wanted:
+                        if aliases.pop(mid, None) is not None:
+                            removed["aliases"] += 1
+                    if removed["aliases"]:
+                        self._save_aliases(aliases)
         if any(removed.values()):
             log.info("stores reconcile: removed %s", removed)
         return {"removed": removed, **self.run("clean")}

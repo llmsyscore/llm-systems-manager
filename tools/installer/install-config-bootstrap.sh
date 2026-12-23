@@ -811,6 +811,7 @@ import os, socket, ipaddress
 from pathlib import Path
 from urllib.parse import urlparse
 import _pki
+from durable_io import write_durable
 
 install_dir  = Path(os.environ["INSTALL_DIR"])
 # Must match the runtime manager's DATA_DIR = _REPO_ROOT_PATH / "data"
@@ -864,8 +865,8 @@ crt_pem, key_pem = _pki.sign_agent_cert(
 )
 crt = ae_data_dir / "ae-tls.crt"
 key = ae_data_dir / "ae-tls.key"
-crt.write_text(crt_pem); os.chmod(crt, 0o644)
-key.write_text(key_pem); os.chmod(key,  0o600)
+write_durable(key, key_pem, 0o600)
+write_durable(crt, crt_pem, 0o644)
 print(f"  AE cert: {crt}")
 print(f"  AE key:  {key}")
 print(f"  SAN: DNS={extra_dns_sans}  IP={extra_ip_sans}")

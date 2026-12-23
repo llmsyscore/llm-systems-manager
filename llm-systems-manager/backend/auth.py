@@ -39,7 +39,7 @@ from typing import Any, Callable, Optional
 from flask import g, jsonify, redirect, request as flask_request, session
 from flask.sessions import SecureCookieSessionInterface
 
-from durable_io import write_durable  # type: ignore[import-not-found]  # sibling — leaf module
+from durable_io import keep_damaged, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
 
 log = logging.getLogger("llm-systems-manager.auth")
 
@@ -217,7 +217,7 @@ def auth_runtime() -> dict:
 
 def auth_write(updates: dict) -> None:
     """Merge updates into data/manager_auth.json (0600), preserving other keys.
-    Locked read-modify-write with a pid-unique temp so concurrent admin saves
+    Locked read-modify-write with a per-thread temp so concurrent admin saves
     can't lose updates or collide on the temp path."""
     if MANAGER_AUTH_FILE is None:
         raise RuntimeError("auth module not initialised (call register_auth first)")
@@ -225,6 +225,7 @@ def auth_write(updates: dict) -> None:
         cur = auth_runtime()
         cur.update(updates)
         cur["updated_at"] = datetime.now(timezone.utc).isoformat()
+        keep_damaged(MANAGER_AUTH_FILE, log)
         write_durable(MANAGER_AUTH_FILE, json.dumps(cur))
 
 
@@ -378,32 +379,12 @@ def admin_ip_ok() -> bool:
 
 
 def write_toml_auth_mode(mode: str) -> None:
-    """Surgically rewrite `mode = "..."` under [manager.auth] in the live TOML,
-    preserving every other line/comment. The manager runs as the file owner
-    (llmsys, 0600), so it can write in place. Raises if the file or the
-    [manager.auth] section can't be located."""
+    """Saves [manager.auth].mode to the live TOML through the settings writer.
+    Raises when there is no config file on disk."""
     if _config_path is None or not Path(_config_path).is_file():
         raise RuntimeError("no TOML config file on disk to update")
-    path = Path(_config_path)
-    lines = path.read_text().splitlines(keepends=True)
-    in_section = False
-    replaced = False
-    section_re = re.compile(r"^\s*\[([^\]]+)\]")
-    mode_re = re.compile(r'^(\s*)mode\s*=.*$')
-    for i, line in enumerate(lines):
-        sec = section_re.match(line)
-        if sec:
-            in_section = (sec.group(1).strip() == "manager.auth")
-            continue
-        if in_section and mode_re.match(line):
-            indent = mode_re.match(line).group(1)
-            nl = "\n" if line.endswith("\n") else ""
-            lines[i] = f'{indent}mode = "{mode}"{nl}'
-            replaced = True
-            break
-    if not replaced:
-        raise RuntimeError("could not locate [manager.auth] mode key in TOML")
-    write_durable(path, "".join(lines))
+    import settings_toml_io  # type: ignore[import-not-found]  # deferred: needs the repo root on sys.path
+    settings_toml_io.apply_patches({"manager.auth.mode": mode}, config_path=Path(_config_path))
 
 
 def _operator_denied(path: str) -> bool:

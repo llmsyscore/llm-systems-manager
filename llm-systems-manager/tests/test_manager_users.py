@@ -119,12 +119,16 @@ class TestSeedAndPersistence:
         assert oct(os.stat(p).st_mode & 0o777) == "0o600"
         assert manager_users.UserStore(p).get("a")["role"] == "admin"
 
-    def test_count_enabled_admins(self, store):
+    def test_needs_reset_ignores_operators_and_disabled_admins(self, store):
         store.create("a", "h", "admin")
         store.create("b", "h", "admin")
         store.create("c", "h", "operator")
         store.set_disabled("b", True)
-        assert store.count_enabled_admins() == 1
+        assert store.needs_reset() is False
+        data = store._load()
+        data["users"]["a"]["disabled"] = True
+        store._save(data)
+        assert store.needs_reset() is True
 
 
 class TestLockoutTracker:
@@ -685,7 +689,7 @@ def test_reads_parse_the_file_once_until_it_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(manager_users.json, "load", lambda f: loads.append(1) or real(f))
     for _ in range(50):
         assert store.get("a")["role"] == "admin"
-        assert store.count_enabled_admins() == 1
+        assert store.needs_reset() is False
     assert loads == []
 
 

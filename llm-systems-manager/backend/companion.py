@@ -26,6 +26,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 import ae_auth  # sibling
+from durable_io import keep_damaged, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
 
 log = logging.getLogger("llm-systems-manager")
 
@@ -273,13 +274,7 @@ def ensure_vapid_key(data_dir: Path) -> Path:
             encryption_algorithm=serialization.NoEncryption(),
         )
         data_dir.mkdir(parents=True, exist_ok=True)
-        tmp = pem_path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, pem)
-        finally:
-            os.close(fd)
-        os.replace(tmp, pem_path)
+        write_durable(pem_path, pem)
     log.info("companion: generated VAPID key at %s", pem_path)
     return pem_path
 
@@ -384,8 +379,8 @@ def valid_subscription(sub: Any) -> bool:
 
 
 class SubscriptionStore:
-    """JSON-file store of push subscriptions, keyed by endpoint. Atomic
-    writes (tmp + rename, 0600) under a lock; corrupt files read as empty."""
+    """JSON-file store of push subscriptions, keyed by endpoint (0600, locked).
+    A corrupt file reads as empty and is set aside on save."""
 
     def __init__(self, path: Path):
         self._path = Path(path)
@@ -399,13 +394,8 @@ class SubscriptionStore:
             return {}
 
     def _write(self, data: dict) -> None:
-        tmp = self._path.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(data, indent=1).encode("utf-8"))
-        finally:
-            os.close(fd)
-        os.replace(tmp, self._path)
+        keep_damaged(self._path, log)
+        write_durable(self._path, json.dumps(data, indent=1))
 
     def list(self) -> list[dict]:
         return [e["subscription"] for e in self._read().values()

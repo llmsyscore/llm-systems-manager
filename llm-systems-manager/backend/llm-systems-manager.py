@@ -98,7 +98,6 @@ import secrets
 import json
 import math
 import os
-import shutil
 import sys
 import time
 import sqlite3
@@ -183,7 +182,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.23-1"
+__version__ = "v2026.12.23-2"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -193,6 +192,7 @@ _startup_ts: float = time.time()
 # telemetry; providers registers ProviderSpecs at import time.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import provider_state  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle
+from durable_io import copy_private, keep_damaged, read_object, write_durable  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle
 from _best_effort import best_effort  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle
 from _safe_js import safe_js  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle
 import providers       # type: ignore[import-not-found]  # noqa: E402,F401  # side-effect: registers specs
@@ -4160,7 +4160,7 @@ def save_layout(data: dict, user: "str | None" = None):
         raise ValueError(f"layout exceeds {_LAYOUT_MAX_BYTES} bytes")
     p = _layout_path(user)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(encoded)
+    write_durable(p, encoded)
 
 
 def delete_user_layout(username: str) -> None:
@@ -4199,20 +4199,23 @@ def set_layout():
 # config.ini, where the `alias` key collides with --alias and changes the
 # OpenAI-compat model name reported by /v1/models).
 ALIASES_FILE = DATA_DIR / "model_aliases.json"
-_aliases_lock = threading.Lock()
+# Re-entrant: held across a whole load-edit-save.
+_aliases_lock = threading.RLock()
 
 
 def load_aliases() -> dict:
     try:
         with _aliases_lock:
-            return json.loads(ALIASES_FILE.read_text())
-    except Exception:
+            return read_object(ALIASES_FILE, log)
+    except OSError as e:
+        log.warning("%s unreadable: %s", ALIASES_FILE.name, e)
         return {}
 
 
 def save_aliases(data: dict) -> None:
     with _aliases_lock:
-        ALIASES_FILE.write_text(json.dumps(data, indent=2))
+        keep_damaged(ALIASES_FILE, log)
+        write_durable(ALIASES_FILE, json.dumps(data, indent=2))
 
 
 @app.route("/api/llm/aliases", methods=["GET"])
@@ -4240,27 +4243,29 @@ def llm_aliases_set():
     new_id   = _sanitize_model_id(body.get("new_model_id") or "")
     if not model_id:
         return jsonify({"ok": False, "error": "model_id required"}), 400
-    data = load_aliases()
-    # Rename path: move alias from model_id → new_model_id, then drop old key.
-    if new_id and new_id != model_id:
-        prev = data.pop(model_id, None)
-        if alias:
-            data[new_id] = alias
-        elif prev:
-            data[new_id] = prev
-    elif alias:
-        data[model_id] = alias
-    else:
-        data.pop(model_id, None)
-    save_aliases(data)
+    with _aliases_lock:
+        data = load_aliases()
+        # Rename path: move alias from model_id → new_model_id, then drop old key.
+        if new_id and new_id != model_id:
+            prev = data.pop(model_id, None)
+            if alias:
+                data[new_id] = alias
+            elif prev:
+                data[new_id] = prev
+        elif alias:
+            data[model_id] = alias
+        else:
+            data.pop(model_id, None)
+        save_aliases(data)
     return jsonify({"ok": True, "aliases": data})
 
 
 @app.route("/api/llm/aliases/<path:model_id>", methods=["DELETE"])
 def llm_aliases_delete(model_id: str):
-    data = load_aliases()
-    data.pop(model_id, None)
-    save_aliases(data)
+    with _aliases_lock:
+        data = load_aliases()
+        data.pop(model_id, None)
+        save_aliases(data)
     return jsonify({"ok": True})
 
 
@@ -5411,11 +5416,7 @@ def _save_ae_pending_locked() -> None:
         if not _SETTINGS_AE_PENDING["sets"] and not _SETTINGS_AE_PENDING["dels"]:
             _SETTINGS_AE_PENDING_FILE.unlink(missing_ok=True)
             return
-        tmp = _SETTINGS_AE_PENDING_FILE.with_suffix(".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(_SETTINGS_AE_PENDING, fh)
-        os.replace(tmp, _SETTINGS_AE_PENDING_FILE)
+        write_durable(_SETTINGS_AE_PENDING_FILE, json.dumps(_SETTINGS_AE_PENDING))
     except Exception as e:
         log.warning("settings: could not persist the AE pending queue: %s", e)
 
@@ -6849,7 +6850,7 @@ def _refresh_model_index_blocking() -> None:
 
 _store_reconciler = store_reconcile.Reconciler(
     model_profiles.STORE, load_aliases, save_aliases, agent_registry.load_agents,
-    gateway._index_snapshot, refresh_index=_refresh_model_index_blocking)
+    gateway._index_snapshot, refresh_index=_refresh_model_index_blocking, aliases_lock=_aliases_lock)
 agent_registry.on_agent_deleted = _store_reconciler.on_agent_deleted
 
 
@@ -7646,19 +7647,20 @@ def _tower_alias_set(model_id: str, alias: str) -> None:
     """Names the newest Tower model "<alias> · <model>" and clears that name from older ones; operator names stay."""
     if not model_id:
         return
-    data = load_aliases()
     def is_tower(v) -> bool:
         return v == alias or str(v).startswith(f"{alias} · ")
-    changed = False
-    for mid in [m for m, v in data.items() if m != model_id and is_tower(v)]:
-        del data[mid]
-        changed = True
-    if not data.get(model_id) or is_tower(data[model_id]):
-        name = _sanitize_alias(f"{alias} · {model_id.rsplit('/', 1)[-1]}")
-        changed = changed or data.get(model_id) != name
-        data[model_id] = name
-    if changed:
-        save_aliases(data)
+    with _aliases_lock:
+        data = load_aliases()
+        changed = False
+        for mid in [m for m, v in data.items() if m != model_id and is_tower(v)]:
+            del data[mid]
+            changed = True
+        if not data.get(model_id) or is_tower(data[model_id]):
+            name = _sanitize_alias(f"{alias} · {model_id.rsplit('/', 1)[-1]}")
+            changed = changed or data.get(model_id) != name
+            data[model_id] = name
+        if changed:
+            save_aliases(data)
 
 
 def _tower_refresh_index(wait_s: float) -> None:
@@ -8489,7 +8491,7 @@ def _patch_toml_lines(toml_text: str,
 def _import_apply_manager(files: dict[str, bytes]) -> dict[str, Any]:
     """Write the supplied {arcname: bytes} mapping back to disk. Each
     target file is backed up to <path>.preimport.<ts>.bak before being
-    rewritten, mode 0600, atomic via tmp + os.replace."""
+    rewritten, mode 0600, via write_durable."""
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
     written: list[str] = []
     backups: list[str] = []
@@ -8504,22 +8506,16 @@ def _import_apply_manager(files: dict[str, bytes]) -> dict[str, Any]:
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.exists():
             bak = f"{dest}.preimport.{ts}.bak"
-            shutil.copy2(dest, bak)
-            os.chmod(bak, 0o600)
+            copy_private(dest, bak)
             backups.append(bak)
             _archive.prune_preimport_backups(str(dest), keep=_PREIMPORT_KEEP)
-        tmp = f"{dest}.{ts}.tmp"
-        with open(tmp, "wb") as f:
-            f.write(data)
-        os.chmod(tmp, 0o600)
         # Order matters: clear stale -wal/-shm/-journal BEFORE swapping
         # the DB file so a SQLite opener arriving mid-swap never sees
         # (new DB + old sidecars) — that combination can roll a stale
         # WAL forward against the imported DB and silently overwrite
         # the imported rows with pre-import state.
-        if arc_name.endswith(".db"):
-            _archive.clear_sqlite_sidecars(str(dest))
-        os.replace(tmp, str(dest))
+        clear = (lambda d=str(dest): _archive.clear_sqlite_sidecars(d)) if arc_name.endswith(".db") else None
+        write_durable(dest, data, before_replace=clear)
         written.append(str(dest))
     return {"written": written, "backups": backups, "ts": ts}
 
@@ -8828,11 +8824,7 @@ def _set_backup_status(st: dict) -> None:
         _backup_status.clear()
         _backup_status.update(st)
     try:
-        tmp = f"{_BACKUP_STATUS_FILE}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(st, f)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, str(_BACKUP_STATUS_FILE))
+        write_durable(_BACKUP_STATUS_FILE, json.dumps(st))
     except OSError as e:
         log.warning("backup status write failed: %s", e)
 
@@ -8927,11 +8919,7 @@ def _run_scheduled_backup(passphrase: str, keep_last: int, mirror_dir: str) -> d
 
 def _write_auto_backup(component: str, ts_label: str, blob: bytes) -> Path:
     dest = _BACKUP_DIR / f"{_BACKUP_PREFIXES[component]}{_local_hostname()}-{ts_label}.lsmenc"
-    tmp = f"{dest}.{os.getpid()}.tmp"
-    with open(tmp, "wb") as f:
-        f.write(blob)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, str(dest))
+    write_durable(dest, blob)
     return dest
 
 
@@ -8981,8 +8969,7 @@ def _run_scheduled_backup_locked(passphrase: str, keep_last: int, mirror_dir: st
             for src in written:
                 try:
                     mdir.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(src, mdir / src.name)
-                    os.chmod(mdir / src.name, 0o600)
+                    copy_private(src, mdir / src.name)
                 except OSError as e:
                     failed.append(src.name)
                     st["mirror_error"] = str(e)
@@ -10232,10 +10219,7 @@ def _ensure_manager_server_cert() -> None:
         (key_path, key_pem, 0o600),
         (crt_path, cert_pem, 0o644),
     ):
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(content)
-        os.chmod(tmp, mode)
-        tmp.replace(path)
+        write_durable(path, content, mode)
     log.info("  Manager TLS cert: issued (%s/%s)", crt_path.name, key_path.name)
 
 
@@ -10384,10 +10368,7 @@ def _ensure_ae_server_cert() -> None:
         (key_path, key_pem, 0o600),
         (crt_path, cert_pem, 0o644),
     ):
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(content)
-        os.chmod(tmp, mode)
-        tmp.replace(path)
+        write_durable(path, content, mode)
     # Log the full write path so the operator can find the files (and so the
     # "co-located vs split" branch is self-evident). The split-install warning
     # uses the actual write target — wrote-to-AE-dir = co-located, wrote-to-

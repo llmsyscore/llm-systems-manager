@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import threading
 import time
 from pathlib import Path
+
+from durable_io import keep_damaged, write_durable  # type: ignore[import-not-found]  # sibling — leaf module
 
 log = logging.getLogger("llm-systems-manager.export-log")
 
@@ -39,12 +40,9 @@ def _read() -> dict:
 def _write(data: dict) -> None:
     if _path is None:
         return
-    tmp = f"{_path}.{os.getpid()}.tmp"
     try:
-        with open(tmp, "w") as f:
-            json.dump(data, f)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, str(_path))
+        keep_damaged(_path, log)
+        write_durable(_path, json.dumps(data))
     except OSError as e:
         log.warning("export log write failed: %s", e)
 

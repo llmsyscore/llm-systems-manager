@@ -26,7 +26,6 @@ from __future__ import annotations
 
 import datetime
 import ipaddress
-import os
 import re
 from pathlib import Path
 from typing import Tuple
@@ -36,6 +35,8 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.serialization import Encoding, PrivateFormat, NoEncryption
 from cryptography.x509.oid import NameOID
+
+from durable_io import write_durable  # type: ignore[import-not-found]  # sibling — leaf module
 
 __all__ = [
     "load_or_create_ca",
@@ -168,16 +169,16 @@ def load_or_create_ca(data_dir: Path) -> Tuple[x509.Certificate, rsa.RSAPrivateK
     # Write key first, then cert. Order doesn't matter for correctness,
     # but writing the cert first then crashing would leave us with a
     # cert nobody can use.
-    key_path.write_bytes(
+    write_durable(
+        key_path,
         key.private_bytes(
             encoding=Encoding.PEM,
             format=PrivateFormat.PKCS8,
             encryption_algorithm=NoEncryption(),
-        )
+        ),
+        0o600,
     )
-    os.chmod(key_path, 0o600)
-    crt_path.write_bytes(crt.public_bytes(Encoding.PEM))
-    os.chmod(crt_path, 0o644)
+    write_durable(crt_path, crt.public_bytes(Encoding.PEM), 0o644)
     return crt, key
 
 
