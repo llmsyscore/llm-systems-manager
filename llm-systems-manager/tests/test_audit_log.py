@@ -498,7 +498,7 @@ def test_login_success_is_audited_as_the_signed_in_user(monkeypatch):
     conn = _mem_db(); monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
     monkeypatch.setattr(auth, "auth_mode", lambda: "required")
     monkeypatch.setattr(manager_users, "authenticate",
-                        lambda u, p, ip: {"ok": True, "username": "llmadmin", "role": "admin"})
+                        lambda u, p, ip: {"ok": True, "username": "llmadmin", "role": "admin", "pw_at": ""})
     c = manager_mod.app.test_client()
     r = c.post("/login", data={"username": "llmadmin", "password": "x"})
     assert r.status_code in (302, 303)

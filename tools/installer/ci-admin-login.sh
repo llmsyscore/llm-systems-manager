@@ -30,7 +30,7 @@ ci_first_signin() {
   c="$(_ci_code -b "$jar" "$MGR_URL/api/me")"
   if [ "$c" != "403" ]; then echo "temporary password was not held at the change step (/api/me returned $c)"; return 1; fi
   body="$(jq -n --arg c "$temp" --arg n "$ADMIN_PW" '{current_password: $c, new_password: $n}')"
-  c="$(_ci_code -b "$jar" -X POST -H 'Content-Type: application/json' -d "$body" "$MGR_URL/api/account/password")"
+  c="$(_ci_code -b "$jar" -c "$jar" -X POST -H 'Content-Type: application/json' -d "$body" "$MGR_URL/api/account/password")"
   if [ "$c" != "200" ]; then echo "password change returned $c"; return 1; fi
   c="$(_ci_code -b "$jar" "$MGR_URL/api/me")"
   if [ "$c" != "200" ]; then echo "/api/me after the password change returned $c"; return 1; fi

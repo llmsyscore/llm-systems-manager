@@ -244,6 +244,7 @@ CATALOG: list[dict] = [
        joins="manager.forecast.digest_day", word="at"),
     # companion
     _e("manager.companion.push_contact", "str", "Push contact", "VAPID sub claim the browser push services see (mailto:…).", "companion", MANAGER),
+    _e("manager.companion.push_hosts", "list", "Extra push hosts", "Phone alerts go through the push service of the phone's browser. Google, Mozilla, Apple and Windows are always allowed; add others here, one public host name per line; it must use https on port 443. Subdomains are included.", "companion", MANAGER),
     _e("manager.companion.release_check", "bool", "Release check", "Opt-in GitHub release check (the manager's only outbound github.com call).", "companion", MANAGER, common=True),
     _e("manager.companion.release_repo", "str", "Release repo", "GitHub repo the check queries.", "companion", MANAGER),
     _e("manager.companion.push_notify_token", "str", "Push notify token", "Bearer the AE presents on push delivery; blank falls back to AE tokens.", "companion", MANAGER, secret=True),

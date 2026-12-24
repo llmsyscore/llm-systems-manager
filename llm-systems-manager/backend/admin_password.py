@@ -97,7 +97,7 @@ def main(argv: "list[str] | None" = None) -> int:
 
     users = reset_targets(store, args.user)
     for user in users:
-        if not store.valid_name(store.normalize(user)):
+        if store.get(user) is None and not store.valid_name(store.normalize(user)):
             print(f"invalid user name: {user}", file=sys.stderr)
             return 2
     if not path.parent.is_dir():

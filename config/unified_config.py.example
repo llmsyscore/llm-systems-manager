@@ -189,6 +189,8 @@ class ManagerCompanion(BaseModel):
     opt-in because it is the manager's only outbound call to github.com."""
     model_config = _MODEL_CFG
     push_contact: str = "mailto:admin@example.com"
+    # Push services accepted besides Google, Mozilla, Apple and Windows (#1539).
+    push_hosts: list[str] = Field(default_factory=list)
     release_check: bool = False
     release_repo: str = "llmsyscore/llm-systems-manager"
     # Bearer the alarm engine presents on /api/companion/push/notify (#538).

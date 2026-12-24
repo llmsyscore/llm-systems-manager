@@ -171,6 +171,7 @@ class TestRoleGate:
             s["auth_ok"] = True
             s["role"] = "operator"
             s["user"] = "op1"
+            s["pw_at"] = auth.password_stamp(manager_users.STORE.get("op1"))
         assert c.get(path).status_code == 200
 
     @pytest.mark.parametrize("path", ["/api/agents/hosts", "/api/history/hosts"])

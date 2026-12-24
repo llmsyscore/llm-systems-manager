@@ -182,7 +182,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.23-5"
+__version__ = "v2026.12.23-6"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -227,6 +227,7 @@ import tower_timers  # type: ignore[import-not-found]  # noqa: E402  # leaf, no 
 import jobs  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle; #915
 import agent_update_all  # type: ignore[import-not-found]  # noqa: E402  # #1423
 import companion  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle; #522
+import manager_users  # type: ignore[import-not-found]  # noqa: E402  # sibling
 import export_log  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle; #797
 import settings_catalog  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle; #606
 import settings_toml_io  # type: ignore[import-not-found]  # noqa: E402  # leaf, no cycle; #606
@@ -4124,7 +4125,7 @@ LAYOUT_FILE = DATA_DIR / "layout.json"
 # Per-user layout documents; the shared LAYOUT_FILE serves bypass sessions
 # and seeds a user's first sign-in.
 LAYOUTS_DIR = DATA_DIR / "layouts"
-_LAYOUT_USER_RE = re.compile(r"^[a-z0-9_-][a-z0-9._-]{0,31}$")
+_LAYOUT_USER_RE = re.compile(rf"^{manager_users.USERNAME_PATTERN}$")
 
 
 def _layout_user() -> "str | None":
@@ -5684,6 +5685,9 @@ _HOT_RELOADERS = {"manager.audit.": _audit_reload_config,
 
 # Path-specific checks a save must pass beyond the catalog's type coercion.
 _SETTINGS_VALIDATORS: dict = {}
+
+
+_SETTINGS_VALIDATORS["manager.companion.push_hosts"] = companion.push_hosts_error
 
 
 def _settings_extra_errors(clean: dict) -> dict:
@@ -8129,7 +8133,6 @@ def _start_forecast_ticker():
     return t
 
 
-import manager_users  # type: ignore[import-not-found]  # sibling
 manager_users.init(
     DATA_DIR / "manager_users.json",
     threshold=settings.manager.auth.lockout_threshold,
@@ -8349,7 +8352,7 @@ _MANAGER_EXPORT_CATEGORIES = {
 _DEFAULT_IMPORT_CATEGORIES = ["config"]
 
 
-_LAYOUT_ENTRY_RE = re.compile(r"^data/layouts/([a-z0-9_-][a-z0-9._-]{0,31})\.json$")
+_LAYOUT_ENTRY_RE = re.compile(rf"^data/layouts/({manager_users.USERNAME_PATTERN})\.json$")
 
 
 def _is_layout_entry(arc_name: str) -> bool:
@@ -10719,8 +10722,9 @@ def _verify_tool_claims(token, label: bytes) -> "dict | None":
     return claims
 
 
-def _issue_tool_ticket(tool: str, user: str, role: str) -> str:
-    claims = {"t": tool, "u": user or "", "r": role or "admin",
+def _issue_tool_ticket(tool: str, user: str, role: str, pw_at: "str | None" = None) -> str:
+    """pw_at is the issuing session's password stamp; None when no sign-in admitted the request."""
+    claims = {"t": tool, "u": user or "", "r": role or "admin", "p": pw_at,
               "e": int(time.time()) + _TOOL_TICKET_TTL_S, "n": secrets.token_hex(8)}
     return _sign_tool_claims(claims, b"tool-ticket-key")
 
@@ -10728,7 +10732,7 @@ def _issue_tool_ticket(tool: str, user: str, role: str) -> str:
 def _consume_tool_ticket(ticket) -> "dict | None":
     """Verify and spend a tool ticket; a nonce seen before within its TTL is refused."""
     claims = _verify_tool_claims(ticket, b"tool-ticket-key")
-    if claims is None or claims.get("t") not in _TOOL_NAMES:
+    if claims is None or claims.get("t") not in _TOOL_NAMES or "p" not in claims:
         return None
     nonce, expiry, now = str(claims.get("n", "")), int(claims["e"]), int(time.time())
     with _ws_tickets_lock:
@@ -10747,11 +10751,18 @@ def _tool_cookie_name() -> str:
 
 
 def _tool_cookie_claims() -> "tuple[str, str] | None":
-    """(user, role) from a valid tool cookie on the request, else None."""
+    """(user, role) from a valid tool cookie on the request, else None. A signed-in user's
+    cookie ends with their sessions and carries their current role; one issued without a
+    sign-in works only while the sign-in mode still admits the request."""
     claims = _verify_tool_claims(flask_request.cookies.get(_tool_cookie_name(), ""), b"tool-cookie-key")
-    if claims is None:
+    if claims is None or "p" not in claims:
         return None
-    return str(claims.get("u", "")), str(claims.get("r") or "admin")
+    user, role = str(claims.get("u", "")), str(claims.get("r") or "admin")
+    if claims["p"] is None:
+        role = auth.bypass_admitted_role()
+        return (user, role) if role is not None else None
+    role, valid = auth.live_role(user, claims["p"], role)
+    return (user, role) if valid else None
 
 
 def _exchange_tool_ticket(ticket):
@@ -10760,7 +10771,7 @@ def _exchange_tool_ticket(ticket):
     claims = _consume_tool_ticket(ticket)
     if claims is None or not (flask_request.path or "/").startswith(f"/proxy/{claims['t']}/"):
         return None
-    cookie = _sign_tool_claims({"u": claims["u"], "r": claims["r"],
+    cookie = _sign_tool_claims({"u": claims["u"], "r": claims["r"], "p": claims["p"],
                                 "e": int(time.time()) + _TOOL_COOKIE_TTL_S}, b"tool-cookie-key")
     resp = redirect(f"/proxy/{claims['t']}/", code=302)
     resp.set_cookie(_tool_cookie_name(), cookie, max_age=_TOOL_COOKIE_TTL_S, httponly=True,
@@ -10783,7 +10794,8 @@ def tool_ticket():
         return jsonify({"ok": False, "error": "tool origin disabled"}), 409
     if role != "admin" and auth._operator_denied(f"/proxy/{tool}/"):
         return jsonify({"ok": False, "error": "operator role: forbidden", "role_denied": True}), 403
-    ticket = _issue_tool_ticket(tool, getattr(g, "auth_user", None) or "", role)
+    ticket = _issue_tool_ticket(tool, getattr(g, "auth_user", None) or "", role,
+                                getattr(g, "auth_pw_at", None))
     url = (f"{'https' if https else 'http'}://{_host_for_url(_request_host_no_port())}:{port}"
            f"/proxy/{tool}/?tool_ticket={ticket}")
     return jsonify({"url": url, "ttl_s": _TOOL_TICKET_TTL_S, "port": port})

@@ -148,3 +148,13 @@ def test_configured_user_reads_the_toml(tmp_path, monkeypatch):
     assert ap.configured_user() == "opsadmin"
     monkeypatch.setenv("LLM_SYSTEMS_CONFIG", str(tmp_path / "missing.toml"))
     assert ap.configured_user() == auth.DEFAULT_AUTH_USER
+
+
+def test_an_existing_account_with_an_old_style_name_can_be_reset(store, capsys):
+    store.create("root", auth.scrypt_hash("pw-root-123"), "admin")
+    data = store._load()
+    data["users"] = {".root": data["users"]["root"]}
+    store._save(data)
+    rc, out, err = _run(capsys, "reset", "--user", ".root", "--yes", "--porcelain")
+    assert rc == 0 and out.split()[0] == ".root", err
+    assert _run(capsys, "reset", "--user", ".new", "--yes")[0] == 2

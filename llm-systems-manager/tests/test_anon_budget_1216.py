@@ -9,13 +9,17 @@ import pytest
 
 import auth
 import manager_mod as M
+import manager_users
 
 LOGGER = "llm-systems-manager.auth"
 
 
 @pytest.fixture
-def budget(monkeypatch):
-    """A fresh budget of 3 anonymous requests per window, at a fixed clock."""
+def budget(monkeypatch, tmp_path):
+    """A fresh budget of 3 anonymous requests per window, at a fixed clock, with one admin user."""
+    store = manager_users.UserStore(tmp_path / "mu.json")
+    store.create("llmadmin", "unused-hash", "admin")
+    monkeypatch.setattr(manager_users, "STORE", store)
     clock = {"now": 1_000_000.0}
     monkeypatch.setattr(auth, "_anon_budget_limit", lambda: 3)
     monkeypatch.setattr(auth, "_ANON_BUDGET", auth._AnonBudget(now=lambda: clock["now"]))
@@ -90,6 +94,7 @@ class TestBudget:
             with c.session_transaction() as s:
                 s["auth_ok"] = True
                 s["user"] = "llmadmin"
+                s["pw_at"] = auth.password_stamp(manager_users.STORE.get("llmadmin"))
                 s["role"] = "admin"
             for _ in range(10):
                 assert c.get("/login").status_code != 429
@@ -196,6 +201,7 @@ class TestRequestStats:
             with c.session_transaction() as s:
                 s["auth_ok"] = True
                 s["user"] = "llmadmin"
+                s["pw_at"] = auth.password_stamp(manager_users.STORE.get("llmadmin"))
                 s["role"] = "admin"
             r = c.get("/api/admin/system-health")
             assert r.status_code == 200, r.data[:200]
@@ -208,6 +214,7 @@ class TestRefusalsSurface:
         with c.session_transaction() as s:
             s["auth_ok"] = True
             s["user"] = "llmadmin"
+            s["pw_at"] = auth.password_stamp(manager_users.STORE.get("llmadmin"))
             s["role"] = "admin"
 
     def test_system_health_warns_when_requests_were_refused(self, budget, monkeypatch):

@@ -143,7 +143,7 @@ jobs:
           walled=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" \
             http://localhost:5000/api/admin/audit-log)
           [ "$walled" = "403" ] || { echo "temporary password was not held at the change step (got $walled)" >&2; exit 1; }
-          curl -fsS -X POST http://localhost:5000/api/account/password -b "$jar" \
+          curl -fsS -X POST http://localhost:5000/api/account/password -b "$jar" -c "$jar" \
             -H 'Content-Type: application/json' \
             -d "$(jq -n --arg c "$temp" '{current_password: $c, new_password: "ci-admin-rotated-pw"}')" | jq -e '.ok'
           admin=$(curl -s -o /dev/null -w '%{http_code}' -b "$jar" \
@@ -267,7 +267,7 @@ jobs:
               --data-urlencode username=llmadmin --data-urlencode "password=$cur" http://localhost:5000/login)"
           fi
           [ "$code" = "302" ] || { echo "baseline llmadmin login failed ($code)" >&2; exit 1; }
-          curl -fsS -X POST http://localhost:5000/api/account/password -b "$jar" \
+          curl -fsS -X POST http://localhost:5000/api/account/password -b "$jar" -c "$jar" \
             -H 'Content-Type: application/json' \
             -d "$(jq -n --arg c "$cur" --arg n "$newpw" '{current_password: $c, new_password: $n}')" | jq -e '.ok'
           echo "SEED_NEWPW=$newpw" >> "$GITHUB_ENV"

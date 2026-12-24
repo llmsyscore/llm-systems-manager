@@ -22,7 +22,10 @@ from durable_io import keep_damaged, write_durable  # type: ignore[import-not-fo
 log = logging.getLogger("llm-systems-manager.users")
 
 ROLES = ("admin", "operator")
-_NAME_RE = re.compile(r"^[a-z0-9._-]{1,32}$")
+# The one username rule: sign-in names and per-user layout file names.
+USERNAME_PATTERN = r"[a-z0-9_-][a-z0-9._-]{0,31}"
+_NAME_RE = re.compile(USERNAME_PATTERN)
+NAME_ERROR = "invalid username (use a-z 0-9 . _ - up to 32 characters, not starting with a dot)"
 
 
 def _now_iso() -> str:
@@ -35,6 +38,7 @@ class UserStore:
         self._lock = threading.RLock()
         self._cache: "dict | None" = None
         self._cache_key = None
+        self.saves = 0  # counts writes made by this process
 
     # ── persistence ──────────────────────────────────────────────
     def _file_key(self):
@@ -73,6 +77,7 @@ class UserStore:
         keep_damaged(self._path, log)
         write_durable(self._path, json.dumps(data, indent=2))
         self._cache, self._cache_key = None, None
+        self.saves += 1
 
     # ── helpers ──────────────────────────────────────────────────
     @staticmethod
@@ -81,7 +86,7 @@ class UserStore:
 
     @staticmethod
     def valid_name(username: str) -> bool:
-        return bool(_NAME_RE.match(username or ""))
+        return bool(_NAME_RE.fullmatch(username or ""))
 
     def _enabled_admins(self, users: dict, exclude: str = "") -> int:
         return sum(
@@ -133,7 +138,7 @@ class UserStore:
     def create(self, username: str, password_hash: str, role: str, must_change: bool = False) -> dict:
         name = self.normalize(username)
         if not self.valid_name(name):
-            raise ValueError("invalid username (use a-z 0-9 . _ - up to 32 chars)")
+            raise ValueError(NAME_ERROR)
         if role not in ROLES:
             raise ValueError(f"invalid role (use one of {', '.join(ROLES)})")
         with self._lock:
@@ -247,6 +252,8 @@ class LockoutTracker:
     """In-memory failed-login tracker. Keys are opaque strings; callers track
     both a username key and an IP key. Lock = threshold failures within window."""
 
+    SWEEP_EVERY = 256  # failures between sweeps of stale keys
+
     def __init__(self, *, threshold: int = 5, window_s: int = 900,
                  duration_s: int = 900, clock=time.time) -> None:
         self.threshold = max(1, int(threshold))
@@ -256,18 +263,29 @@ class LockoutTracker:
         self._fails: "dict[str, list]" = {}
         self._locked_until: "dict[str, float]" = {}
         self._lock = threading.Lock()
+        self._since_sweep = 0
+
+    def _sweep(self, now: float) -> None:
+        """Drops keys whose newest failure left the window and locks that expired."""
+        self._fails = {k: f for k, f in self._fails.items() if f and now - f[-1] < self.window_s}
+        self._locked_until = {k: t for k, t in self._locked_until.items() if t > now}
 
     def record_failure(self, key: str) -> None:
         if not key:
             return
         now = self._clock()
         with self._lock:
+            self._since_sweep += 1
+            if self._since_sweep >= self.SWEEP_EVERY:
+                self._since_sweep = 0
+                self._sweep(now)
             fails = [t for t in self._fails.get(key, []) if now - t < self.window_s]
             fails.append(now)
-            self._fails[key] = fails
             if len(fails) >= self.threshold:
                 self._locked_until[key] = now + self.duration_s
-                self._fails[key] = []
+                self._fails.pop(key, None)
+            else:
+                self._fails[key] = fails
 
     def is_locked(self, key: str) -> bool:
         if not key:
@@ -327,7 +345,8 @@ def authenticate(username: str, password: str, remote_ip: str) -> dict:
     failure for BOTH the username and the source IP; uniform generic failures
     so the caller never reveals which key/account state tripped."""
     name = UserStore.normalize(username)
-    ukey = f"user:{name}"
+    # Names are cut just past the longest valid length.
+    ukey = f"user:{name[:33]}"
     # Key on the source IP only when present; a blank IP would collapse every
     # client onto one shared "ip:" bucket.
     ipkey = f"ip:{remote_ip}" if remote_ip else None
@@ -347,7 +366,8 @@ def authenticate(username: str, password: str, remote_ip: str) -> dict:
         for k in keys:
             LOCKOUT.clear(k)
     STORE.stamp_login(name)
-    return {"ok": True, "role": u.get("role", "operator"), "username": name}
+    return {"ok": True, "role": u.get("role", "operator"), "username": name,
+            "pw_at": auth.password_stamp(u)}
 
 
 from flask import g, jsonify, request as flask_request, session  # noqa: E402
@@ -398,6 +418,8 @@ def register_routes(app, ctx) -> None:
         if deny is not None:
             return deny
         b = flask_request.get_json(silent=True) or {}
+        if not UserStore.valid_name(UserStore.normalize(b.get("username") or "")):
+            return _bad(NAME_ERROR)
         pw = b.get("password") or ""
         if (err := password_error(pw)):
             return _bad(err)
@@ -431,7 +453,9 @@ def register_routes(app, ctx) -> None:
             if b.get("password"):
                 if (err := password_error(b["password"])):
                     return _bad(err)
-                STORE.set_password(target, auth.scrypt_hash(b["password"]))
+                u = STORE.set_password(target, auth.scrypt_hash(b["password"]))
+                if target == me:
+                    session["pw_at"] = auth.password_stamp(u)  # stay signed in here
         except ValueError as e:
             log.warning("user update rejected: %s", e)
             last_admin = "last enabled admin" in str(e)
@@ -499,5 +523,6 @@ def register_routes(app, ctx) -> None:
             return _bad(err)
         if u.get("must_change") and new == b.get("current_password"):
             return _bad("choose a password different from the temporary one")
-        STORE.set_password(me, auth.scrypt_hash(new))
+        u = STORE.set_password(me, auth.scrypt_hash(new))
+        session["pw_at"] = auth.password_stamp(u)  # stay signed in here
         return jsonify({"ok": True})

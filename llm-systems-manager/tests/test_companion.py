@@ -69,6 +69,99 @@ def public_dns(monkeypatch):
                         lambda *a, **k: [(2, 1, 6, "", ("34.107.221.82", 443))])
 
 
+@pytest.fixture(autouse=True)
+def extra_hosts(monkeypatch):
+    """The example hosts these tests subscribe with are configured push hosts."""
+    monkeypatch.setattr(companion, "_extra_push_hosts", ("push.example.net", "p.example", "x.example", "nip.io"))
+
+
+class TestPushServiceAllowlist:
+    UNLISTED = "https://push.unlisted.example/x"
+
+    @pytest.mark.parametrize("url,want", [
+        ("https://fcm.googleapis.com/fcm/send/a", True),
+        ("https://updates.push.services.mozilla.com/wpush/v2/a", True),
+        ("https://web.push.apple.com/a", True),
+        ("https://wns2-by3p.notify.windows.com/w/?token=a", True),
+        ("https://push.unlisted.example/x", False),
+        ("https://evilfcm.googleapis.com.example.org/x", False),
+        ("https://notfcm.googleapis.com/x", False),
+        ("https://storage.googleapis.com/x", False),
+    ])
+    def test_built_in_services_only(self, monkeypatch, url, want):
+        monkeypatch.setattr(companion, "_extra_push_hosts", ())
+        assert companion.valid_push_endpoint(url) is want
+
+    def test_configured_hosts_are_normalised(self):
+        cfg = SimpleNamespace(manager=SimpleNamespace(companion=SimpleNamespace(
+            push_hosts=[" Push.Example.ORG. ", "https://ntfy.example.org/up?x=1", "*.wild.example.org", "", "  "])))
+        assert companion._push_hosts(cfg) == ("push.example.org", "ntfy.example.org", "wild.example.org")
+        assert companion._push_hosts(SimpleNamespace()) == ()
+
+    def test_unusable_hosts_are_named(self):
+        assert companion.push_hosts_error(["push.example.org", "https://ntfy.example.org/x", "*.a.example", " "]) is None
+        err = companion.push_hosts_error(["ok.example.org", "box.lan", "10.0.0.5", "bad host"])
+        assert "ok.example.org" not in err and all(h in err for h in ("box.lan", "10.0.0.5", "bad host"))
+        assert M._settings_extra_errors({"manager.companion.push_hosts": ["box.lan"]})
+
+    def test_configured_host_accepts_itself_and_subdomains(self, monkeypatch):
+        monkeypatch.setattr(companion, "_extra_push_hosts", ("push.example.org",))
+        assert companion.valid_push_endpoint("https://push.example.org/x") is True
+        assert companion.valid_push_endpoint("https://a.push.example.org/x") is True
+        assert companion.valid_push_endpoint("https://notpush.example.org/x") is False
+
+    def test_a_configured_private_address_is_still_refused(self, monkeypatch):
+        monkeypatch.setattr(companion, "_extra_push_hosts", ("10.0.0.5", "box.lan"))
+        assert companion.valid_push_endpoint("https://10.0.0.5/x") is False
+        assert companion.valid_push_endpoint("https://box.lan/x") is False
+
+    def test_report_sending_does_not_need_the_allowlist(self):
+        assert companion._push_session("https://reports.unlisted.example/v1/event") is not None
+
+    def test_cap_ignores_entries_that_cannot_be_used(self, tmp_path):
+        path = tmp_path / "s.json"
+        bad = {f"https://push.unlisted.example/{i}": {"subscription": _sub(endpoint=f"https://push.unlisted.example/{i}")}
+               for i in range(companion.MAX_SUBSCRIPTIONS)}
+        path.write_text(json.dumps({**bad, "junk": "corrupt"}))
+        store = companion.SubscriptionStore(path)
+        assert store.add(_sub()) is True
+        assert [s["endpoint"] for s in store.sendable()] == [_sub()["endpoint"]]
+        assert store.count() == companion.MAX_SUBSCRIPTIONS + 2
+
+
+class TestUnlistedDeviceRoutes:
+    UNLISTED = "https://push.unlisted.example/x"
+
+    def _seed(self, *endpoints):
+        companion._store._path.write_text(json.dumps(
+            {e: {"subscription": _sub(endpoint=e), "ua": "ua", "created": 1} for e in endpoints}))
+
+    def test_subscribe_names_the_host_and_the_setting(self, client):
+        r = client.post("/api/companion/push/subscribe", json=_sub(endpoint=self.UNLISTED))
+        assert r.status_code == 400
+        assert "push.unlisted.example" in r.get_json()["error"] and "Extra push hosts" in r.get_json()["error"]
+        assert companion._store.count() == 0
+
+    def test_saved_device_is_listed_but_not_counted_or_sent(self, client, monkeypatch):
+        self._seed(self.UNLISTED, _sub()["endpoint"])
+        sent = []
+        monkeypatch.setattr(companion, "_webpush_funcs", lambda: None)
+        monkeypatch.setattr(companion, "_send_one", lambda s, *a: (sent.append(s["endpoint"]) or True, False))
+        body = client.get("/api/companion/push/subscriptions").get_json()
+        assert body["count"] == 1 == companion.subscription_count()
+        assert {d["endpoint"]: d["allowed"] for d in body["devices"]} == {self.UNLISTED: False, _sub()["endpoint"]: True}
+        r = client.post("/api/companion/push/notify", json={"title": "t"}).get_json()
+        assert r["ok"] is True and r["subscriptions"] == 1
+        assert client.post("/api/companion/push/test", json={}).get_json()["sent"] == 1
+        assert sent == [_sub()["endpoint"]] * 2
+        assert companion._store.has(self.UNLISTED)
+
+    def test_testing_an_unlisted_device_says_why(self, client):
+        self._seed(self.UNLISTED)
+        r = client.post("/api/companion/push/test", json={"endpoint": self.UNLISTED})
+        assert r.status_code == 400 and "not allowed" in r.get_json()["error"]
+
+
 class TestValidPushEndpoint:
     """The manager POSTs to whatever endpoint is stored, so the host is
     restricted to public dotted names on 443 (no SSRF into the LAN)."""
@@ -336,7 +429,7 @@ class TestLoginNextRedirect:
         import manager_users
         monkeypatch.setattr(
             manager_users, "authenticate",
-            lambda u, p, ip: {"ok": True, "username": "op", "role": "admin"})
+            lambda u, p, ip: {"ok": True, "username": "op", "role": "admin", "pw_at": ""})
 
     def test_accepts_allowlisted_path(self):
         assert auth.safe_next("/companion") == "/companion"

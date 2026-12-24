@@ -8,6 +8,7 @@ import pytest
 
 import auth
 import manager_mod as M
+import manager_users
 import proxies
 import settings_catalog
 from config.unified_config import ManagerConfig, ManagerSecurity, settings
@@ -151,7 +152,7 @@ class TestToolCookie:
         assert cookie.startswith(M._TOOL_COOKIE + "=") and "HttpOnly" in cookie and "SameSite=Lax" in cookie
 
     def test_tls_exchange_sets_the_secure_prefixed_cookie(self):
-        t = M._issue_tool_ticket("openclaw", "alice", "admin")
+        t = M._issue_tool_ticket("openclaw", "alice", "admin", "")
         with M.app.test_request_context(f"/proxy/openclaw/?tool_ticket={t}", base_url="https://localhost:5448"):
             resp = M._exchange_tool_ticket(t)
         cookie = resp.headers.get("Set-Cookie", "")
@@ -165,7 +166,7 @@ class TestToolCookie:
             assert M._tool_cookie_claims() is None
 
     def test_cookie_claims_read_back(self):
-        t = M._issue_tool_ticket("openclaw", "alice", "operator")
+        t = M._issue_tool_ticket("openclaw", "alice", "operator", "")
         with M.app.test_request_context("/proxy/openclaw/?tool_ticket=" + t):
             resp = M._exchange_tool_ticket(t)
         value = resp.headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
@@ -319,7 +320,9 @@ TOOLS_URL = "http://localhost:5447"
 
 @pytest.fixture(autouse=True)
 def _pin_tool_hooks(monkeypatch):
-    """Points auth.tool_origin at manager_mod; a second manager import rewires it."""
+    """Points auth.tool_origin at manager_mod; a second manager import rewires it. With no
+    user store wired, a signed-in user's cookie keeps the role it was issued with."""
+    monkeypatch.setattr(manager_users, "STORE", None)
     monkeypatch.setattr(auth.tool_origin, "listener_kind", M._listener_kind)
     monkeypatch.setattr(auth.tool_origin, "enabled", M._tools_origin_enabled)
     monkeypatch.setattr(auth.tool_origin, "tools_port", M._tools_port_for_request)
@@ -328,7 +331,7 @@ def _pin_tool_hooks(monkeypatch):
 
 
 def _tool_cookie_for(user="alice", role="admin"):
-    t = M._issue_tool_ticket("openclaw", user, role)
+    t = M._issue_tool_ticket("openclaw", user, role, "")
     with M.app.test_request_context("/proxy/openclaw/?tool_ticket=" + t):
         resp = M._exchange_tool_ticket(t)
     return resp.headers["Set-Cookie"].split(";")[0].split("=", 1)[1]

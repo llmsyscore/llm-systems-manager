@@ -26,6 +26,17 @@ class TestUserStoreCrud:
         with pytest.raises(ValueError):
             store.create("has space", "h", "admin")
 
+    @pytest.mark.parametrize("name", [".bob", ".", "..", "", "a" * 33])
+    def test_create_rejects_names_a_layout_file_cannot_have(self, store, name):
+        with pytest.raises(ValueError):
+            store.create(name, "h", "admin")
+
+    @pytest.mark.parametrize("name", ["bob", "b.ob", "-bob", "_bob", "0", "a" * 32])
+    def test_create_accepts_every_name_that_gets_its_own_layout(self, store, name):
+        import manager_mod as M
+        store.create(name, "h", "admin")
+        assert M._LAYOUT_USER_RE.match(name)
+
     def test_create_rejects_bad_role(self, store):
         with pytest.raises(ValueError):
             store.create("bob", "h", "superuser")
@@ -140,6 +151,40 @@ class TestLockoutTracker:
         kw.setdefault("duration_s", 120)
         tr = manager_users.LockoutTracker(clock=lambda: clk["t"], **kw)
         return tr, clk
+
+    def test_stale_entries_are_swept(self):
+        tr, clk = self._tr()
+        for i in range(500):
+            tr.record_failure(f"user:{i}")
+        for _ in range(3):
+            tr.record_failure("locked-then-expired")
+        clk["t"] += 121  # past the window and the lock
+        for _ in range(tr.SWEEP_EVERY):
+            tr.record_failure("fresh")
+            tr.clear("fresh")
+        assert tr._fails == {} and tr._locked_until == {}
+
+    def test_sweep_keeps_live_failures_and_locks(self):
+        tr, clk = self._tr()
+        for _ in range(3):
+            tr.record_failure("locked")
+        clk["t"] += 61  # past the window, inside the lock
+        tr.record_failure("recent")
+        for i in range(tr.SWEEP_EVERY):
+            tr.record_failure(f"user:{i}")
+        assert tr.is_locked("locked") is True
+        assert tr.fail_count("recent") == 1
+
+    def test_locking_leaves_no_empty_failure_list(self):
+        tr, _ = self._tr()
+        for _ in range(3):
+            tr.record_failure("alice")
+        assert "alice" not in tr._fails
+
+    def test_oversized_username_is_not_kept_whole(self, tmp_path):
+        manager_users_init_for_test(tmp_path)
+        manager_users.authenticate("x" * 5000, "pw", "10.0.0.1")
+        assert max(len(k) for k in manager_users.LOCKOUT._fails) < 50
 
     def test_not_locked_initially(self):
         tr, _ = self._tr()
@@ -377,6 +422,7 @@ class TestExemptedAdminRouteRoleGate:
             sess["auth_ok"] = True
             sess["role"] = role
             sess["user"] = user
+            sess["pw_at"] = manager_users.auth.password_stamp(manager_users.STORE.get(user))
         return c
 
     def test_operator_denied_on_exempted_admin_route(self, tmp_path, monkeypatch):
@@ -436,6 +482,7 @@ class TestSessionRevocation:
             sess["auth_ok"] = True
             sess["role"] = role
             sess["user"] = username
+            sess["pw_at"] = manager_users.auth.password_stamp(manager_users.STORE.get(username))
         return c
 
     def test_disabled_user_session_revoked(self, tmp_path, monkeypatch):
@@ -479,6 +526,7 @@ class TestUserRoutes:
             sess["auth_ok"] = True
             sess["role"] = "admin"
             sess["user"] = "llmadmin"
+            sess["pw_at"] = manager_users.auth.password_stamp(manager_users.STORE.get("llmadmin"))
         return c
 
     def test_list_users(self, admin_client):
@@ -568,6 +616,7 @@ class TestUserRoutes:
             sess["auth_ok"] = True
             sess["role"] = "operator"
             sess["user"] = "op1"
+            sess["pw_at"] = manager_users.auth.password_stamp(manager_users.STORE.get("op1"))
         d = c.get("/api/me").get_json()
         assert d["is_admin"] is False
         assert d.get("admin_access") is False
@@ -584,7 +633,9 @@ class TestUserRoutes:
         # change — not the legacy manager_auth.json (#125 divergence fix).
         import auth
         manager_users.STORE.set_temporary("llmadmin", auth.scrypt_hash("temp-pw-1234"))
-        # On a temporary password the session is walled (#866) until the password changes.
+        # Signed in on the temporary password, the session is walled (#866) until it changes.
+        with admin_client.session_transaction() as sess:
+            sess["pw_at"] = auth.password_stamp(manager_users.STORE.get("llmadmin"))
         r0 = admin_client.get("/api/admin/auth")
         assert r0.status_code == 403 and r0.get_json()["password_change_required"] is True
         r = admin_client.post("/api/account/password",
@@ -667,6 +718,7 @@ class TestDataFlowVllm:
             sess["auth_ok"] = True
             sess["role"] = "admin"
             sess["user"] = "llmadmin"
+            sess["pw_at"] = manager_users.auth.password_stamp(manager_users.STORE.get("llmadmin"))
         return c
 
     def test_data_flow_includes_primary_vllm_push(self, admin_client):
@@ -708,3 +760,169 @@ def test_returned_user_is_a_copy(tmp_path):
     store.create("a", "h", "admin")
     store.get("a")["role"] = "operator"
     assert store.get("a")["role"] == "admin"
+
+
+class TestPasswordResetEndsSessions:
+    """#1514: a sign-in ends when its user's password changes elsewhere."""
+
+    @pytest.fixture
+    def app(self, tmp_path, monkeypatch):
+        import auth
+        import manager_mod as M
+        monkeypatch.setattr(M, "_admin_ip_allowed", lambda _ip: True, raising=False)
+        monkeypatch.setattr(auth, "auth_mode", lambda: "required")
+        manager_users_init_for_test(tmp_path)
+        manager_users.STORE.create("op1", auth.scrypt_hash("op1pass1"), "operator")
+        return M.app
+
+    def _login(self, app, user, pw):
+        c = app.test_client()
+        assert c.post("/login", data={"username": user, "password": pw}).status_code == 302
+        assert c.get("/api/me").status_code == 200
+        return c
+
+    def test_admin_reset_ends_the_users_sessions_only(self, app):
+        admin = self._login(app, "llmadmin", "ci-admin-pw-1")
+        op = self._login(app, "op1", "op1pass1")
+        assert admin.patch("/api/admin/users/op1", json={"password": "brandnewpw"}).status_code == 200
+        assert op.get("/api/me").status_code == 401
+        assert admin.get("/api/me").status_code == 200
+        self._login(app, "op1", "brandnewpw")
+
+    def test_own_change_keeps_this_session_and_ends_the_others(self, app):
+        here, other = self._login(app, "op1", "op1pass1"), self._login(app, "op1", "op1pass1")
+        r = here.post("/api/account/password", json={"current_password": "op1pass1", "new_password": "op1pass2"})
+        assert r.status_code == 200
+        assert here.get("/api/me").status_code == 200
+        assert other.get("/api/me").status_code == 401
+
+    def test_admin_resetting_their_own_password_stays_signed_in(self, app):
+        here, other = (self._login(app, "llmadmin", "ci-admin-pw-1") for _ in range(2))
+        assert here.patch("/api/admin/users/llmadmin", json={"password": "brandnewpw"}).status_code == 200
+        assert here.get("/api/me").status_code == 200
+        assert other.get("/api/me").status_code == 401
+
+    def test_role_change_does_not_end_the_session(self, app):
+        op = self._login(app, "op1", "op1pass1")
+        manager_users.STORE.set_role("op1", "admin")
+        assert op.get("/api/me").get_json()["role"] == "admin"
+
+    def test_ended_session_leaves_the_browser_cookie_alone(self, app):
+        import auth
+        op = self._login(app, "op1", "op1pass1")
+        manager_users.STORE.set_password("op1", auth.scrypt_hash("elsewhere1"))
+        r = op.get("/api/me")
+        assert r.status_code == 401 and "Set-Cookie" not in r.headers
+
+    def test_response_in_flight_during_a_change_does_not_resend_the_old_cookie(self, app, monkeypatch):
+        import auth
+        op = self._login(app, "op1", "op1pass1")
+        assert "Set-Cookie" in op.get("/api/me").headers
+        view = app.view_functions["whoami"]
+
+        def changed_meanwhile():
+            manager_users.STORE.set_password("op1", auth.scrypt_hash("elsewhere1"))
+            return view()
+        monkeypatch.setitem(app.view_functions, "whoami", changed_meanwhile)
+        r = op.get("/api/me")
+        assert r.status_code == 200 and "Set-Cookie" not in r.headers
+
+    def test_login_page_shows_the_sign_in_form_to_an_ended_session(self, app):
+        import auth
+        op = self._login(app, "op1", "op1pass1")
+        manager_users.STORE.set_temporary("op1", auth.scrypt_hash("temp-pw-1234"))
+        assert b"/api/account/password" not in op.get("/login").data
+
+    def _tool_status(self, app, user, pw, change):
+        import manager_mod as M
+        import auth
+        self._login(app, user, pw)
+        u = manager_users.STORE.get(user)
+        ticket = M._issue_tool_ticket("openclaw", user, u["role"], auth.password_stamp(u))
+        with app.test_request_context(f"/proxy/openclaw/?tool_ticket={ticket}"):
+            value = M._exchange_tool_ticket(ticket).headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        change()
+        with app.test_request_context("/proxy/openclaw/", headers={"Cookie": f"{M._TOOL_COOKIE}={value}"}):
+            return M._tool_cookie_claims()
+
+    def test_tool_cookie_follows_the_user(self, app):
+        import auth
+        S = manager_users.STORE
+        assert self._tool_status(app, "op1", "op1pass1", lambda: None) == ("op1", "operator")
+        assert self._tool_status(app, "op1", "op1pass1", lambda: S.set_role("op1", "admin")) == ("op1", "admin")
+        assert self._tool_status(app, "op1", "op1pass1",
+                                 lambda: S.set_password("op1", auth.scrypt_hash("op1pass2"))) is None
+        assert self._tool_status(app, "op1", "op1pass2", lambda: S.set_disabled("op1", True)) is None
+        S.set_disabled("op1", False)
+        assert self._tool_status(app, "op1", "op1pass2", lambda: S.retire(
+            lambda h: auth.scrypt_verify("op1pass2", h))) is None
+        S.set_password("op1", auth.scrypt_hash("op1pass3"))
+        after_delete = self._tool_status(app, "op1", "op1pass3", lambda: S.delete("op1"))
+        assert after_delete is None
+
+    def test_tool_ticket_route_ties_the_ticket_to_the_session(self, app, monkeypatch):
+        import auth
+        import manager_mod as M
+        monkeypatch.setattr(M, "_tools_ports", lambda: (5447, 5448))
+        seen = []
+        real = M._issue_tool_ticket
+        monkeypatch.setattr(M, "_issue_tool_ticket", lambda *a: seen.append(a[-1]) or real(*a))
+        c = self._login(app, "llmadmin", "ci-admin-pw-1")
+        assert c.get("/api/tool-ticket?tool=openclaw").status_code == 200
+        monkeypatch.setattr(auth, "auth_mode", lambda: "disabled")
+        assert c.get("/api/tool-ticket?tool=openclaw").status_code == 200
+        assert seen == [auth.password_stamp(manager_users.STORE.get("llmadmin")), None]
+
+    def test_tool_cookie_from_an_older_release_is_refused(self, app):
+        import time
+        import manager_mod as M
+        old = M._sign_tool_claims({"u": "op1", "r": "admin", "e": int(time.time()) + 60}, b"tool-cookie-key")
+        with app.test_request_context("/proxy/openclaw/", headers={"Cookie": f"{M._TOOL_COOKIE}={old}"}):
+            assert M._tool_cookie_claims() is None
+
+    def test_tool_ticket_from_an_older_release_is_refused(self, app):
+        import time
+        import manager_mod as M
+        old = M._sign_tool_claims({"t": "openclaw", "u": "op1", "r": "admin", "n": "old",
+                                   "e": int(time.time()) + 60}, b"tool-ticket-key")
+        assert M._consume_tool_ticket(old) is None
+
+    def test_tool_cookie_issued_without_a_sign_in_ends_with_that_mode(self, app, monkeypatch):
+        import auth
+        import manager_mod as M
+        monkeypatch.setattr(auth, "auth_mode", lambda: "disabled")
+        ticket = M._issue_tool_ticket("openclaw", "", "admin")
+        with app.test_request_context(f"/proxy/openclaw/?tool_ticket={ticket}"):
+            value = M._exchange_tool_ticket(ticket).headers["Set-Cookie"].split(";")[0].split("=", 1)[1]
+        with app.test_request_context("/proxy/openclaw/", headers={"Cookie": f"{M._TOOL_COOKIE}={value}"}):
+            assert M._tool_cookie_claims() == ("", "admin")
+            monkeypatch.setattr(auth, "auth_mode", lambda: "required")
+            assert M._tool_cookie_claims() is None
+
+    def test_session_without_a_password_stamp_is_ended(self, app):
+        c = app.test_client()
+        with c.session_transaction() as sess:
+            sess.update(auth_ok=True, user="op1", role="operator")
+        assert c.get("/api/me").status_code == 401
+
+    def test_create_says_what_a_username_may_contain(self, app):
+        admin = self._login(app, "llmadmin", "ci-admin-pw-1")
+        r = admin.post("/api/admin/users", json={"username": ".bob", "password": "longenough"})
+        assert r.status_code == 400 and "not starting with a dot" in r.get_json()["error"]
+
+    def test_login_page_with_a_destination_does_not_resend_an_ended_session(self, app):
+        import auth
+        op = self._login(app, "op1", "op1pass1")
+        manager_users.STORE.set_password("op1", auth.scrypt_hash("elsewhere1"))
+        assert "Set-Cookie" not in op.get("/login?next=/companion").headers
+        r = op.post("/login?next=/companion", data={"username": "op1", "password": "elsewhere1"})
+        assert r.headers["Location"].endswith("/companion")
+        assert op.get("/api/me").status_code == 200
+
+    def test_signed_in_request_reads_the_user_store_once_more_only_after_a_save(self, app, monkeypatch):
+        op = self._login(app, "op1", "op1pass1")
+        reads = []
+        real = manager_users.UserStore.get
+        monkeypatch.setattr(manager_users.UserStore, "get", lambda s, u: reads.append(u) or real(s, u))
+        assert "Set-Cookie" in op.get("/api/layout").headers
+        assert len(reads) == 2  # role and temporary-password checks in the gate
