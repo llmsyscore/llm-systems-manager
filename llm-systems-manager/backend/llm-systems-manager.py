@@ -182,7 +182,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.23-6"
+__version__ = "v2026.12.23-7"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -5616,7 +5616,7 @@ def _ae_secret_matches(local, info: dict) -> bool:
     if local_set != (info.get("status") == "set"):
         return False
     return (not local_set) or hmac.compare_digest(
-        _ae_secret_digest(local), str(info.get("digest") or ""))
+        _ae_secret_digest(local).encode(), str(info.get("digest") or "").encode())
 
 
 def _settings_drift(ae_flat: dict, file_vals: "dict | None",
@@ -10633,7 +10633,7 @@ def _parse_ws_ticket(ticket: str, path: str = "/ws/alarm") -> "tuple[int, str] |
         return None
     msg = f"{_ws_ticket_subject(path)}|{expiry}|{nonce}".encode()
     expected = hmac.new(_ws_ticket_key(), msg, hashlib.sha256).hexdigest()
-    return (expiry, nonce) if hmac.compare_digest(expected, sig) else None
+    return (expiry, nonce) if hmac.compare_digest(expected.encode(), sig.encode()) else None
 
 
 def _verify_ws_ticket(ticket: str, path: str = "/ws/alarm") -> bool:

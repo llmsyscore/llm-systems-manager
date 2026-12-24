@@ -97,3 +97,17 @@ def test_tokens_equal_only_when_management_matches_ingest(monkeypatch):
     assert ae_auth.tokens_equal() is False
     _set_tokens(monkeypatch, ingest="only-ingest", management="")
     assert ae_auth.tokens_equal() is False
+
+
+@pytest.mark.parametrize("gate", [ae_auth.require_ingest_token, ae_auth.require_strict_management_token])
+def test_non_ascii_token_is_401(monkeypatch, gate):
+    _set_tokens(monkeypatch, ingest="ingest-secret", management="mgmt-secret")
+    with pytest.raises(ae_auth.HTTPException) as e:
+        gate("Bearer caf\u00e9")
+    assert e.value.status_code == 401
+    assert ae_auth.management_bearer_ok("Bearer caf\u00e9") is False
+
+
+def test_tokens_equal_accepts_non_ascii_tokens(monkeypatch):
+    _set_tokens(monkeypatch, ingest="ingest-secret", management="caf\u00e9")
+    assert ae_auth.tokens_equal() is False

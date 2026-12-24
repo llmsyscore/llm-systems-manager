@@ -80,7 +80,7 @@ except ImportError:
             os.fsync(fh.fileno())
         tmp.replace(p)
 
-VERSION = "v2026.12.04-1"
+VERSION = "v2026.12.23-1"
 
 # LMS ps busy-status substrings, mirroring manager energy.LMS_BUSY_MARKERS;
 # transitional states (LOADING/UNLOADING/DOWNLOADING) are not busy (#619).
@@ -3407,7 +3407,7 @@ def _verify_stream_token(token: str, expected_path: str) -> bool:
         return False
     msg = f"{aid}|{expected_path}|{expiry}".encode()
     expected_sig = _hmac_lib.new(secret, msg, hashlib.sha256).hexdigest()
-    return _hmac_lib.compare_digest(expected_sig, sig)
+    return _hmac_lib.compare_digest(expected_sig.encode(), sig.encode())
 
 
 def _check_stream_auth(

@@ -189,6 +189,12 @@ class TestAgentReregisterReauth:
             r = _register(c, "10.0.0.77", fp="sha256:" + "00" * 32, token="tok-secret")
             assert r.status_code == 200 and r.get_json()["token"] == "tok-secret"
 
+    def test_non_ascii_token_is_refused_without_an_error(self, registry):
+        registry(_agent(agent_registry.FP_REAUTH_FROM_VERSION))
+        with M.app.test_client() as c:
+            r = _register(c, "10.0.0.77", fp="sha256:" + "00" * 32, token="caf\u00e9")
+            assert r.status_code == 403 and "token" not in r.get_json()
+
     def test_reregister_survives_blank_remote_addr(self, registry):
         registry(_agent(agent_registry.FP_REAUTH_FROM_VERSION))
         with M.app.test_client() as c:
