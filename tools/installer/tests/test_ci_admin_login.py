@@ -29,7 +29,8 @@ class _Manager(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
         if self.path == "/login":
-            return self._answer(302, "temp")
+            self._answer(302, "temp")
+            return
         self.server.changed = json.loads(body)["current_password"] == "temp-pw"
         self._answer(200, "new")
 

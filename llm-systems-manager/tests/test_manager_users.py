@@ -857,7 +857,8 @@ class TestPasswordResetEndsSessions:
         assert self._tool_status(app, "op1", "op1pass2", lambda: S.retire(
             lambda h: auth.scrypt_verify("op1pass2", h))) is None
         S.set_password("op1", auth.scrypt_hash("op1pass3"))
-        assert self._tool_status(app, "op1", "op1pass3", lambda: S.delete("op1")) is None
+        after_delete = self._tool_status(app, "op1", "op1pass3", lambda: S.delete("op1"))
+        assert after_delete is None
 
     def test_tool_ticket_route_ties_the_ticket_to_the_session(self, app, monkeypatch):
         import auth
