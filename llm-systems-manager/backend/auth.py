@@ -315,7 +315,7 @@ def gateway_key_label(token: "Optional[str]" = None) -> "Optional[str]":
         return None
     hit = None
     for label, secret in gateway_key_entries():
-        if _hmac.compare_digest(secret, tok):
+        if _hmac.compare_digest(secret.encode(), tok.encode()):
             hit = label
     return hit
 
@@ -328,7 +328,7 @@ def _gateway_key_ok() -> bool:
         return False
     ok = False
     for k in keys:
-        if _hmac.compare_digest(k, tok):
+        if _hmac.compare_digest(k.encode(), tok.encode()):
             ok = True
     return ok
 

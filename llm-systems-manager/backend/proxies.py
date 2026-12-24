@@ -59,6 +59,7 @@ from _best_effort import best_effort  # type: ignore[import-not-found]  # siblin
 from config.unified_config import ManagerSecurity, settings  # type: ignore[import-not-found]
 
 import ae_auth  # type: ignore[import-not-found]  # sibling
+import auth  # type: ignore[import-not-found]  # sibling
 from _safe_js import safe_js  # type: ignore[import-not-found]  # sibling
 
 log = logging.getLogger("llm-systems-manager.proxies")
@@ -209,20 +210,31 @@ def thread_pumped(upstream, path, *, keepalive_s: float = _STREAM_KEEPALIVE_S,
             with best_effort("proxy drain: enqueue sentinel", log=log):
                 outq.put_nowait(sentinel)
 
-    _threading.Thread(target=_drain, name="sse-drain", daemon=True).start()
+    drain = _threading.Thread(target=_drain, name="sse-drain", daemon=True)
+    drain.start()
     deadline = _time.monotonic() + max_lifetime_s
+    ended = False
     try:
         while _time.monotonic() < deadline:
             try:
                 item = outq.get(timeout=keepalive_s)
             except _queue_lib.Empty:
+                if not drain.is_alive() and outq.empty():
+                    ended = True
+                    return
                 yield b": ka\n\n"   # manager keepalive -> Cheroot writes -> detects a full-close
                 continue
             if item is sentinel:
+                ended = True
                 return
             yield item
     finally:
         stop.set()
+        # Ends a socket read still in progress, then waits for the drain thread to exit.
+        if not ended:
+            with best_effort("proxy: wake upstream read", log=log):
+                upstream.raw.shutdown()
+        drain.join(timeout=2.0)
         with best_effort("proxy: close upstream", log=log):
             upstream.close()
 
@@ -552,7 +564,7 @@ def proxy_stream_to_primary(kind: str, path: str, *, primary_kind: "str | None" 
 
 # Browser request headers forwarded upstream, with Accept-Encoding pinned
 # to the encodings urllib3 decodes.
-_FORWARD_SKIP = (_PROXY_HOP_BY_HOP - {"content-encoding", "content-security-policy", "x-frame-options"}) | {"host", "accept-encoding"}
+_FORWARD_SKIP = (_PROXY_HOP_BY_HOP - {"content-encoding", "content-security-policy", "x-frame-options"}) | {"host", "accept-encoding", "authorization"}
 
 
 def _upstream_cookie(value: str) -> str:
@@ -563,13 +575,55 @@ def _upstream_cookie(value: str) -> str:
                      if c.strip() and c.partition("=")[0].strip() not in own)
 
 
-def _forward_headers() -> dict:
+def _tool_bearer() -> "str | None":
+    """The request's Authorization value when it is a Bearer that is not a gateway
+    key, an agent's token or an alarm-engine token, else None."""
+    token = agent_registry.bearer_from_request()
+    if not token or auth.gateway_key_label(token):
+        return None
+    engine = settings.alarm_engine
+    if token in [(getattr(engine, k, "") or "").strip() for k in ("management_token", "ingest_token")]:
+        return None
+    if any(a.get("token") == token for a in list((agent_registry.load_agents().get("agents") or {}).values())):
+        return None
+    return f"Bearer {token}"
+
+
+def _forward_headers(*, tool_bearer: bool = False) -> dict:
+    """Browser headers for a tool upstream; tool_bearer keeps the tool's own Bearer value."""
     out = {k: v for k, v in flask_request.headers if k.lower() not in _FORWARD_SKIP}
     cookie = _upstream_cookie(out.pop("Cookie", ""))
     if cookie:
         out["Cookie"] = cookie
     out["Accept-Encoding"] = "gzip, deflate"
+    bearer = _tool_bearer() if tool_bearer else None
+    if bearer:
+        out["Authorization"] = bearer
     return out
+
+
+# Set-Cookie attributes that tie a cookie to the upstream's own host or scheme.
+_COOKIE_HOST_ATTR_RE = re.compile(r";\s*(?:Domain=[^;]*|SameSite=[^;]*|Secure(?=\s*(?:;|$)))", re.IGNORECASE)
+
+
+def _relay_headers(upstream, *moves: "tuple[str, str]") -> list:
+    """Upstream response headers for the browser: hop-by-hop ones dropped, each cookie
+    kept separate without host-bound attributes, Location moved by the first (base, prefix) it is under."""
+    raw = getattr(getattr(upstream, "raw", None), "headers", None)
+    headers = []
+    for k, v in (upstream.headers if raw is None else raw).items():
+        kl = k.lower()
+        if kl in _PROXY_HOP_BY_HOP:
+            continue
+        if kl == "set-cookie":
+            v = _COOKIE_HOST_ATTR_RE.sub("", v)
+        if kl == "location":
+            for base, prefix in moves:
+                if v.startswith(base) and v[len(base):len(base) + 1] in ("", "/", "?", "#"):
+                    v = prefix + v[len(base):]
+                    break
+        headers.append((k, v))
+    return headers
 
 
 def _proxy_llmchat(path: str, base: str):
@@ -581,24 +635,13 @@ def _proxy_llmchat(path: str, base: str):
         upstream = requests.request(
             method=flask_request.method,
             url=url,
-            headers=_forward_headers(),
+            headers=_forward_headers(tool_bearer=True),
             data=flask_request.get_data(),
             allow_redirects=False,
             timeout=(5, 300),  # (connect, read): long read for keepalive-less SSE
             stream=True,
         )
-        headers = []
-        for k, v in upstream.headers.items():
-            kl = k.lower()
-            if kl in _PROXY_HOP_BY_HOP:
-                continue
-            if kl == "set-cookie":
-                v = re.sub(r';\s*Domain=[^;]+',   '', v, flags=re.IGNORECASE)
-                v = re.sub(r';\s*SameSite=[^;]+', '', v, flags=re.IGNORECASE)
-                v = re.sub(r';\s*Secure',         '', v, flags=re.IGNORECASE)
-            if kl == "location" and v.startswith(base):
-                v = v.replace(base, "/proxy/llmchat")
-            headers.append((k, v))
+        headers = _relay_headers(upstream, (base, "/proxy/llmchat"))
         headers += _csp_header_pairs(upstream.headers.get("content-type", ""))
         sse = _maybe_event_stream_response(upstream, path, headers, upstream.status_code)
         if sse is not None:
@@ -756,26 +799,14 @@ def _proxy_openclaw(path: str, base: str):
         upstream = requests.request(
             method=flask_request.method,
             url=url,
-            headers=_forward_headers(),
+            headers=_forward_headers(tool_bearer=True),
             data=flask_request.get_data(),
             allow_redirects=False,
             timeout=15,
             stream=not is_html_req,  # don't stream HTML so we can inject the WS patch
         )
-        headers = []
-        for k, v in upstream.headers.items():
-            kl = k.lower()
-            if kl in _PROXY_HOP_BY_HOP:
-                continue
-            if kl == "set-cookie":
-                v = re.sub(r';\s*Domain=[^;]+',   '', v, flags=re.IGNORECASE)
-                v = re.sub(r';\s*SameSite=[^;]+', '', v, flags=re.IGNORECASE)
-                v = re.sub(r';\s*Secure',         '', v, flags=re.IGNORECASE)
-            if kl == "location" and v.startswith(base):
-                v = v.replace(base, _OPENCLAW_PREFIX)
-            if kl == "link":
-                v = _rewrite_openclaw_link(v)
-            headers.append((k, v))
+        headers = [(k, _rewrite_openclaw_link(v) if k.lower() == "link" else v)
+                   for k, v in _relay_headers(upstream, (base, _OPENCLAW_PREFIX))]
 
         # For HTML responses, inject the WS-redirect shim before </head>.
         ct = upstream.headers.get("content-type", "")
@@ -818,18 +849,7 @@ def _proxy_imggen(path: str, base: str):
             timeout=settings.manager.timeouts.generic_http,
             stream=not is_html_req,  # don't stream HTML so we can inject the WS patch
         )
-        headers = []
-        for k, v in upstream.headers.items():
-            kl = k.lower()
-            if kl in _PROXY_HOP_BY_HOP:
-                continue
-            if kl == "set-cookie":
-                v = re.sub(r';\s*Domain=[^;]+',   '', v, flags=re.IGNORECASE)
-                v = re.sub(r';\s*SameSite=[^;]+', '', v, flags=re.IGNORECASE)
-                v = re.sub(r';\s*Secure',         '', v, flags=re.IGNORECASE)
-            if kl == "location" and v.startswith(base):
-                v = v.replace(base, "/proxy/imggen")
-            headers.append((k, v))
+        headers = _relay_headers(upstream, (base, "/proxy/imggen"))
         headers += _csp_header_pairs(upstream.headers.get("content-type", ""))
         sse = _maybe_event_stream_response(upstream, path, headers, upstream.status_code)
         if sse is not None:
@@ -849,40 +869,28 @@ def _proxy_sdcpp(path: str, base: str):
     headers["X-Forwarded-Proto"] = flask_request.scheme
     headers["X-Forwarded-Host"] = flask_request.host
 
-    method = flask_request.method
-    if method == "GET":
-        upstream = requests.get(url, headers=headers, params=flask_request.args,
-                                timeout=120, stream=True)
-    elif method == "POST":
-        upstream = requests.post(url, headers=headers,
-                                 data=flask_request.get_data(),
-                                 timeout=120, stream=True)
-    elif method == "PUT":
-        upstream = requests.put(url, headers=headers,
-                                data=flask_request.get_data(),
-                                timeout=120, stream=True)
-    elif method == "DELETE":
-        upstream = requests.delete(url, headers=headers,
-                                   timeout=120, stream=True)
-    elif method == "PATCH":
-        upstream = requests.patch(url, headers=headers,
-                                  data=flask_request.get_data(),
-                                  timeout=120, stream=True)
-    else:
-        return _proxy_error("Method not supported for /sdcpp proxy", 405, method)
-
-    resp_headers = {}
-    for k, v in upstream.headers.items():
-        if k.lower() not in _PROXY_HOP_BY_HOP:
-            resp_headers[k] = v
-    for name, val in _csp_header_pairs(upstream.headers.get("content-type", "")):
-        resp_headers[name] = val
-
-    sse = _maybe_event_stream_response(upstream, path, resp_headers, upstream.status_code)
-    if sse is not None:
-        return sse
-    return Response(upstream.iter_content(chunk_size=8192),
-                    status=upstream.status_code, headers=resp_headers)
+    try:
+        qs = flask_request.query_string.decode("utf-8")
+        if qs:
+            url += "?" + qs
+        upstream = requests.request(
+            method=flask_request.method,
+            url=url,
+            headers=headers,
+            data=flask_request.get_data(),
+            allow_redirects=False,
+            timeout=120,
+            stream=True,
+        )
+        resp_headers = _relay_headers(upstream, (base + "/sdcpp", "/sdcpp"), (base, "/proxy/imggen"))
+        resp_headers += _csp_header_pairs(upstream.headers.get("content-type", ""))
+        sse = _maybe_event_stream_response(upstream, path, resp_headers, upstream.status_code)
+        if sse is not None:
+            return sse
+        return Response(upstream.iter_content(chunk_size=8192),
+                        status=upstream.status_code, headers=resp_headers)
+    except Exception as e:
+        return _proxy_error("Image Generation proxy error", 502, e)
 
 
 def _resolve_alarm_agent_param(path: str, args) -> list:
@@ -957,6 +965,10 @@ def _proxy_alarm_engine(path: str):
         return Response("Alarm engine URL not configured", status=502)
     url = f"{ae_url.rstrip('/')}/api/alarm/" + path.lstrip("/")
     params = _resolve_alarm_agent_param(path, flask_request.args)
+    timeout = settings.manager.timeouts.generic_http
+    wants_events = "text/event-stream" in flask_request.headers.get("Accept", "")
+    if wants_events:
+        timeout = (timeout, max(timeout, _STREAM_READ_TIMEOUT_S))
     try:
         # authorization and cookie are excluded from the forwarded headers; the
         # ae_session's session-level AE bearer applies instead.
@@ -968,9 +980,8 @@ def _proxy_alarm_engine(path: str):
             data=flask_request.get_data(),
             params=params,
             allow_redirects=True,
-            timeout=settings.manager.timeouts.generic_http,
-            stream=(flask_request.method == "GET" and
-                    "text/event-stream" not in flask_request.headers.get("Accept", "")),
+            timeout=timeout,
+            stream=wants_events or flask_request.method == "GET",
         )
         excluded = {"content-security-policy", "x-frame-options",
                     "transfer-encoding", "content-encoding", "content-length",
@@ -985,10 +996,9 @@ def _proxy_alarm_engine(path: str):
         if path.strip("/") == "admin/export" and upstream.status_code == 200:
             export_log.record("alarm_engine",
                               upstream.headers.get("content-length") or 0)
-        if (flask_request.method == "GET" and
-                "text/event-stream" in upstream.headers.get("content-type", "")):
-            return Response(upstream.content, status=upstream.status_code, headers=headers,
-                            mimetype="text/event-stream")
+        sse = _maybe_event_stream_response(upstream, path, headers, upstream.status_code)
+        if sse is not None:
+            return sse
         return Response(upstream.iter_content(chunk_size=8192),
                         status=upstream.status_code, headers=headers)
     except Exception as e:
@@ -999,6 +1009,31 @@ def _proxy_alarm_engine(path: str):
 
 # Hostnames skipped during AE-URL DNS resolution (already browser-routable).
 _WS_HOST_RESOLVE_SKIP = {"localhost"}
+
+# Resolved AE addresses: host -> (address, monotonic expiry).
+_WS_HOST_TTL_S = 60.0
+_WS_HOST_CACHE_MAX = 64
+_ws_host_cache: "dict[str, tuple[str, float]]" = {}
+_ws_host_lock = _threading.Lock()
+
+
+def _resolve_ws_host(host: str) -> str:
+    """IP for `host`, looked up at most once per _WS_HOST_TTL_S. A failed lookup, or one still
+    running in another request, gives the last known address, else the name itself."""
+    with _ws_host_lock:
+        address, expires = _ws_host_cache.get(host, (host, 0.0))
+        if _time.monotonic() < expires:
+            return address
+        if host not in _ws_host_cache and len(_ws_host_cache) >= _WS_HOST_CACHE_MAX:
+            _ws_host_cache.clear()
+        _ws_host_cache[host] = (address, _time.monotonic() + _WS_HOST_TTL_S)
+    try:
+        address = socket.gethostbyname(host)
+    except (OSError, UnicodeError) as e:
+        log.debug("AE-URL hostname resolution failed for %s: %s — using %s", host, e, address)
+    with _ws_host_lock:
+        _ws_host_cache[host] = (address, _time.monotonic() + _WS_HOST_TTL_S)
+    return address
 
 
 def ae_ws_url_for_browser() -> str:
@@ -1040,11 +1075,7 @@ def ae_ws_url_for_browser() -> str:
     # Only resolve when the host *looks* like a name (contains a letter).
     # Skips pure IPv4 / bracketed IPv6 literals which are already routable.
     if ae_host and any(c.isalpha() for c in ae_host) and ae_host not in _WS_HOST_RESOLVE_SKIP:
-        try:
-            ae_host = socket.gethostbyname(ae_host)
-        except (socket.gaierror, OSError) as e:
-            log.debug("AE-URL hostname resolution failed for %s: %s — "
-                      "passing through as-is", ae_host, e)
+        ae_host = _resolve_ws_host(ae_host)
     return f"{ws_scheme}://{ae_host}:{ae_port}/ws"
 
 

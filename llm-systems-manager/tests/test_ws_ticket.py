@@ -183,3 +183,8 @@ class TestOpenclawBridgeTickets:
         src = inspect.getsource(M._maybe_start_alarm_ws_proxy)
         assert src.count("max_size=_WS_BRIDGE_MAX_SIZE") == 3
         assert M._WS_BRIDGE_MAX_SIZE > 1024 * 1024
+
+
+def test_non_ascii_signature_rejected_without_an_error():
+    expiry, nonce, _sig = M._issue_ws_ticket().split(".")
+    assert M._verify_ws_ticket(f"{expiry}.{nonce}.\u00e9") is False

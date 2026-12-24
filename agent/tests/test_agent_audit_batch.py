@@ -248,6 +248,18 @@ def test_check_bearer_uses_compare_digest():
     assert "hmac.compare_digest(" in _extract("_check_bearer")
 
 
+def test_stream_token_with_a_non_ascii_signature_is_refused_cleanly():
+    import hashlib
+    import hmac
+    import time
+    verify = _exec("_verify_stream_token", {
+        "time": time, "_state": {"manager_secret": b"s", "agent_id": "a1"}})["_verify_stream_token"]
+    expiry = int(time.time()) + 60
+    good = hmac.new(b"s", f"a1|/log|{expiry}".encode(), hashlib.sha256).hexdigest()
+    assert verify(f"{expiry}.{good}", "/log") is True
+    assert verify(f"{expiry}.\u00e9", "/log") is False
+
+
 # ── #676: reload re-applies TLS verify + AE url ──────────────────────────
 
 class _FakeMetricClient:

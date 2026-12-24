@@ -99,3 +99,8 @@ async def test_stream_rejects_bad_token():
     async with TestClient(TestServer(app)) as client:
         resp = await client.get(f"{PATH}?agent=ag1&token=bogus.sig")
         assert resp.status == 401
+
+
+def test_verify_handoff_non_ascii_signature():
+    expiry = _mint("ag1").split(".")[0]
+    assert sse_daemon._verify_handoff(f"{expiry}.\u00e9", "ag1", PATH, SECRET) is False

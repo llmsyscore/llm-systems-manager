@@ -1846,22 +1846,22 @@ Answers `{"ok": true}`. The Tools tab calls it on the tool port to check that th
 ---
 
 ### `/proxy/llmchat/*`
-Proxies requests to the llama.cpp built-in chat UI. Content-Security-Policy headers are stripped so the chat UI loads correctly through the proxy.
+Proxies requests to the llama.cpp built-in chat UI. Content-Security-Policy headers are stripped so the chat UI loads correctly through the proxy. An API key entered in the chat UI is passed on to llama.cpp; any other sign-in header is not.
 
 ---
 
 ### `/proxy/openclaw/*`
-Proxies requests to the local OpenClaw service. Only accessible when an OpenClaw process is running on the Manager host.
+Proxies requests to the local OpenClaw service. Only accessible when an OpenClaw process is running on the Manager host. The token the OpenClaw page sends is passed on; any other sign-in header is not.
 
 ---
 
 ### `/proxy/imggen/*` and `/sdcpp/*`
-Proxies requests to the stable-diffusion.cpp image generation server on the LM Studio host. Both prefixes map to the same upstream.
+Proxies requests to the stable-diffusion.cpp image generation server on the LM Studio host. Both prefixes map to the same upstream. All HTTP methods are passed on, sign-in headers are not, and redirects are returned to the browser. Returns 502 when the image server does not answer.
 
 ---
 
 ### `/api/alarm/*`
-Proxies all Alarm Engine API calls. Every endpoint in the **Alarm Engine** sections below is reached through this prefix. For example, `GET /api/alarm/alerts` reaches the Alarm Engine's alert listing endpoint.
+Proxies all Alarm Engine API calls. Every endpoint in the **Alarm Engine** sections below is reached through this prefix. For example, `GET /api/alarm/alerts` reaches the Alarm Engine's alert listing endpoint. Event streams are passed on as they arrive.
 
 ---
 

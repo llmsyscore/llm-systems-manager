@@ -56,7 +56,7 @@ def require_ingest_token(authorization: Optional[str] = Header(default=None)) ->
     if not expected:
         return
     provided = _provided_bearer(authorization)
-    if not provided or not hmac.compare_digest(provided, expected):
+    if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="ingest authentication required")
 
 
@@ -67,7 +67,7 @@ def management_bearer_ok(authorization: Optional[str]) -> bool:
     if not expected:
         return True
     provided = _provided_bearer(authorization)
-    return bool(provided) and hmac.compare_digest(provided, expected)
+    return bool(provided) and hmac.compare_digest(provided.encode(), expected.encode())
 
 
 def management_auth_active() -> bool:
@@ -107,7 +107,7 @@ def auth_state(authorization: Optional[str] = None) -> dict:
 def tokens_equal() -> bool:
     """True when management_token is set to the same value as ingest_token."""
     mgmt = _configured_management_token()
-    return bool(mgmt) and hmac.compare_digest(mgmt, _configured_token())
+    return bool(mgmt) and hmac.compare_digest(mgmt.encode(), _configured_token().encode())
 
 
 AUTH_TOKENS_EQUAL_ERROR = (
@@ -132,7 +132,7 @@ def require_strict_management_token(
             status_code=403,
             detail="management token required — set [alarm_engine].management_token")
     provided = _provided_bearer(authorization)
-    if not provided or not hmac.compare_digest(provided, expected):
+    if not provided or not hmac.compare_digest(provided.encode(), expected.encode()):
         raise HTTPException(status_code=401, detail="management authentication required")
 
 

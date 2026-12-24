@@ -1763,7 +1763,7 @@ def _agents_register():
         reauth_factor = None
         for aid, agent in matches:
             stored_tok = agent.get("token") or ""
-            tok_ok = bool(stored_tok) and bool(supplied_tok) and _hmac.compare_digest(supplied_tok, stored_tok)
+            tok_ok = bool(stored_tok) and bool(supplied_tok) and _hmac.compare_digest(supplied_tok.encode(), stored_tok.encode())
             reauth_factor = _agent_reauth_factor(agent, fingerprint)
             if tok_ok or reauth_factor is not None:
                 existing = (aid, agent)

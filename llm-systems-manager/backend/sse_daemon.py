@@ -67,7 +67,7 @@ def _verify_handoff(token: str, agent_id: str, path: str, secret: bytes) -> bool
         return False
     msg = f"{agent_id}|{path}|{expiry}".encode()
     expected = hmac.new(secret, msg, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, sig)
+    return hmac.compare_digest(expected.encode(), sig.encode())
 
 
 def _build_app(*, secret: bytes, snapshot_fn, lifetime_s: float = 600.0,
