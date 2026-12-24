@@ -389,16 +389,18 @@ def test_models_merge_populates_serving_index(monkeypatch):
 
 # ── #628/#630/#631/#632: gateway hardening ───────────────────────────
 
-def test_stream_pool_exhausted_503_retry_after_and_log(monkeypatch, caplog):
+@pytest.mark.parametrize("stream", [True, False])
+def test_stream_pool_exhausted_503_retry_after_and_log(monkeypatch, caplog, stream):
     agent = {"agent_id": "a" * 32, "hostname": "h1", "token": "t"}
     monkeypatch.setattr(gateway, "_candidates", lambda m, a, p="llama", **kw: [agent])
-    up = FakeUpstream([b"data: [DONE]\n\n"])
-    monkeypatch.setattr(gateway, "_dial_stream", lambda a, p, b: up)
+    dialed = []
+    monkeypatch.setattr(gateway, "_dial_stream", lambda *a: dialed.append(a))
+    monkeypatch.setattr(gateway, "_forward_json", lambda *a: dialed.append(a))
     monkeypatch.setattr(gateway.stream_pool.POOL, "try_acquire", lambda: False)
     with caplog.at_level("WARNING", logger="llm-systems-manager.gateway"):
         r = _client().post("/api/gateway/v1/chat/completions",
-                           json={"stream": True})
-    assert r.status_code == 503 and up.closed
+                           json={"stream": stream})
+    assert r.status_code == 503 and dialed == []
     assert r.headers["Retry-After"] == str(gateway._POOL_RETRY_AFTER_S)
     assert any("stream pool at capacity" in m for m in caplog.messages)
 

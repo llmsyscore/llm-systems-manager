@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import configparser
 import json
+import sqlite3
 import types
 
 import pytest
 
 import draft_candidates as dc
+from model_meta import ERROR_TTL_S
 
 TARGET = "unsloth/Qwen3.8-27B-GGUF"
 ROWS = [
@@ -64,14 +66,14 @@ class _Fetch:
         return 404, ""
 
 
-def test_build_candidate_searches_the_family_and_lists_only_the_chosen_repo():
+def test_build_candidate_searches_the_family_and_lists_the_first_repos():
     f = _Fetch(ROWS, SIBS)
     doc = dc.build_candidate(TARGET, f)
     assert doc["candidate"] == {"repo": "bartowski/Qwen3.8-1.7B-Instruct-GGUF", "file": "m-0.6B-Q4_K_M.gguf",
                                 "size_bytes": 400, "params_b": 1.7}
     assert doc["reason"].startswith("smallest instruct")
     assert f.urls[0] == "https://huggingface.co/api/models?search=Qwen3.8&filter=gguf&sort=downloads&direction=-1&limit=50"
-    assert sum("blobs=true" in u for u in f.urls) == 1
+    assert sum("blobs=true" in u for u in f.urls) == dc.MAX_REPOS
 
 
 def test_build_candidate_explains_an_empty_result():
@@ -113,7 +115,7 @@ def test_build_candidate_skips_a_repo_with_no_usable_quant_and_tries_the_next():
     assert doc["candidate"] == {"repo": "unsloth/Qwen3.8-0.6B-GGUF", "file": "m-0.6B-Q4_K_M.gguf",
                                 "size_bytes": 400, "params_b": 0.6}
     assert doc["reason"].startswith("smallest same-family")
-    assert sum("blobs=true" in u for u in f.urls) == 2
+    assert sum("blobs=true" in u for u in f.urls) == dc.MAX_REPOS
 
 
 def test_build_candidate_gives_up_after_three_repos_without_a_usable_file():
@@ -187,7 +189,9 @@ def client(tmp_path):
     ini = _ini({"qwen-local": {"hf-repo": TARGET, "hf-file": "Q4_K_M"}})
     _FakeFetcher.made.clear()
     dc.register_routes(app, ctx, db_path=str(tmp_path / "t.db"), read_ini=lambda: ini, fetcher_factory=_FakeFetcher)
-    return app.test_client()
+    c = app.test_client()
+    c.db_path = str(tmp_path / "t.db")
+    return c
 
 
 def test_route_requires_model_id_and_a_resolvable_repo(client):
@@ -202,14 +206,83 @@ def test_route_resolves_a_slashless_id_through_config_and_caches(client):
     assert _FakeFetcher.made == ["hf_x"]
     again = client.get(f"/api/llm/draft-candidates?model_id={TARGET}:Q4_K_XL").get_json()
     assert again["cached"] is True
+    _age_cache(client, 61)
     fresh = client.get(f"/api/llm/draft-candidates?model_id={TARGET}:Q4_K_XL&refresh=1").get_json()
     assert fresh["cached"] is False and len(_FakeFetcher.made) == 2
 
 
-def test_route_applies_a_max_bytes_ceiling_and_caches_per_ceiling(client):
+def _age_cache(client, seconds):
+    conn = sqlite3.connect(client.db_path)
+    conn.execute("UPDATE model_meta SET fetched_ts = fetched_ts - ?", (seconds,))
+    conn.commit()
+    conn.close()
+
+
+def test_refresh_reuses_a_listing_fetched_under_a_minute_ago(client):
+    url = f"/api/llm/draft-candidates?model_id={TARGET}:Q4&refresh=1"
+    assert client.get(url).get_json()["cached"] is False
+    assert client.get(url).get_json()["cached"] is True
+    assert len(_FakeFetcher.made) == 1
+
+
+def test_many_ceilings_share_one_build_and_one_row(client):
+    for n in range(1, 101):
+        body = client.get(f"/api/llm/draft-candidates?model_id={TARGET}:Q4&max_bytes={n * 10}").get_json()
+        assert (body["candidate"] is not None) is (n * 10 >= 400)
+    assert len(_FakeFetcher.made) == 1
+    conn = sqlite3.connect(client.db_path)
+    assert conn.execute("SELECT COUNT(*) FROM model_meta").fetchone()[0] == 1
+    conn.close()
+
+
+def _one_list_fails(status):
+    def fetch(url):
+        if "/api/models?" in url:
+            return 200, json.dumps(ROWS)
+        return (status, "") if "1.7B" in url else (200, json.dumps({"siblings": SIBS}))
+    return fetch
+
+
+def test_a_failed_file_list_is_reported_only_when_nothing_was_found():
+    listing = dc.build_listing(TARGET, _one_list_fails(503))
+    assert listing["error"] == "file list unavailable"
+    doc = dc.choose_candidate(listing)
+    assert doc["candidate"]["repo"] == "unsloth/Qwen3.8-0.6B-GGUF" and doc["error"] is None
+    doc = dc.choose_candidate(listing, 100)
+    assert doc["candidate"] is None and doc["error"] == "file list unavailable"
+    assert "try again later" in doc["reason"]
+
+
+@pytest.mark.parametrize("status, error", [(404, None), (401, "file list unavailable"), (403, "file list unavailable")])
+def test_only_a_gone_repo_counts_as_empty(status, error):
+    assert dc.build_listing(TARGET, _one_list_fails(status))["error"] == error
+
+
+def test_a_listing_with_a_failed_part_is_rebuilt_after_the_error_ttl(client, monkeypatch):
+    monkeypatch.setattr(_FakeFetcher, "get", lambda self, url: _one_list_fails(503)(url))
+    url = f"/api/llm/draft-candidates?model_id={TARGET}:Q4"
+    assert client.get(url).get_json()["cached"] is False
+    assert client.get(url).get_json()["cached"] is True
+    _age_cache(client, ERROR_TTL_S + 1)
+    assert client.get(url).get_json()["cached"] is False
+
+
+def test_route_applies_a_max_bytes_ceiling_to_the_cached_listing(client):
     tight = client.get(f"/api/llm/draft-candidates?model_id={TARGET}:Q4&max_bytes=100").get_json()
     assert tight["candidate"] is None and "small enough" in tight["reason"]
     loose = client.get(f"/api/llm/draft-candidates?model_id={TARGET}:Q4&max_bytes=abc").get_json()
-    assert loose["cached"] is False and loose["candidate"]["file"] == "m-0.6B-Q4_K_M.gguf"
+    assert loose["cached"] is True and loose["candidate"]["file"] == "m-0.6B-Q4_K_M.gguf"
     again = client.get(f"/api/llm/draft-candidates?model_id={TARGET}:Q4&max_bytes=100").get_json()
     assert again["cached"] is True and again["candidate"] is None
+
+
+def test_startup_drops_only_the_old_per_limit_rows(tmp_path):
+    conn = sqlite3.connect(tmp_path / "t.db")
+    conn.execute("CREATE TABLE model_meta (repo TEXT PRIMARY KEY, fetched_ts INTEGER NOT NULL, json TEXT NOT NULL)")
+    keep = {"draft:org/a-7B-GGUF", "org/a-7B-GGUF"}
+    conn.executemany("INSERT INTO model_meta VALUES (?, 1, '{}')",
+                     [(k,) for k in keep | {"draft:org/a-7B-GGUF:0", "draft:org/a-7B-GGUF:512"}])
+    conn.commit()
+    dc._drop_per_limit_rows(conn)
+    assert {r[0] for r in conn.execute("SELECT repo FROM model_meta")} == keep
+    conn.close()

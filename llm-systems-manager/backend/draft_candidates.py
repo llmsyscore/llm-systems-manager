@@ -3,17 +3,23 @@ picked for speculative decoding and cached like model_meta."""
 from __future__ import annotations
 
 import json
+import logging
 import re
 import sqlite3
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
 
 from model_meta import HF_HOST, Fetcher, MetaCache, SingleFlight, cached_or_built, resolve_repo, valid_repo, _cfg
 
+log = logging.getLogger("llm-systems-manager.draft_candidates")
+
 MAX_DRAFT_RATIO = 0.25
 SEARCH_LIMIT = 50
+MAX_REPOS = 3
+REFRESH_MIN_AGE_S = 60  # refresh=1 reuses a listing younger than this
 _SIZE_TOKEN_RE = re.compile(r"[-_](\d+(?:\.\d+)?)[bB](?=[-_.]|$)")
 _QUANT_RE = re.compile(r"[-_.](Q4_K_M|Q4_K_S|Q4_0|Q4_1|Q5_K_M|Q5_K_S|Q5_0|Q5_1|IQ4_NL|IQ4_XS)\.gguf$", re.IGNORECASE)
 _INSTRUCT_RE = re.compile(r"instruct|chat|[-_]it(?:[-_]|$)", re.IGNORECASE)
@@ -96,7 +102,10 @@ def _search(term: str, fetch) -> tuple[Optional[list], bool]:
 
 
 def _siblings(repo: str, fetch) -> Optional[list]:
+    """The repo's files; empty when it is gone, None when the read failed."""
     status, body = fetch(f"{HF_HOST}/api/models/{repo}?blobs=true")
+    if status == 404:
+        return []
     if status != 200:
         return None
     try:
@@ -107,9 +116,9 @@ def _siblings(repo: str, fetch) -> Optional[list]:
     return sibs if isinstance(sibs, list) else None
 
 
-def build_candidate(target_repo: str, fetch: Callable[[str], tuple[int, str]],
-                    max_bytes: Optional[int] = None) -> dict:
-    doc: dict = {"target": target_repo, "candidate": None, "reason": "", "error": None,
+def build_listing(target_repo: str, fetch: Callable[[str], tuple[int, str]]) -> dict:
+    """Usable draft files of the first MAX_REPOS family repos, best first; independent of any size limit."""
+    doc: dict = {"target": target_repo, "repos": [], "reason": "", "error": None,
                  "fetched_ts": int(time.time())}
     if not params_b(target_repo):
         doc["reason"] = "target parameter count unknown"
@@ -118,27 +127,58 @@ def build_candidate(target_repo: str, fetch: Callable[[str], tuple[int, str]],
     if not ok:
         doc["error"], doc["reason"] = "search unavailable", "Hugging Face search failed"
         return doc
-    fam = family_prefix(target_repo)
-    tried, over = 0, False
-    remaining = list(rows or [])
-    while remaining and tried < 3:
-        repo_row = pick_repo(target_repo, remaining)
-        if repo_row is None:
-            break
-        tried += 1
+    remaining, picked = list(rows or []), []
+    while len(picked) < MAX_REPOS and (repo_row := pick_repo(target_repo, remaining)) is not None:
+        picked.append(repo_row)
         remaining = [r for r in remaining if r is not repo_row]
+    with ThreadPoolExecutor(MAX_REPOS) as pool:
+        listings = list(pool.map(lambda r: _siblings(str(r["id"]), fetch), picked))
+    for repo_row, sibs in zip(picked, listings):
         rid = str(repo_row["id"])
-        sibs = _siblings(rid, fetch) or []
-        f = pick_file(sibs, max_bytes)
-        if f is None:
-            over = over or (max_bytes is not None and pick_file(sibs) is not None)
+        if sibs is None:
+            doc["error"] = "file list unavailable"
             continue
-        doc["candidate"] = {"repo": rid, "file": f["file"], "size_bytes": f["size_bytes"], "params_b": params_b(rid)}
-        doc["reason"] = f"smallest {'instruct' if is_instruct(repo_row) else 'same-family'} GGUF at ≤ 25 % of the target"
-        return doc
-    doc["reason"] = (f"no draft small enough for auto-detect (≤ {int(max_bytes) / 1e9:.1f} GB)" if over
-                     else f"no smaller GGUF of the {fam} family on Hugging Face")
+        doc["repos"].append({"repo": rid, "instruct": is_instruct(repo_row), "params_b": params_b(rid),
+                             "files": [{"rfilename": s["rfilename"], "size": s.get("size") or 0}
+                                       for s in sibs if pick_file([s])]})
     return doc
+
+
+def choose_candidate(listing: dict, max_bytes: Optional[int] = None) -> dict:
+    """The answer for one size limit, picked from a build_listing document."""
+    doc = {"target": listing["target"], "candidate": None, "reason": listing["reason"],
+           "error": listing["error"], "fetched_ts": listing["fetched_ts"]}
+    if doc["reason"]:
+        return doc
+    for r in listing["repos"]:
+        f = pick_file(r["files"], max_bytes)
+        if f is not None:
+            doc["candidate"] = {"repo": r["repo"], **f, "params_b": r["params_b"]}
+            doc["reason"] = f"smallest {'instruct' if r['instruct'] else 'same-family'} GGUF at ≤ 25 % of the target"
+            doc["error"] = None
+            return doc
+    if doc["error"]:
+        doc["reason"] = "Hugging Face did not return every file list; try again later"
+        return doc
+    over = max_bytes is not None and any(r["files"] for r in listing["repos"])
+    doc["reason"] = (f"no draft small enough for auto-detect (≤ {int(max_bytes) / 1e9:.1f} GB)" if over
+                     else f"no smaller GGUF of the {family_prefix(listing['target'])} family on Hugging Face")
+    return doc
+
+
+def build_candidate(target_repo: str, fetch: Callable[[str], tuple[int, str]],
+                    max_bytes: Optional[int] = None) -> dict:
+    return choose_candidate(build_listing(target_repo, fetch), max_bytes)
+
+
+def _drop_per_limit_rows(conn: sqlite3.Connection) -> None:
+    """Deletes cache rows in the old draft:<repo>:<max_bytes> form."""
+    try:
+        conn.execute("DELETE FROM model_meta WHERE repo GLOB 'draft:*:*'")
+        conn.commit()
+    except sqlite3.Error as e:
+        conn.rollback()
+        log.warning("draft lookup cleanup failed: %s", e)
 
 
 def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
@@ -158,6 +198,7 @@ def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
 
     cache = MetaCache(conn_factory)
     cache.init()
+    _drop_per_limit_rows(conn_factory())
     flight = SingleFlight()
 
     @app.route("/api/llm/draft-candidates")
@@ -184,8 +225,10 @@ def register_routes(app, ctx, *, db_path: str, read_ini: Callable[[], Any],
             max_bytes = raw if raw >= 1 else None
         except ValueError:
             max_bytes = None
-        key = f"draft:{repo}:{max_bytes or 0}"
+        key = f"draft:{repo}"
         refresh = flask_request.args.get("refresh") in ("1", "true", "yes")
+        if refresh and cache.get(key, REFRESH_MIN_AGE_S) is not None:
+            refresh = False
         doc, cached = cached_or_built(cache, flight, key, ttl_s, refresh,
-                                      lambda: build_candidate(repo, fetcher_factory(token).get, max_bytes))
-        return jsonify({"ok": True, "cached": cached, **doc})
+                                      lambda: build_listing(repo, fetcher_factory(token).get))
+        return jsonify({"ok": True, "cached": cached, **choose_candidate(doc, max_bytes)})

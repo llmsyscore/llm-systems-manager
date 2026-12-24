@@ -83,6 +83,9 @@ def _agents_stream_state() -> list:
         if agent.get("status") != "approved" or not agent.get("token"):
             continue
         host = agent.get("hostname") or aid[:8]
+        if agent_registry.agent_liveness(agent) == "down":
+            out.append({"hostname": host, "agent_id": aid, "reachable": False})
+            continue
         r, _tried, _err = agent_registry.agent_request(
             "GET", agent, "/status",
             headers={"Authorization": f"Bearer {agent['token']}"}, timeout=4)
@@ -101,19 +104,20 @@ def _agents_stream_state() -> list:
     return out
 
 
-def collect() -> dict:
+def collect(probe_agents: bool = True) -> dict:
     snap = _manager_local()
-    snap["agents"] = _agents_stream_state()
+    snap["agents"] = _agents_stream_state() if probe_agents else []
     snap["hostname"] = _hostname
     snap["ts"] = time.time()
     return snap
 
 
 def snapshot() -> dict:
+    """The loop's latest pass; before the first one, the manager's own numbers with no agents."""
     with _lock:
         if _cache["data"]:
             return dict(_cache["data"])
-    return collect()
+    return collect(probe_agents=False)
 
 
 def _to_points(snap: dict) -> list:

@@ -441,6 +441,13 @@ Check history for one baseline.
 
 ---
 
+### `GET /api/llm/draft-candidates`
+Finds a small draft model on Hugging Face for speculative decoding with the given model. **Query:** `model_id` (required), `max_bytes` (optional, largest file to offer) and `refresh=1` (optional, look again instead of using the saved list; a list less than 60 seconds old is still used). Returns `candidate` (`repo`, `file`, `size_bytes`, `params_b`) or `null`, with the `reason`, `error` and `cached`. One saved list per model serves every `max_bytes`.
+
+**Access:** any signed-in user
+
+---
+
 ### `POST /api/llm/autotune/run`
 Starts the Auto-Tune context wizard, which automatically finds the largest context window size the currently loaded model can sustain within GPU memory. Progress is streamed via `/api/llm/autotune/stream`.
 
@@ -657,6 +664,8 @@ OpenAI-compatible chat completion. The target provider is resolved from the requ
 
 A miss against a cold or stale model index kicks off a background refresh and waits up to 5 s for it to land before falling back to `llama`; the refresh itself is single-flight, so concurrent completions and `GET /api/gateway/v1/models` calls share one in-flight fan-out rather than each triggering their own.
 
+Every completion, streamed or not, takes one of the manager's live connection slots until its answer ends. The number of slots is `[manager].http_threads` minus `[manager].stream_reserve_threads`, shared with the dashboard's live updates. When none is free, the answer is `503` with a `Retry-After` header.
+
 Successful non-streaming responses carry an `X-Proxied-To: <agent_id prefix>@<hostname>` header identifying which agent actually served the request; streaming responses carry the same header on the initial SSE response.
 
 For a streamed answer, a host that has not sent its first token within `first_token_timeout_s` seconds is skipped and the next host is tried; the last host waits the full `read_timeout_s`. When every host timed out, the answer is `504` with `{"error": {"message": "upstream timeout", "type": "timeout", "code": 504}}`.
@@ -865,21 +874,21 @@ Replaces the autopilot state document. The submitted document is validated befor
 ---
 
 ### `POST /api/autopilot/proposals/<pid>/apply`
-Applies a pending proposal (executes the placement/pool/pin changes it describes).
+Applies a pending proposal (executes the placement/pool/pin changes it describes). Returns 409 with `{"error": "<message>"}` when Autopilot is still busy after 2 seconds, for example loading a model.
 
 **Access:** [Admin]
 
 ---
 
 ### `POST /api/autopilot/proposals/<pid>/dismiss`
-Dismisses a pending proposal without applying it.
+Dismisses a pending proposal without applying it. Returns 409 with `{"error": "<message>"}` when Autopilot is still busy after 2 seconds, for example loading a model.
 
 **Access:** [Admin]
 
 ---
 
 ### `POST /api/autopilot/tick`
-Manually triggers one reconciler tick (observe current state, replan, refresh proposals) outside of its normal schedule.
+Manually triggers one reconciler tick (observe current state, replan, refresh proposals) outside of its normal schedule. Returns 409 with `{"error": "<message>"}` when Autopilot is still busy after 2 seconds, for example loading a model. It also returns 409 while Autopilot is still reading model sizes, for example just after the manager starts.
 
 **Access:** [Admin]
 
@@ -1070,7 +1079,7 @@ Chooses which GPU the agent monitors when its host has more than one. The choice
 ---
 
 ### `GET /api/agents/<agent_id>/log/tail`
-Returns the most recent lines from the specified agent's log.
+Returns the most recent lines from the specified agent's log. When the agent's reply is not JSON, the answer is 502 with `{"ok": false, "error": "upstream returned a non-JSON body"}`.
 
 **Access:** [Admin]
 

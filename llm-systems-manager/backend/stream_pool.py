@@ -1,4 +1,4 @@
-"""Global cap on concurrent long-lived SSE streams.
+"""Global cap on concurrent long-lived SSE streams and gateway completions.
 
 Each held SSE response pins one synchronous Cheroot worker for the stream's
 whole life. A healthy agent stream (keepalives ≤30s) is never reaped by the
@@ -6,7 +6,8 @@ proxied read timeout, so without a cap enough concurrent streams exhaust the
 fixed worker pool and the manager stops answering control requests. This caps
 concurrent streams below the pool size, reserving workers for non-stream
 requests (/health, heartbeat, control). Over the cap → the caller returns a
-503 and the browser EventSource retries.
+503 and the browser EventSource retries. A gateway completion, streamed or not,
+holds one slot from before its first host is dialed until its answer ends.
 """
 from __future__ import annotations
 
