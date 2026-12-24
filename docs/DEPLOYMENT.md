@@ -496,6 +496,7 @@ Refer to the reference when you need to understand what a setting does or when a
 | `[manager.discord].allowed_user_ids` | Discord user IDs permitted to use the bot; empty refuses everyone | `[]` |
 | `[manager.discord].allow_model_control` | Whether the bot may load/unload models | `false` |
 | `[manager.companion].push_contact` | Contact address browser push services see (the VAPID `sub` claim) | `mailto:admin@example.com` |
+| `[manager.companion].push_hosts` | Extra push services phones may register with, by public host name (https on port 443, subdomains included). Google, Mozilla, Apple and Windows are always allowed | `[]` |
 | `[manager.companion].release_check` | Opt-in GitHub check for a newer release, shown in the companion | `false` |
 | `[manager.telemetry].install_report` | Send the anonymous install report | `true` |
 | `[manager.telemetry].crash_reports` | Send anonymous crash reports | `true` |
@@ -941,6 +942,7 @@ The companion at `/companion` installs to a phone's home screen and receives ala
 ```toml
 [manager.companion]
 push_contact = "mailto:you@example.com"   # VAPID contact browser push services see
+push_hosts = []                           # extra push services, by host name
 release_check = false                     # opt-in GitHub release check (Settings toggle)
 push_notify_token = ""                    # blank = fall back to the alarm-engine tokens
 ```

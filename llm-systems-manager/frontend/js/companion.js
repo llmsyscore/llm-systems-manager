@@ -6,11 +6,23 @@
     .replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
   const CV = window.CView, CS = window.CSpark, EN = window.EN;
 
+  let _recheck = null;
+  // Goes to the sign-in page when the session is still refused a moment later; a password
+  // change in this browser renews the cookie in between.
+  function confirmSignedOut() {
+    _recheck = _recheck || new Promise((done) => setTimeout(done, 500))
+      .then(() => fetch('/api/me', { credentials: 'same-origin' }))
+      .then((r) => {
+        if (r.status === 401) location.href = '/login?next=' + encodeURIComponent(location.pathname);
+      }, () => {})
+      .then(() => { _recheck = null; });
+  }
+
   async function jfetch(url, opts) {
     const r = await fetch(url, Object.assign({ credentials: 'same-origin' }, opts));
     const body = await r.json().catch(() => ({}));
     if (r.status === 401 && body.auth_required) {
-      location.href = '/login?next=' + encodeURIComponent(location.pathname);
+      confirmSignedOut();
       throw new Error('auth');
     }
     if (!r.ok) throw Object.assign(new Error(body.error || r.status), { status: r.status });

@@ -156,6 +156,9 @@ class SchemeAwareSessionInterface(SecureCookieSessionInterface):
         """Never on the tool-origin listener; the parent's answer elsewhere."""
         if g.get("listener") == "tools":
             return False
+        # An unmodified session from before a password change is not sent back to the browser.
+        if not session.modified and not _checked_since_last_save() and not _password_stamp_current(session):
+            return False
         return super().should_set_cookie(app, session)
 
 
@@ -336,22 +339,58 @@ def _bypass_role() -> str:
     return r if r in ("admin", "operator") else "admin"
 
 
-def _live_role_for_session() -> "tuple[Optional[str], bool]":
-    """Re-derive a logged-in user's role from the user store so disable / delete /
-    role-change take effect on the next request, not at cookie expiry. Returns
-    (role, valid): valid=False means the session subject no longer exists or is
-    disabled (caller logs them out). Falls back to the cookie role when the store
-    isn't wired (e.g. unit tests) or the session has no named user (legacy)."""
-    user = session.get("user")
-    if not user:
-        return (session.get("role") or "admin"), True
-    import manager_users
-    if manager_users.STORE is None:
-        return (session.get("role") or "admin"), True
+def password_stamp(user_rec: "dict | None") -> str:
+    """Value a sign-in keeps to tell whether the user's password changed since."""
+    return str((user_rec or {}).get("password_changed_at") or "")
+
+
+def _store_saves() -> "int | None":
+    """Writes made to the user store so far; None when it is not wired."""
+    import manager_users  # lazy import
+    return manager_users.STORE.saves if manager_users.STORE is not None else None
+
+
+def _checked_since_last_save() -> bool:
+    """True when the gate accepted this request's session and no user was saved since."""
+    seen = g.get("auth_store_saves")
+    return seen is not None and seen == _store_saves()
+
+
+def _password_stamp_current(sess) -> bool:
+    """False when the session's user changed or lost their password since it signed in."""
+    import manager_users  # lazy import
+    user = sess.get("user")
+    if not user or manager_users.STORE is None:
+        return True
     u = manager_users.STORE.get(user)
-    if not u or u.get("disabled") or u.get("reset_required"):
+    return u is not None and password_stamp(u) == sess.get("pw_at")
+
+
+def live_role(user: str, pw_at: "str | None", signed_in_role: "str | None") -> "tuple[Optional[str], bool]":
+    """(role, valid) for a sign-in, re-derived from the user store. valid=False: the user is
+    gone, disabled or awaiting a reset, or the password changed since the sign-in."""
+    import manager_users  # lazy import
+    if not user or manager_users.STORE is None:
+        return (signed_in_role or "admin"), True
+    u = manager_users.STORE.get(user)
+    if not u or u.get("disabled") or u.get("reset_required") or password_stamp(u) != pw_at:
         return None, False
     return (u.get("role") or "operator"), True
+
+
+def _live_role_for_session() -> "tuple[Optional[str], bool]":
+    """live_role() for the request's session, so a disable, delete, role change or password
+    reset takes effect on the next request."""
+    return live_role(session.get("user") or "", session.get("pw_at"), session.get("role"))
+
+
+def bypass_admitted_role() -> Optional[str]:
+    """Role given to this request without a sign-in (disabled / trusted_cidr modes), else None."""
+    mode = auth_mode()
+    if mode == "disabled" or (mode == "trusted_cidr"
+                              and _admin_ip_allowed(flask_request.remote_addr or "")):
+        return _bypass_role()
+    return None
 
 
 def effective_role() -> Optional[str]:
@@ -362,11 +401,9 @@ def effective_role() -> Optional[str]:
     r = getattr(g, "auth_role", None)
     if r is not None:
         return r
-    mode = auth_mode()
-    if mode == "disabled":
-        return _bypass_role()
-    if mode == "trusted_cidr" and _admin_ip_allowed(flask_request.remote_addr or ""):
-        return _bypass_role()
+    r = bypass_admitted_role()
+    if r is not None:
+        return r
     if session.get("auth_ok") is True:
         role, valid = _live_role_for_session()
         return role if valid else None
@@ -532,7 +569,7 @@ def _anon_budgeted(path: str) -> bool:
     if not (path in _ANON_BUDGET_PATHS or _AGENT_STATUS_PATH_RE.fullmatch(path) is not None
             or _CERT_BUNDLE_PATH_RE.fullmatch(path) is not None):
         return False
-    if session.get("auth_ok") is True:
+    if session.get("auth_ok") is True and _live_role_for_session()[1]:
         return False
     return not _agent_by_token(_bearer_from_request() or "")
 
@@ -629,21 +666,21 @@ def _auth_gate():
         return jsonify({"ok": False, "error": "forbidden for agent token",
                         "role_denied": True}), 403
     # Resolve admission + effective role for browser / bypass requests.
-    role = None
+    role = bypass_admitted_role()
     via_session = False
-    if mode == "disabled":
-        role = _bypass_role()
-    elif mode == "trusted_cidr" and _admin_ip_allowed(flask_request.remote_addr or ""):
-        role = _bypass_role()
-    elif session.get("auth_ok") is True:
-        # Re-derive role from the store so a mid-session disable/delete/demote
-        # applies now; an invalidated subject is logged out and falls to 401.
-        live_role, valid = _live_role_for_session()
+    if role is None and session.get("auth_ok") is True:
+        # Re-derive role from the store so a mid-session disable/delete/demote or
+        # password reset applies now; an ended session falls to 401.
+        saves = _store_saves()
+        store_role, valid = _live_role_for_session()
         if not valid:
             session.clear()
+            # Leaves the browser's cookie as it is.
+            session.modified = False
         else:
-            role = live_role or "admin"
+            role = store_role or "admin"
             via_session = True
+            g.auth_store_saves = saves
     if role is None:
         # Unauthenticated: same diagnostics + 401/redirect as before.
         if mode == "trusted_cidr":
@@ -670,6 +707,7 @@ def _auth_gate():
             return redirect(f"/login?next={nxt}" if nxt else "/login")
     g.auth_role = role
     g.auth_user = session.get("user")
+    g.auth_pw_at = (session.get("pw_at") or "") if via_session else None
     if _foreign_origin():
         return jsonify({"ok": False, "error": "cross-origin request refused"}), 403
     if role != "admin" and _operator_denied(path):
@@ -908,13 +946,15 @@ def _manager_login():
         # Carried through the POST in the session so the installed PWA
         # returns to /companion instead of the desktop dashboard.
         nxt = safe_next(flask_request.args.get("next"))
-        if nxt:
+        signed_in = session.get("auth_ok") is True and _live_role_for_session()[1]
+        # An ended session is not written to; the form's own ?next= still carries the page.
+        if nxt and (signed_in or session.get("auth_ok") is not True):
             session["next_after_login"] = nxt
         # Don't strand the operator on a login page when this request wouldn't
         # be gated anyway (disabled / trusted-from-allowed-IP) — send them in.
         if not _login_page_needed():
             return redirect(nxt or "/")
-        if session.get("auth_ok") is True and _session_must_change():
+        if signed_in and _session_must_change():
             return _render_login(change_next=nxt or "/")
         return _render_login()
     form = flask_request.form
@@ -927,6 +967,7 @@ def _manager_login():
         session["auth_ok"] = True
         session["user"] = res["username"]
         session["role"] = res["role"]
+        session["pw_at"] = res["pw_at"]
         log.info("manager login OK (user=%s role=%s) from %s",
                  res["username"], res["role"], flask_request.remote_addr)
         # Query arg (form action kept it) or the value stashed on the GET;

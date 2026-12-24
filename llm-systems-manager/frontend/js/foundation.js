@@ -56,6 +56,15 @@ window._withAgentParam = function (url) {
 // choke point covers fetch + _fetchT (which delegates here).
 (function () {
   const _origFetch = window.fetch;
+  let _recheck = null;
+  // Goes to the sign-in page when the session is still refused a moment later; a password
+  // change in this browser renews the cookie in between.
+  const _confirmSignedOut = () => {
+    _recheck = _recheck || new Promise(done => setTimeout(done, 500))
+      .then(() => _origFetch.call(window, '/api/me'))
+      .then(r => { if (r.status === 401) location.href = '/login'; }, () => {})
+      .then(() => { _recheck = null; });
+  };
   window.fetch = function (input, ...rest) {
     try {
       if (typeof input === 'string' && window._withAgentParam) {
@@ -65,9 +74,7 @@ window._withAgentParam = function (url) {
     return _origFetch.call(this, input, ...rest).then(resp => {
       if (resp.status === 401) {
         resp.clone().json().then(j => {
-          if (j && j.auth_required && !location.pathname.startsWith('/login')) {
-            location.href = '/login';
-          }
+          if (j && j.auth_required && !location.pathname.startsWith('/login')) _confirmSignedOut();
         }).catch(() => {});
       }
       return resp;
@@ -1804,7 +1811,7 @@ function _accountPasswordDialog() {
         _themedToast('request failed — password not changed', { kind: 'err', sticky: true });
         return;
       }
-      if (r.ok && d.ok) { _themedToast('Password changed', { kind: 'ok' }); cleanup(true); return; }
+      if (r.ok && d.ok) { _themedToast('Password changed. Your other sign-ins have ended; reopen any open tool pages.', { kind: 'ok' }); cleanup(true); return; }
       setBusy(false);
       const err = d.error || ('HTTP ' + r.status);
       if (r.status === 403 && d.field === 'current_password') {

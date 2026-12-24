@@ -513,6 +513,42 @@ def test_scheduler_first_start_paths(cfg, sched):
     assert sched() == []
 
 
+def test_queued_report_is_dropped_when_the_switch_is_off(cfg, sched):
+    pend = cfg / telemetry.PENDING
+    pend.write_text("{}")
+    telemetry._settings.manager.telemetry.install_report = False
+    assert sched() == []
+    assert not pend.exists()
+
+
+def test_queued_report_is_kept_under_do_not_track(cfg, sched, monkeypatch):
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
+    pend = cfg / telemetry.PENDING
+    pend.write_text("{}")
+    assert sched() == []
+    telemetry.reload()
+    assert pend.exists()
+
+
+def test_switched_off_report_is_dropped_under_do_not_track_too(cfg, monkeypatch):
+    monkeypatch.setenv("DO_NOT_TRACK", "1")
+    pend = cfg / telemetry.PENDING
+    pend.write_text("{}")
+    telemetry._settings.manager.telemetry.install_report = False
+    telemetry.reload()
+    assert not pend.exists()
+
+
+def test_turning_the_switch_off_drops_the_queued_report(cfg):
+    pend = cfg / telemetry.PENDING
+    pend.write_text("{}")
+    telemetry.reload()
+    assert pend.exists()
+    telemetry._settings.manager.telemetry.install_report = False
+    telemetry.reload()
+    assert not pend.exists()
+
+
 def test_scheduler_prewarms_channel(cfg, sched):
     sched()
     assert str(Path(telemetry._root).resolve()) in telemetry._channel_cache

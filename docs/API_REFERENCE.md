@@ -1345,12 +1345,12 @@ Returns `{ok, key}` — the VAPID application server key (base64url) for `pushMa
 ---
 
 ### `GET /api/companion/push/subscriptions`
-Returns `{ok, count, endpoints}` — registered push subscriptions (endpoints truncated).
+Returns `{ok, count}`; admins also get `endpoints` (truncated) and `devices`, a list of `{endpoint, allowed, ua, created}`. `count` is the devices that can be notified. A device with `allowed: false` uses a push service that is not accepted and gets no notifications until its host is added to `[manager.companion] push_hosts`.
 
 ---
 
 ### `POST /api/companion/push/subscribe`
-Stores a browser `PushSubscription` JSON (`endpoint` + `keys.p256dh` + `keys.auth`). Returns 400 on a malformed subscription or when the subscription cap (32) is reached.
+Stores a browser `PushSubscription` JSON (`endpoint` + `keys.p256dh` + `keys.auth`). Returns 400 on a malformed subscription, when the push service is not Google, Mozilla, Apple, Windows or a host in `[manager.companion] push_hosts`, or when the subscription cap (32) is reached.
 
 ---
 
@@ -1360,7 +1360,7 @@ Stores a browser `PushSubscription` JSON (`endpoint` + `keys.p256dh` + `keys.aut
 ---
 
 ### `POST /api/companion/push/test`
-Sends a test notification via web push (VAPID). **Body (optional):** `{"endpoint": "..."}` targets one subscription; non-admins must supply their own device's endpoint (403 without one). Admins get `{ok, sent, failed, pruned}` — subscriptions rejected upstream with 404/410 are pruned; non-admins get only `{ok}`. Returns 400 with no subscriptions, 404 for an unknown endpoint, and 503 when `pywebpush` is not installed. The VAPID contact claim comes from `[manager.companion] push_contact`.
+Sends a test notification via web push (VAPID). **Body (optional):** `{"endpoint": "..."}` targets one subscription; non-admins must supply their own device's endpoint (403 without one). Admins get `{ok, sent, failed, pruned}` — subscriptions rejected upstream with 404/410 are pruned; non-admins get only `{ok}`. Returns 400 with no subscriptions or for a device whose push service is not accepted, 404 for an unknown endpoint, and 503 when `pywebpush` is not installed. The VAPID contact claim comes from `[manager.companion] push_contact`.
 
 ---
 
@@ -1633,11 +1633,11 @@ Creates a new user account.
 ---
 
 ### `PATCH /api/admin/users/<username>`
-Updates a user's role or enabled/disabled status.
+Updates a user's role, enabled/disabled status or password. Setting a password signs the user out everywhere, tool pages included; when you set your own, the browser you use stays signed in.
 
 **Access:** [Admin]
 
-**Body:** Any combination of `{"role": "admin" | "operator", "disabled": true | false}`
+**Body:** Any combination of `{"role": "admin" | "operator", "disabled": true | false, "password": "<new password>"}`
 
 ---
 
@@ -1742,7 +1742,7 @@ Returns the current user's username and role. Used by the frontend to decide whi
 ---
 
 ### `POST /api/account/password`
-Changes the current user's own password. Requires the existing password to be provided. The new password must be at least 8 characters. This is the one route reachable while the default-password wall is up.
+Changes the current user's own password. Requires the existing password to be provided. The new password must be at least 8 characters. The browser that makes the change stays signed in through a renewed session cookie, which a script must save from the response; the user's other sign-ins end, and open tool pages must be reopened. This is the one route reachable while the default-password wall is up.
 
 **Body:** `{"current_password": "<current>", "new_password": "<new>"}`
 
@@ -1824,7 +1824,7 @@ Clears the session cookie and redirects to the login page. If authentication is 
 
 The Manager transparently proxies several external services, adding authentication and routing without exposing those services directly.
 
-The three tool pages (`/proxy/llmchat/*`, `/proxy/openclaw/*`, `/proxy/imggen/*` and `/sdcpp/*`) are served on their own ports, `[manager].tools_port` (default `5447`, HTTP) and `tools_tls_port` (default `5448`, HTTPS), not on the dashboard port. On the dashboard port these paths answer 404 with the tool port to use. The tool ports do not accept the dashboard session: a browser signs in to them with a ticket from `GET /api/tool-ticket`, which sets an 8-hour `llmsys_tools` cookie (`__Secure-llmsys_tools` on HTTPS). Set both ports to `0` to serve the tool pages on the dashboard port instead.
+The three tool pages (`/proxy/llmchat/*`, `/proxy/openclaw/*`, `/proxy/imggen/*` and `/sdcpp/*`) are served on their own ports, `[manager].tools_port` (default `5447`, HTTP) and `tools_tls_port` (default `5448`, HTTPS), not on the dashboard port. On the dashboard port these paths answer 404 with the tool port to use. The tool ports do not accept the dashboard session: a browser signs in to them with a ticket from `GET /api/tool-ticket`, which sets an 8-hour `llmsys_tools` cookie (`__Secure-llmsys_tools` on HTTPS). The cookie follows the user's current role and stops working when their password changes or the account is disabled or deleted. Set both ports to `0` to serve the tool pages on the dashboard port instead.
 
 ### `GET /api/tool-ticket`
 Issues a one-shot sign-in link for one tool page on the tool port. **Query:** `tool` (`llmchat`, `openclaw` or `imggen`); `https=1` asks for the HTTPS tool port (the default follows the request's scheme).

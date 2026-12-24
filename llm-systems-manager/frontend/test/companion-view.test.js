@@ -806,6 +806,12 @@ describe('CView.devices', () => {
     expect(rows[1].detail).toBe('added 1m ago · …4455556666');
   });
 
+  it('says when a device gets no notifications', () => {
+    const [off, on] = CView.devices([{ ...list[0], allowed: false }, { ...list[1], allowed: true }], null, NOW);
+    expect(off.detail).toContain('not notified: push service not allowed');
+    expect(on.detail).not.toContain('not notified');
+  });
+
   it('flags the calling device so an admin does not cut themselves off blind', () => {
     const rows = CView.devices(list, list[1].endpoint, NOW);
     expect(rows.map((r) => r.self)).toEqual([false, true]);

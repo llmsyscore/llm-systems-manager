@@ -2658,7 +2658,7 @@ async function adminUserResetPw(name) {
   if (pw.length < 8) { _themedToast('password too short', { kind: 'warn' }); return; }
   const ok = await _adminUsersApi('/api/admin/users/' + encodeURIComponent(name),
     { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pw }) },
-    'Password reset for ' + name);
+    'Password reset for ' + name + '. Earlier sign-ins have ended.');
   if (ok) adminAuthLoad();
 }
 

@@ -586,7 +586,8 @@
       endpoint: d.endpoint,
       name: deviceLabel(d.ua),
       detail: 'added ' + age(d.created, nowSec)
-        + ' · …' + String(d.endpoint || '').slice(-10),
+        + ' · …' + String(d.endpoint || '').slice(-10)
+        + (d.allowed === false ? ' · not notified: push service not allowed' : ''),
       self: !!selfEndpoint && d.endpoint === selfEndpoint,
     }));
   }

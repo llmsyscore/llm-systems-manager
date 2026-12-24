@@ -92,8 +92,11 @@ def do_not_track() -> bool:
 
 
 def enabled(kind: str) -> bool:
-    if do_not_track():
-        return False
+    return not do_not_track() and _switch_on(kind)
+
+
+def _switch_on(kind: str) -> bool:
+    """The configured switch alone, whatever DO_NOT_TRACK says."""
     c = _cfg()
     default = kind not in ("heartbeat", "checkin")
     return bool(getattr(c, kind, default)) if c is not None else default
@@ -106,8 +109,19 @@ def endpoint() -> str:
     return os.environ.get("LLMSYS_TELEMETRY_ENDPOINT") or DEFAULT_ENDPOINT
 
 
+def _drop_queued_if_off() -> None:
+    """Deletes the queued report when install_report is switched off; DO_NOT_TRACK alone keeps it."""
+    if _data_dir is not None and not _switch_on("install_report"):
+        (_data_dir / PENDING).unlink(missing_ok=True)
+
+
 def reload() -> None:
-    pass  # settings are re-read on every call; kept for the hot-reload registry
+    """After a settings save: settings are re-read on every call, only the queued report needs work."""
+    try:
+        _drop_queued_if_off()
+    except OSError as e:
+        if _log:
+            _log.warning("queued report could not be removed: %s", type(e).__name__)
 
 
 # ── identity and host facts ──────────────────────────────────────────────────
@@ -734,9 +748,10 @@ def start_scheduler(stop_fn: Callable[[], bool] = lambda: False) -> threading.Th
             pass  # channel detection is best effort
         time.sleep(FIRST_DELAY_S)
         try:
+            _drop_queued_if_off()
             if do_not_track():
                 pass  # nothing leaves while DO_NOT_TRACK is set
-            elif (_data_dir / PENDING).is_file():
+            elif (_data_dir / PENDING).is_file() and enabled("install_report"):
                 flush_pending(_data_dir, endpoint())
             elif not (_data_dir / LAST).is_file() and enabled("install_report"):
                 _deliver(build_payload("install", data_dir=_data_dir, version=_version,

@@ -299,9 +299,42 @@ _HOSTNAME_RE = re.compile(
 _NON_PUBLIC_TLDS = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
 
 
+# Push services the common browsers use; subdomains count.
+_PUSH_SERVICES = ("fcm.googleapis.com", "jmt17.google.com",   # Chrome, Edge, Brave, Samsung Internet
+                  "push.services.mozilla.com", "push.apple.com", "notify.windows.com")
+# [manager.companion].push_hosts, set by register_routes.
+_extra_push_hosts: "tuple[str, ...]" = ()
+
+
+def _push_hosts(settings: Any) -> "tuple[str, ...]":
+    """Host names from [manager.companion].push_hosts; a pasted URL or `*.` prefix is accepted."""
+    cfg = getattr(getattr(settings, "manager", None), "companion", None)
+    raw = [str(h).strip() for h in getattr(cfg, "push_hosts", None) or []]
+    return tuple(h for h in map(_host_of_setting, raw) if h)
+
+
+def _host_of_setting(entry: str) -> str:
+    return _endpoint_host(entry if "://" in entry else f"https://{entry}").removeprefix("*.")
+
+
+def push_hosts_error(entries: Any) -> Optional[str]:
+    """Why a push_hosts value cannot be used, else None."""
+    bad = [str(e) for e in entries or [] if str(e).strip()
+           and not valid_public_endpoint(f"https://{_host_of_setting(str(e).strip())}/")]
+    return f"not a public host name: {', '.join(bad)}" if bad else None
+
+
 def valid_push_endpoint(endpoint: Any) -> bool:
-    """True for a public https push-service URL. String-only checks; the
-    server POSTs here, so anything IP-shaped or internal-looking is refused."""
+    """True for a public https URL on a known or configured push service."""
+    if not valid_public_endpoint(endpoint):
+        return False
+    host = _endpoint_host(endpoint)
+    return any(host == s or host.endswith("." + s) for s in _PUSH_SERVICES + _extra_push_hosts)
+
+
+def valid_public_endpoint(endpoint: Any) -> bool:
+    """True for a public https URL. String-only checks; the server POSTs
+    here, so anything IP-shaped or internal-looking is refused."""
     if not isinstance(endpoint, str) or not endpoint.startswith("https://"):
         return False
     try:
@@ -402,6 +435,10 @@ class SubscriptionStore:
                 if isinstance(e, dict) and isinstance(e.get("subscription"), dict)
                 and isinstance(e["subscription"].get("endpoint"), str)]
 
+    def sendable(self) -> list[dict]:
+        """Subscriptions on an accepted push service; the others stay stored but get nothing."""
+        return [s for s in self.list() if valid_push_endpoint(s["endpoint"])]
+
     def devices(self) -> list[dict]:
         """Roster for the admin screen: endpoint plus the user-agent and
         registration time that let an operator tell one device from another."""
@@ -413,6 +450,7 @@ class SubscriptionStore:
             if not isinstance(sub, dict) or not isinstance(sub.get("endpoint"), str):
                 continue
             out.append({"endpoint": sub["endpoint"],
+                        "allowed": valid_push_endpoint(sub["endpoint"]),
                         "ua": str(entry.get("ua") or "")[:200],
                         "created": entry.get("created")})
         return sorted(out, key=lambda d: d.get("created") or 0)
@@ -426,7 +464,9 @@ class SubscriptionStore:
         with self._lock:
             data = self._read()
             endpoint = sub["endpoint"]
-            if endpoint not in data and len(data) >= MAX_SUBSCRIPTIONS:
+            used = sum(1 for e in data.values()
+                       if isinstance(e, dict) and valid_subscription(e.get("subscription")))
+            if endpoint not in data and used >= MAX_SUBSCRIPTIONS:
                 return False
             existing = data.get(endpoint)
             prior = (existing.get("created")
@@ -475,7 +515,7 @@ def _push_session(endpoint: str):
     import requests
     from requests.adapters import HTTPAdapter
 
-    if not valid_push_endpoint(endpoint):
+    if not valid_public_endpoint(endpoint):
         raise PushEndpointRefused("invalid push endpoint")
     host = _endpoint_host(endpoint)
     addr = _resolve_public_addr(host)
@@ -593,12 +633,18 @@ _data_dir: Optional[Path] = None
 _store: Optional[SubscriptionStore] = None
 
 
+def _not_allowed(endpoint: str) -> str:
+    """Operator-facing reason a push service was refused, and how to allow it."""
+    return (f"push service {_endpoint_host(endpoint)} is not allowed; an admin can add it under "
+            "Settings › Companion (PWA) › Extra push hosts")
+
+
 def subscription_count() -> int:
-    """Stored push subscriptions; 0 before register_routes wires the store."""
+    """Phones that can be notified; 0 before register_routes wires the store."""
     if _store is None:
         return 0
     try:
-        return _store.count()
+        return len(_store.sendable())
     except Exception as e:
         log.debug("push subscription count failed: %s", e)
         return 0
@@ -629,7 +675,7 @@ def _manifest() -> dict:
 def register_routes(app, ctx, static_dir: Path) -> None:
     """Mount /companion, /manifest.webmanifest, /sw.js and
     /api/companion/push/* on the manager app."""
-    global _data_dir, _store
+    global _data_dir, _store, _extra_push_hosts
     from flask import Response, jsonify, request as flask_request
 
     import auth  # sibling
@@ -641,6 +687,14 @@ def register_routes(app, ctx, static_dir: Path) -> None:
     static_dir = Path(static_dir)
     _data_dir = Path(ctx.data_dir)
     _store = SubscriptionStore(_data_dir / _SUBS_FILE)
+    _extra_push_hosts = _push_hosts(ctx.settings)
+    cfg = getattr(getattr(ctx.settings, "manager", None), "companion", None)
+    if (err := push_hosts_error(getattr(cfg, "push_hosts", None))):
+        log.warning("companion: [manager.companion].push_hosts: %s", err)
+    unlisted = sorted({_endpoint_host(d["endpoint"]) for d in _store.devices() if not d["allowed"]})
+    if unlisted:
+        log.warning("companion: saved phones get no notifications, push service not allowed: %s "
+                    "(add it to [manager.companion].push_hosts)", ", ".join(unlisted))
     version = ctx.version
 
     def _stamped(name: str, mimetype: str) -> "Response":
@@ -717,17 +771,21 @@ def register_routes(app, ctx, static_dir: Path) -> None:
     def companion_push_subs():
         # Endpoint prefixes identify other people's devices, so only admins
         # see the roster; everyone else gets the count they need for the UI.
-        subs = _store.list()
+        devices = _store.devices()
+        count = sum(1 for d in devices if d["allowed"])
         if ctx.require_admin() is not None:
-            return jsonify({"ok": True, "count": len(subs)})
+            return jsonify({"ok": True, "count": count})
         # Admins also get the roster they need to identify and retire a device.
-        return jsonify({"ok": True, "count": len(subs),
-                        "endpoints": [s["endpoint"][:48] for s in subs],
-                        "devices": _store.devices()})
+        return jsonify({"ok": True, "count": count,
+                        "endpoints": [d["endpoint"][:48] for d in devices],
+                        "devices": devices})
 
     @app.route("/api/companion/push/subscribe", methods=["POST"])
     def companion_push_subscribe():
         sub = flask_request.get_json(silent=True)
+        endpoint = sub.get("endpoint") if isinstance(sub, dict) else None
+        if valid_public_endpoint(endpoint) and not valid_push_endpoint(endpoint):
+            return jsonify({"ok": False, "error": _not_allowed(endpoint)}), 400
         if not valid_subscription(sub):
             return jsonify({"ok": False, "error": "invalid subscription"}), 400
         host = _endpoint_host(sub["endpoint"])
@@ -757,7 +815,7 @@ def register_routes(app, ctx, static_dir: Path) -> None:
 
     @app.route("/api/companion/push/test", methods=["POST"])
     def companion_push_test():
-        subs = _store.list()
+        subs = _store.sendable()
         body = flask_request.get_json(silent=True)
         # An explicit endpoint tests just that device, so one stale
         # subscription can't report failure for a push that arrived.
@@ -768,6 +826,8 @@ def register_routes(app, ctx, static_dir: Path) -> None:
             return jsonify({"ok": False,
                             "error": "send the calling device's endpoint"}), 403
         if target:
+            if _store.has(target) and not valid_push_endpoint(target):
+                return jsonify({"ok": False, "error": _not_allowed(target)}), 400
             subs = [s for s in subs if s.get("endpoint") == target]
             if not subs:
                 return jsonify({"ok": False,
@@ -813,7 +873,7 @@ def register_routes(app, ctx, static_dir: Path) -> None:
         body = flask_request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify({"ok": False, "error": "json object required"}), 400
-        subs = _store.list()
+        subs = _store.sendable()
         if not subs:
             return jsonify({"ok": True, "sent": 0, "failed": 0, "pruned": 0,
                             "subscriptions": 0})

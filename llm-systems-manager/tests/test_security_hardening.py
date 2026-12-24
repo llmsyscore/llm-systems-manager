@@ -289,6 +289,7 @@ class TestForcedPasswordChange:
                 sess["auth_ok"] = True
                 sess["user"] = auth.DEFAULT_AUTH_USER
                 sess["role"] = "admin"
+                sess["pw_at"] = auth.password_stamp(users.STORE.get(auth.DEFAULT_AUTH_USER))
             assert c.get("/api/me").status_code == 403
 
     def test_renamed_admin_on_default_password_is_walled(self, users):
@@ -361,6 +362,7 @@ class TestNoBuiltInPassword:
                 sess["auth_ok"] = True
                 sess["user"] = auth.DEFAULT_AUTH_USER
                 sess["role"] = "admin"
+                sess["pw_at"] = auth.password_stamp(users.STORE.get(auth.DEFAULT_AUTH_USER))
             users.STORE.retire(auth.uses_retired_password)
             assert c.get("/api/me").status_code == 401
 
