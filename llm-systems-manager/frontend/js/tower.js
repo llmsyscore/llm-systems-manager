@@ -486,7 +486,7 @@
       return `<div class="${cls}" data-ins="${id}">${top}<p class="sum">${TW.esc(v.summary)}</p><div class="acts"><span class="run">Running ${TW.esc(v.title)}…</span></div></div>`;
     }
     const apply = v.applyLabel ? `<button type="button" class="mcbtn mcbtn-pri mcbtn-sm" data-ins-apply="${id}">${TW.esc(v.applyLabel)}</button>` : '';
-    const notes = (v.failed ? `<div class="fail">Failed: ${TW.esc(v.failed)}</div>` : '') + (v.adminOnly ? '<div class="fail">Admin only</div>' : '');
+    const notes = (v.failed ? `<div class="fail">Failed: ${TW.esc(v.failed)}</div>` : '') + (v.held ? `<div class="fail">${TW.esc(v.held)}</div>` : '') + (v.adminOnly ? '<div class="fail">Admin only</div>' : '');
     return `<div class="${cls}" data-ins="${id}">${top}<p class="sum">${TW.esc(v.summary)}</p>${snap}${notes}<div class="acts">${apply}${dismiss}${alertLink}${chat}${det}</div>${detb}</div>`;
   }
   // The metric graph captured when the insight was made: series path plus a dashed threshold line (#980).

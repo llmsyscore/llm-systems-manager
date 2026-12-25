@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
@@ -95,6 +96,7 @@ class Queue:
     """Registers the kind and answers the start routes' held / submit / snapshot questions."""
     def __init__(self, service: jobs.Service, deps: Deps):
         self.s, self.d = service, deps
+        self._submit_lock = threading.Lock()
         service.register(jobs.Kind(
             KIND, TITLE, run=self.run, validate=self._validate, label=self._label,
             exclusive=lambda spec: [f"perf:{spec.get('agent_id', '')}"],
@@ -323,20 +325,22 @@ class Queue:
     def submit(self, *, provider: str, agent: dict, tool: str, path: str, cancel: str, body: dict,
                user: str, role: str, pre: Optional[str] = None) -> dict:
         aid = agent["agent_id"]
-        queued = self._queued_or_full(aid)
         spec = {"provider": provider, "agent_id": aid, "tool": tool, "path": path, "cancel": cancel,
                 "body": body, "model_id": model_of(body)}
         if pre:
             spec["pre"] = pre
-        row = self.s.submit(KIND, spec, user=user or "", role=role or "", source="ui")
+        with self._submit_lock:
+            queued = self._queued_or_full(aid)
+            row = self.s.submit(KIND, spec, user=user or "", role=role or "", source="ui")
         return {"job_id": row["id"], "position": len(queued) + 1, "wait_for": self.wait_for(aid)}
 
     def submit_card(self, *, provider: str, agent: dict, req: dict, user: str, role: str) -> dict:
         """Queues a Report Card run (#1136); same answer shape as submit()."""
         aid = agent["agent_id"]
-        queued = self._queued_or_full(aid)
         spec = {"provider": provider, "agent_id": aid, "req": req}
-        row = self.s.submit(CARD_KIND, spec, user=user or "", role=role or "", source="ui")
+        with self._submit_lock:
+            queued = self._queued_or_full(aid)
+            row = self.s.submit(CARD_KIND, spec, user=user or "", role=role or "", source="ui")
         return {"job_id": row["id"], "position": len(queued) + 1, "wait_for": self.wait_for(aid)}
 
     def snapshot(self) -> dict:

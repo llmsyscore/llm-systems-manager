@@ -420,7 +420,7 @@
       if (v.applied) return `<div class="${cls}" data-ins="${id}">${top}<div class="acts"><span class="ok">✓ ${esc(v.title)}${v.appliedBy ? ` · ${esc(v.appliedBy)}` : ''}</span>${det}${dismiss}</div>${open ? snapshotHtml(v.snapshot) : ''}${detb}</div>`;
       if (v.running) return `<div class="${cls}" data-ins="${id}">${top}<p class="sum">${esc(v.summary)}</p><div class="acts"><span class="run">Running ${esc(v.title)}…</span></div></div>`;
       const apply = v.applyLabel ? `<button type="button" class="btn sm primary" data-ins-apply="${id}">${esc(v.applyLabel)}</button>` : '';
-      const notes = (v.failed ? `<div class="fail">Failed: ${esc(v.failed)}</div>` : '') + (v.adminOnly ? '<div class="fail">Admin only</div>' : '');
+      const notes = (v.failed ? `<div class="fail">Failed: ${esc(v.failed)}</div>` : '') + (v.held ? `<div class="fail">${esc(v.held)}</div>` : '') + (v.adminOnly ? '<div class="fail">Admin only</div>' : '');
       return `<div class="${cls}" data-ins="${id}">${top}<p class="sum">${esc(v.summary)}</p>${snapshotHtml(v.snapshot)}${notes}<div class="acts">${apply}${dismiss}${alert}${det}</div>${detb}</div>`;
     }
     function insListHtml() {

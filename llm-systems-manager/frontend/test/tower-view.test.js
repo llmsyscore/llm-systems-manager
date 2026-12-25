@@ -234,6 +234,8 @@ describe('insights', () => {
   test('apply needs the tier: safe at operate, unsafe only for admins at admin', () => {
     expect(TW.insightView(base, { capabilities: 'read' }, 1600).applyLabel).toBeNull();
     const v = TW.insightView(base, { capabilities: 'operate' }, 1600);
+    const onHold = TW.insightView({ ...base, result: { ok: false, held: true, message: 'on hold' } }, { capabilities: 'operate' }, 1600);
+    expect([onHold.held, onHold.failed, onHold.applyLabel]).toEqual(['on hold', null, v.applyLabel]);
     expect(v.applyLabel).toBe('Wake llama-server'); expect(v.title).toBe('Wake llama-server'); expect(v.age).toBe('10 min'); expect(v.cls).toBe(''); expect(v.open).toBe(true);
     expect(v.checks).toHaveLength(1); expect(v.action).toBe('Wake it'); expect(v.alertId).toBe('a1'); expect(v.running).toBe(false);
     const unsafe = { ...base, playbook_safe: false, playbook_id: 'restart_llama', playbook_title: 'Restart llama-server', severity: 'critical' };

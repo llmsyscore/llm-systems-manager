@@ -412,6 +412,8 @@ class Forecast:
         self._progress = {"started": started, "total": len(todo), "done": 0, "stage": "checks", "check": None}
         mode, found, reported = "code", 0, 0
         seen: "dict[str, set]" = {}
+        partial: "set[str]" = set()
+        failed_reads = getattr(data, "failed_reads", None) or (lambda: 0)
         touched: "list[dict]" = []
         for c in self._checks:
             if cancelled() or not bool(getattr(self._cfg(), "enabled", True)):
@@ -421,9 +423,19 @@ class Forecast:
                 states[c.id]["state"] = "off"
                 continue
             self._step(stage="checks", check=c.title, done=sum(1 for i in todo if states[i]["state"] != "pending"))
+            misses = failed_reads()
             try:
                 rows = [f.to_row() for f in (c.detect(data) or [])]
+                missed = failed_reads() - misses
+                if missed:
+                    partial.add(c.id)
+                    log.warning("forecast check %s: %d history reads failed; its open findings stay", c.id, missed)
             except forecast_checks.Collecting as e:
+                missed = failed_reads() - misses
+                if missed:
+                    log.warning("forecast check %s could not run: %d history reads failed", c.id, missed)
+                    states[c.id]["state"] = "failed"
+                    continue
                 states[c.id].update(state="collecting", have_days=e.have_days, min_days=e.min_days)
                 continue
             except Exception as e:  # noqa: BLE001 — one check never stops the run
@@ -442,7 +454,7 @@ class Forecast:
                 merged = [(r, "code") for r in rows]
             elif any(str(v) != "code" for _r, v in merged):
                 mode = "tower"
-            states[c.id].update(state="ok", found=len(merged))
+            states[c.id].update(state="ok", found=len(merged), partial=c.id in partial)
             fingerprints = set()
             for row, verified in merged:
                 stored, was_reported = self.merge(row, verified, thread_id=thread_id,
@@ -456,7 +468,7 @@ class Forecast:
                         self._clear_digests(keep=stored["fingerprint"])
             seen[c.id] = fingerprints
         self._step(stage="closing", check=None, done=len(todo))
-        cleared = self._clear(states, seen)
+        cleared = self._clear(states, seen, partial)
         self._retry_closes()
         digest = None
         stopped = cancelled() or not bool(getattr(self._cfg(), "enabled", True))
@@ -593,7 +605,7 @@ class Forecast:
         state = state or {}
         return {"id": check.id, "title": check.title, "state": state.get("state") or "pending",
                 "have_days": state.get("have_days"), "min_days": state.get("min_days", float(check.min_days)),
-                "found": int(state.get("found") or 0)}
+                "found": int(state.get("found") or 0), "partial": bool(state.get("partial"))}
 
     def _finding_view(self, row: dict) -> dict:
         """One finding as the API exposes it; fingerprint, clean_runs, last_reported and alert_id stay internal."""
@@ -609,12 +621,13 @@ class Forecast:
         return forecast_checks.TITLES.get(str(check_id), str(check_id))
 
     # ── clearing and alerts ──
-    def _clear(self, states: dict, seen: dict) -> int:
-        """Counts a clean run for every open finding whose check ran ok without it; clears it at CLEAN_RUNS."""
+    def _clear(self, states: dict, seen: dict, partial: "set[str]" = frozenset()) -> int:
+        """Counts a clean run for every open finding whose check ran ok without it; clears it at CLEAN_RUNS.
+        A check in `partial` had a failed read, so it counts for nothing."""
         now = self._now()
         cleared = 0
         for row in self._store.open():
-            if (states.get(row["check_id"]) or {}).get("state") != "ok":
+            if (states.get(row["check_id"]) or {}).get("state") != "ok" or row["check_id"] in partial:
                 continue
             if row["fingerprint"] in seen.get(row["check_id"], ()):
                 continue

@@ -1,7 +1,9 @@
 """#897: tool_run job kind — start on the agent, wait on tools/state, cancel, restart re-entry, start-or-queue."""
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+import threading
 import types
 
 import pytest
@@ -602,3 +604,46 @@ def test_card_and_tool_rows_share_the_queue_cap():
     with pytest.raises(tq.QueueFull):
         q.submit(provider="llama", agent=AGENTS[A1], tool="benchmark", path="/llama/bench/run",
                  cancel="/llama/bench/cancel", body={}, user="alice", role="operator")
+
+
+@pytest.mark.parametrize("card", [False, True])
+def test_two_submits_at_once_never_pass_the_cap(card):
+    q, svc, _ = _card_env(FakeCards(), max_queued=5)
+    # sqlite's shared in-memory connection is not safe across threads, so each store call is serialised.
+    store, guard = svc._store, threading.Lock()
+    for name in ("insert", "rows"):
+        def locked(*a, _fn=getattr(store, name), **k):
+            with guard:
+                return _fn(*a, **k)
+        setattr(store, name, locked)
+
+    def submit():
+        if card:
+            return q.submit_card(provider="llama", agent=AGENTS[A1], req=dict(REQ), user="alice", role="operator")
+        return q.submit(provider="llama", agent=AGENTS[A1], tool="benchmark", path="/llama/bench/run",
+                        cancel="/llama/bench/cancel", body={}, user="alice", role="operator")
+
+    for _ in range(4):
+        submit()
+    both, check, out = threading.Barrier(2), q._queued_or_full, []
+
+    def slow_check(aid):
+        rows = check(aid)
+        with contextlib.suppress(threading.BrokenBarrierError):
+            both.wait(0.3)
+        return rows
+
+    q._queued_or_full = slow_check
+
+    def click():
+        try:
+            out.append(submit()["position"])
+        except tq.QueueFull:
+            out.append("full")
+
+    clicks = [threading.Thread(target=click) for _ in range(2)]
+    for t in clicks:
+        t.start()
+    for t in clicks:
+        t.join(10)
+    assert sorted(out, key=str) == [5, "full"] and len(q.rows_for(A1)) == 5

@@ -409,6 +409,22 @@ def window_underfilled(rows: list, window: Optional[str] = None, now: Optional[f
     return bool(stamps) and min(stamps) > start
 
 
+def _time_key(ts: float, pattern: str, tz=None) -> "tuple[float, str]":
+    """(order, label) of a time group in local time (tz overrides).
+    An hour orders by its start; an hour that a clock change repeats also carries its zone name."""
+    import datetime as _dt
+
+    def local(t: float):
+        return _dt.datetime.fromtimestamp(t, tz=_dt.timezone.utc).astimezone(tz)
+    d = local(ts)
+    label = d.strftime(pattern)
+    if pattern != _TIME_GROUPS["hour"]:
+        return 0.0, label
+    if label in (local(ts - 3600).strftime(pattern), local(ts + 3600).strftime(pattern)):
+        label += f" {d.tzname()}"
+    return float(int(ts) - d.minute * 60 - d.second), label
+
+
 def incidents(rows: list) -> list:
     """Alerts folded by incident: the root (its own id) leads, members counted, newest incident first."""
     groups: "dict[str, list]" = {}
@@ -419,12 +435,13 @@ def incidents(rows: list) -> list:
         root = next((m for m in members if str(m.get("id")) == key), members[-1])
         stamps = [t for t in (parse_ts(m.get("triggered_at")) for m in members) if t]
         sev = max((str(m.get("severity") or "").lower() for m in members), key=lambda s: _SEV_RANK.get(s, 0))
-        out.append({"incident": key, "rule": root.get("rule"), "host": root.get("host"), "severity": sev,
-                    "status": "active" if any(str(m.get("status")) in _LIVE_STATUSES for m in members) else "closed",
-                    "members": len(members), "first": local_ts(min(stamps)) if stamps else None,
-                    "last": local_ts(max(stamps)) if stamps else None,
-                    "alerts": [{"id": m.get("id"), "rule": m.get("rule"), "host": m.get("host")} for m in members[:10]]})
-    return sorted(out, key=lambda i: str(i.get("last") or ""), reverse=True)
+        row = {"incident": key, "rule": root.get("rule"), "host": root.get("host"), "severity": sev,
+               "status": "active" if any(str(m.get("status")) in _LIVE_STATUSES for m in members) else "closed",
+               "members": len(members), "first": local_ts(min(stamps)) if stamps else None,
+               "last": local_ts(max(stamps)) if stamps else None,
+               "alerts": [{"id": m.get("id"), "rule": m.get("rule"), "host": m.get("host")} for m in members[:10]]}
+        out.append((max(stamps, default=0.0), row))
+    return [row for _, row in sorted(out, key=lambda t: t[0], reverse=True)]
 
 
 _SEV_RANK = {"info": 1, "warning": 2, "critical": 3}
@@ -447,20 +464,19 @@ def alarm_stats(rows: list, group_by: str = "rule", top: int = 10, label: str = 
     """Counts per group (with severity split) plus a text chart; time groups and first/last are local (tz overrides).
     `then_by` adds a second breakdown (top 5) inside every group."""
     import datetime as _dt
-    zone = tz or _dt.datetime.now().astimezone().tzinfo
 
     def fmt(ts: float, pattern: str) -> str:
-        return _dt.datetime.fromtimestamp(ts, tz=_dt.timezone.utc).astimezone(zone).strftime(pattern)
+        return _time_key(ts, pattern, tz)[1]
 
-    def key_of(r, dim):
+    def key_of(r, dim) -> "tuple[float, str]":
         if dim in _TIME_GROUPS:
             ts = parse_ts(r.get("triggered_at"))
-            return fmt(ts, _TIME_GROUPS[dim]) if ts else "unknown"
-        return str(r.get(dim) or "unknown")
+            return _time_key(ts, _TIME_GROUPS[dim], tz) if ts else (math.inf, "unknown")
+        return 0.0, str(r.get(dim) or "unknown")
 
     def key(r):
         return key_of(r, group_by)
-    groups: "dict[str, dict]" = {}
+    groups: "dict[tuple, dict]" = {}
     for r in rows:
         g = groups.setdefault(key(r), {"key": None, "count": 0, "critical": 0, "warning": 0, "info": 0})
         g["count"] += 1
@@ -471,21 +487,24 @@ def alarm_stats(rows: list, group_by: str = "rule", top: int = 10, label: str = 
             sub = g.setdefault("_sub", {})
             sub[key_of(r, then_by)] = sub.get(key_of(r, then_by), 0) + 1
     for k, g in groups.items():
-        g["key"] = k
+        g["key"] = k[1]
         sub = g.pop("_sub", None)
         if sub is not None:
-            g[f"by_{then_by}"] = [{"key": sk, "count": n} for sk, n in sorted(sub.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
+            g[f"by_{then_by}"] = [{"key": sk[1], "count": n} for sk, n in sorted(sub.items(), key=lambda kv: (-kv[1], kv[0]))[:5]]
     by_time = group_by in _TIME_GROUPS
-    ordered = sorted(groups.values(), key=(lambda g: g["key"]) if by_time else (lambda g: (-g["count"], g["key"])))
+    ordered = ([groups[k] for k in sorted(groups)] if by_time
+               else sorted(groups.values(), key=lambda g: (-g["count"], g["key"])))
     if by_time and group_by != "hour_of_day":
         ordered = ordered[-top:]
     else:
         ordered = ordered[:top] if not by_time else ordered
     stamps = [t for t in (parse_ts(r.get("triggered_at")) for r in rows) if t]
+    ends = (min(stamps), max(stamps)) if stamps else (time.time(),)
+    zones = dict.fromkeys(_dt.datetime.fromtimestamp(t, tz=_dt.timezone.utc).astimezone(tz).tzname() or "local" for t in ends)
     return {"window": label, "group_by": group_by, "total": len(rows), "groups": len(groups),
             "first": fmt(min(stamps), "%Y-%m-%d %H:%M") if stamps else None,
             "last": fmt(max(stamps), "%Y-%m-%d %H:%M") if stamps else None,
-            "timezone": _dt.datetime.now(zone).tzname() or "local",
+            "timezone": "/".join(zones),
             "by": ordered, "chart": text_bars([(g["key"], g["count"]) for g in ordered])}
 
 
@@ -746,11 +765,11 @@ def history_range(window, since=None, until=None, now: Optional[float] = None) -
 
 def history_buckets(vals: list, group_by: str) -> list:
     """(epoch, value) pairs grouped by local day or hour: min/avg/max and the sample count per bucket."""
-    fmt = "%Y-%m-%d" if group_by == "day" else "%Y-%m-%d %H:00"
+    fmt = _TIME_GROUPS["day" if group_by == "day" else "hour"]
     groups: dict = {}
     for ts, v in vals:
-        groups.setdefault(time.strftime(fmt, time.localtime(ts)), []).append(v)
-    return [{"period": k, "min": round(min(g), 2), "avg": round(sum(g) / len(g), 2), "max": round(max(g), 2), "samples": len(g)}
+        groups.setdefault(_time_key(ts, fmt), []).append(v)
+    return [{"period": k[1], "min": round(min(g), 2), "avg": round(sum(g) / len(g), 2), "max": round(max(g), 2), "samples": len(g)}
             for k, g in sorted(groups.items())]
 _SPARK = "▁▂▃▄▅▆▇█"
 
@@ -786,12 +805,11 @@ def energy_range(window: Optional[str], since=None, until=None, now: Optional[fl
 
 def energy_buckets(rows: list, group_by: str) -> "list[tuple[str, list, float]]":
     """Hourly ledger rows grouped by local day or hour: [(label, rows, bucket_seconds)] in time order."""
-    fmt, span = ("%Y-%m-%d", 86400.0) if group_by == "day" else ("%Y-%m-%d %H:00", 3600.0)
+    fmt, span = (_TIME_GROUPS["day"], 86400.0) if group_by == "day" else (_TIME_GROUPS["hour"], 3600.0)
     groups: dict = {}
     for r in rows:
-        key = time.strftime(fmt, time.localtime(float(r.get("hour_ts") or 0)))
-        groups.setdefault(key, []).append(r)
-    return [(k, groups[k], span) for k in sorted(groups)]
+        groups.setdefault(_time_key(float(r.get("hour_ts") or 0), fmt), []).append(r)
+    return [(k[1], groups[k], span) for k in sorted(groups)]
 
 
 def metric_unit(source: str, name: str) -> str:
@@ -1081,11 +1099,11 @@ def wait_check(deps: dict, what: str, a: dict) -> "tuple[Callable[[], Any], str]
         def check():
             row = deps["host"](host, "all") or {}
             states = row.get("provider_states") or {}
-            if str(states.get("llama.cpp") or states.get("llama") or "").lower() != "awake":
-                return None
+            awake = str(states.get("llama.cpp") or states.get("llama") or "").lower() == "awake"
             rows = deps["models"](host, None)
             rows = rows.get("models") if isinstance(rows, dict) else rows
-            hit = [r for r in rows or [] if r.get("loaded") and model.lower() in str(r.get("model") or "").lower()]
+            hit = [r for r in rows or [] if r.get("loaded") and model.lower() in str(r.get("model") or "").lower()
+                   and (awake or str(r.get("provider") or "llama") != "llama")]
             return hit[0] if hit else None
         return check, f"{model} on {host}"
     if what == "model_ready":
@@ -2178,6 +2196,13 @@ def prod_deps(ctx, *, db_path: str, tools_runs: Callable[[Optional[str], int], l
             return False
         return bool(agent) and str(agent.get("hostname") or "").lower() == str(host or "").lower()
 
+    def held(host):
+        """True while any agent on this host is on hold."""
+        import agent_registry
+        want = str(host or "").lower()
+        return any(agent_registry.hold_until(a) is not None for a in agent_registry_agents().values()
+                   if str(a.get("hostname") or "").lower() == want)
+
     def _jobs(status="live", kind=None, job_id=None, count=10):
         if jobs_service is None:
             return {"error": "jobs are not wired"}
@@ -2224,7 +2249,7 @@ def prod_deps(ctx, *, db_path: str, tools_runs: Callable[[Optional[str], int], l
         "log_tail": log_tail, "config_get": config_get, "agent_config": agent_config, "help": default_help, "audit": audit_rows,
         "load": load, "unload": unload, "wake": wake, "restart": restart, "ack": base["ack"], "close": base["close"],
         "resume": base.get("resume") or (lambda aid: (False, "resume is not wired")), "alarm_config": alarm_config, "probe": probe,
-        "pinned": pinned, "docs": docs_search,
+        "pinned": pinned, "held": held, "docs": docs_search,
         "run_result": lambda rid: next(iter(tools_runs(None, 1, {"run_id": rid}) or []), None) if rid else None,
         "card_result": card_result or (lambda jid: None),
         "forecast": forecast or (lambda: dict(_FORECAST_OFF)),

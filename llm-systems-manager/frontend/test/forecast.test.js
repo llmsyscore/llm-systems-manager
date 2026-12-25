@@ -257,6 +257,8 @@ describe('checkState', () => {
   it('ok shows the found count only when there is one', () => {
     expect(FC.checkState({ state: 'ok', found: 3 })).toEqual({ cls: 'ok', note: '3' });
     expect(FC.checkState({ state: 'ok', found: 0 })).toEqual({ cls: 'ok', note: '' });
+    expect(FC.checkState({ state: 'ok', found: 3, partial: true }).note).toBe('3 · some history not read');
+    expect(FC.checkState({ state: 'ok', found: 0, partial: true }).note).toBe('some history not read');
   });
   it('collecting reports progress towards the minimum window', () => {
     expect(FC.checkState({ state: 'collecting', have_days: 3.0, min_days: 7.0 }))

@@ -334,7 +334,8 @@
       appliedLine: applied ? '✓ ' + title : null,
       appliedBy: applied ? (/^tower via alarm /.test(r.applied_by || '') ? 'auto' : String(r.applied_by || '').replace(/^tower via /, '')) : '',
       auditActor: r.applied_by || '',
-      failed: !applied && res && res.ok === false ? String(res.message || 'failed') : null,
+      held: open && res && res.held ? String(res.message || 'Host on hold') : null,
+      failed: !applied && res && res.ok === false && !res.held ? String(res.message || 'failed') : null,
       snapshot: r.snapshot && Array.isArray(r.snapshot.points) ? r.snapshot : null,
     };
   }
