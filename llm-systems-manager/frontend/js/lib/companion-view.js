@@ -2,10 +2,11 @@
 // render-ready objects. Pure + defensive (missing fields degrade to '—' /
 // idle, never throw). Dual-mode (window.CView + CJS for vitest).
 (function (root, factory) {
-  const api = factory();
+  const en = (root && root.EN) || (typeof require === 'function' ? require('./energy') : null);
+  const api = factory(en);
   if (typeof root !== 'undefined') root.CView = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-})(typeof window !== 'undefined' ? window : globalThis, function () {
+})(typeof window !== 'undefined' ? window : globalThis, function (EN) {
 
   const num = (v) => (typeof v === 'number' && isFinite(v) ? v : null);
   const round = (v) => (num(v) == null ? null : Math.round(v));
@@ -165,7 +166,7 @@
     const llamaGen = num(lm.tokens_per_second) > 0 || num(lm.active_slots) > 0
       || num(lm.requests_processing) > 0;
     const lmsGen = num((lms.gateway_rates || {}).gen_tps) > 0
-      || lmsLoaded.some((p) => !/^idle$/i.test(String(p.status || '')));
+      || lmsLoaded.some((p) => EN.lmsBusy(p.status));
     const vllmGen = num(vllm.requests_running) > 0 || num(vllm.tokens_per_second) > 0;
 
     // Host load per provider. cpu_total is a float on the system block;

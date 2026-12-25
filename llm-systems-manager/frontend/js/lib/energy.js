@@ -273,7 +273,10 @@ function modelTable(models) {
   };
 }
 
-return { fmtUsd, fmtKwh, fmtTokens, fmtWatts, fmtPct, fmtMtokRate,
+// True when an LM Studio status means the model is handling requests; the markers of energy.LMS_BUSY_MARKERS.
+function lmsBusy(status) { return /PROMPT|STREAM|GENERAT|PREDICT|QUEUE/i.test(status || ''); }
+
+return { lmsBusy, fmtUsd, fmtKwh, fmtTokens, fmtWatts, fmtPct, fmtMtokRate,
          sourceLabel, savingsView, totalTiles, hostRows, modelRows,
          coverageNote, windowOptions, windowQuery, SOURCE_LABEL,
          pageTiles, savingsLine, stepHours, stepSeries, hostTable, modelTable };

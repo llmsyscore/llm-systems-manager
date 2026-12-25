@@ -27,7 +27,7 @@ function pick(v, from, to) {
   document.getElementById('en-to').value = to || '';
   window.document.getElementById('en-window').value = v;
   window.enOnControlChange();
-  const url = calls.find(u => u.startsWith('/api/energy/summary?') && u !== '/api/energy/summary?days=1');
+  const url = calls.find(u => u.startsWith('/api/energy/summary?'));
   return url ? new URLSearchParams(url.split('?')[1]) : null;
 }
 
@@ -39,6 +39,12 @@ describe('tz_offset_min gating (#575)', () => {
     const p = pick('today');
     expect(p.get('days')).toBe('1');
     expect(p.has('tz_offset_min')).toBe(true);
+  });
+  it('Today\'s split asks for the same day as the Today window', () => {
+    calls.length = 0;
+    window.initEnergyTab();
+    const split = calls.find(u => u.startsWith('/api/energy/summary?days=1'));
+    expect(new URLSearchParams(split.split('?')[1]).toString()).toBe(pick('today').toString());
   });
   it('ytd and complete custom carry the tz offset', () => {
     expect(pick('ytd').has('tz_offset_min')).toBe(true);

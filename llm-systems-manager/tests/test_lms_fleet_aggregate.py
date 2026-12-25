@@ -1,8 +1,13 @@
 """Overall agent rows carry loaded model names for LMS (#571)."""
 from __future__ import annotations
 
+import re
 import time
+from pathlib import Path
 
+import pytest
+
+import energy
 from providers.lms import _fleet_aggregate
 
 
@@ -71,3 +76,19 @@ def test_throughput_only_counts_online_agents(monkeypatch):
     })
     assert seen["ids"] == ["on"]
     assert out["throughput"]["total_tps"] == 1.0
+
+
+@pytest.mark.parametrize("status,busy", [("LOADING", 0), ("UNLOADING", 0), ("DOWNLOADING", 0), ("IDLE", 0),
+                                         ("PROCESSINGPROMPT", 1), ("GENERATING", 1), ("generating", 1)])
+def test_busy_matches_the_energy_rule(status, busy):
+    """#1540: only a model handling requests is busy, on the fleet card and in Energy alike."""
+    sample = {"server": {"on": True}, "ps": [{"model": "m", "status": status}]}
+    out = _fleet_aggregate({"a" * 32: _wrap(sample)})
+    assert (out["busy_agent_count"], out["busy_process_count_total"]) == (busy, busy)
+    assert energy.extract_busy(sample) is bool(busy)
+
+
+def test_the_dashboard_uses_the_same_markers():
+    src = (Path(__file__).resolve().parent.parent / "frontend/js/lib/energy.js").read_text(encoding="utf-8")
+    m = re.search(r"function lmsBusy\(status\) \{ return /([A-Z|]+)/i", src)
+    assert m and tuple(m.group(1).split("|")) == energy.LMS_BUSY_MARKERS

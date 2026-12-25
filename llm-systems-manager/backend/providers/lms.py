@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import time
 
+import energy  # type: ignore[import-not-found]  # sibling
 import gateway_usage  # type: ignore[import-not-found]  # sibling
 
 from . import ProviderSpec, gpu_rollup_add, int_or_none, new_gpu_rollup, register
@@ -33,8 +34,7 @@ def _fleet_aggregate(samples: dict[str, dict]) -> dict:
         active = [p for p in ps if str(p.get("status", "")).upper() != "STOPPED"]
         loaded_now = len(active)
         loaded_models = sorted(str(p["model"]) for p in active if p.get("model"))
-        busy_now = sum(1 for p in active
-                       if str(p.get("status", "")).upper() not in ("IDLE", ""))
+        busy_now = sum(1 for p in active if energy.lms_busy(p))
         if is_online:
             online += 1
             row_gpu = gpu_rollup_add(gpu_acc, s)

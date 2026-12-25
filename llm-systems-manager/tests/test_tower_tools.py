@@ -1120,6 +1120,11 @@ def test_prod_deps_energy_group_by_model_filters_by_host(monkeypatch, tmp_path):
     assert set(out["models"][0]) == set(tt._ENERGY_MODEL_KEYS) and out["models"][0]["hosts"] == ["box"]
     only = deps["energy"]("24h", {"group_by": "model", "host": "MAC"})
     assert [m["model"] for m in only["models"]] == ["m2"]
+    for gb in (None, "day"):
+        one = deps["energy"]("24h", {"group_by": gb, "host": "MAC"})
+        assert [h["hostname"] for h in one["hosts"]] == ["mac"] and one["totals"]["kwh"] == 0.1
+        gone = deps["energy"]("24h", {"group_by": gb, "host": "nas"})
+        assert gone["hosts"] == [] and gone["note"] == "no energy rows for nas in this range"
 
 
 def test_energy_range_windows_and_bounds():

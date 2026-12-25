@@ -305,11 +305,13 @@
   }
 
   // ---- Fetching ----
+  // Minutes east of UTC.
+  const tzMin = () => -new Date().getTimezoneOffset();
   function windowParams() {
     const v = val('en-window');
     const params = new URLSearchParams(EN.windowQuery(v, { start: val('en-from'), end: val('en-to') }));
     // Only local-anchored windows resolve against the caller's timezone.
-    if (TZ_WINDOWS.includes(v)) params.set('tz_offset_min', String(-new Date().getTimezoneOffset()));
+    if (TZ_WINDOWS.includes(v)) params.set('tz_offset_min', String(tzMin()));
     return params;
   }
   function summaryParams() {
@@ -375,7 +377,7 @@
       S.hourly = S.failed.hourly ? null : d;
     }));
     if (windowOnly === true) return Promise.all([summary, hourly]);
-    const today = getJson('/api/energy/summary?days=1').then(mine(d => {
+    const today = getJson('/api/energy/summary?days=1&tz_offset_min=' + tzMin()).then(mine(d => {
       S.ended.split = true;
       S.summary1 = d;
     }));
