@@ -99,6 +99,12 @@ describe('CView.glance', () => {
       { k: 'cpu', v: '—' }, { k: 'ram', v: '—' }]);
   });
 
+  it('LMS: a loading model is not generating (#1540)', () => {
+    const row = (status) => CView.glance({ lms: { ps: [{ model: 'phi4', status }] } }).providers[1].detail;
+    expect(row('LOADING')).toBe('idle · phi4');
+    expect(row('GENERATING')).toBe('generating · phi4');
+  });
+
   it('LMS: an IDLE ps row is loaded-not-generating, not absent', () => {
     // Regression: real `lms ps` reports loaded-but-not-generating as "IDLE".
     const g = CView.glance({ lms: { ps: [{ model: 'nvidia/nemotron-3-nano-4b', status: 'IDLE' }],

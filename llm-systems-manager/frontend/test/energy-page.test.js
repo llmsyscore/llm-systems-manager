@@ -87,7 +87,9 @@ function change(id, value) {
 }
 // HTML as the DOM serialises it, for comparing a built body with a panel's innerHTML.
 function dom(html) { const d = document.createElement('div'); d.innerHTML = html; return d.innerHTML; }
-const summaryCalls = (calls) => calls.filter(u => u.startsWith('/api/energy/summary?') && u !== '/api/energy/summary?days=1');
+// Today's split: the same local day as the Today window.
+const SPLIT_URL = '/api/energy/summary?days=1&tz_offset_min=' + (-new Date().getTimezoneOffset());
+const summaryCalls = (calls) => calls.filter(u => u.startsWith('/api/energy/summary?') && u !== SPLIT_URL);
 
 afterEach(() => { vi.restoreAllMocks(); });
 
@@ -106,7 +108,7 @@ describe('Energy page (#1432)', () => {
     expect($('en-root').getAttribute('data-kit-page')).toBe('energy');
     expect(summaryCalls(calls)).toHaveLength(1);
     expect(calls.filter(u => u.startsWith('/api/energy/hourly?'))).toHaveLength(1);
-    expect(calls).toContain('/api/energy/summary?days=1');
+    expect(calls).toContain(SPLIT_URL);
     for (const p of ['llama', 'lms', 'vllm']) expect(calls).toContain(`/api/fleet/${p}/aggregate`);
     const shown = $('en-root').textContent;
     for (const bad of ['NaN', 'undefined', 'Infinity']) expect(shown, bad).not.toContain(bad);
@@ -196,7 +198,7 @@ describe('Energy page (#1432)', () => {
     ticks[0][0]();
     await flush();
     expect(aggCalls()).toBe(2);
-    expect(calls.filter(u => u === '/api/energy/summary?days=1')).toHaveLength(1);
+    expect(calls.filter(u => u === SPLIT_URL)).toHaveLength(1);
   });
 
   test('Custom with one date shows the note and fetches nothing', async () => {
@@ -408,7 +410,7 @@ describe('Energy page (#1432)', () => {
     await enter();
     window.fetch = vi.fn(async (url) => {
       if (url.startsWith('/api/energy/hourly?')) return { ok: true, json: async () => hourly(48) };
-      if (url.startsWith('/api/energy/summary?') && url !== '/api/energy/summary?days=1') throw new Error('offline');
+      if (url.startsWith('/api/energy/summary?') && url !== SPLIT_URL) throw new Error('offline');
       return { ok: false, status: 500, json: async () => ({}) };
     });
     change('en-window', 'days:7');

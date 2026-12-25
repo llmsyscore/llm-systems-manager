@@ -285,6 +285,10 @@ describe('serverPanel', () => {
     expect(p.models[0]).toMatchObject({ status: 'Generating', tone: 'ok', sub: '4 GB' });
     expect(p.models[1]).toMatchObject({ status: 'Idle', tone: 'off' });
   });
+  it('a loading lms model keeps its label without the active tone (#1540)', () => {
+    const p = HP.serverPanel('lms', { ...LMS_MAC, ps: [{ ...LMS_MAC.ps[0], status: 'LOADING' }] }, null, true);
+    expect(p.models[0]).toMatchObject({ status: 'Loading', tone: 'off' });
+  });
   it('vllm builds from the vLLM metrics payload', () => {
     const p = HP.serverPanel('vllm', VLLM, null, true);
     expect(p.state).toMatchObject({ label: 'Server on', tone: 'ok' });

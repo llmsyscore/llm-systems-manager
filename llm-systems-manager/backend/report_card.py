@@ -1371,8 +1371,11 @@ def register_routes(app, ctx=None, db_path: "str | None" = None) -> None:
         raw_price = body.get("price_kwh")
         try:
             price = _price_kwh() if raw_price is None else float(raw_price)
-        except (TypeError, ValueError):
-            return jsonify({"ok": False, "error": "invalid price_kwh"}), 400
+        except (TypeError, ValueError, OverflowError):
+            price = math.nan
+        if not (math.isfinite(price) and price >= 0):
+            where = " in the config" if raw_price is None else ""
+            return jsonify({"ok": False, "error": f"invalid price_kwh{where}"}), 400
         # needs_confirm requires confirm_vllm; such runs are never eligible.
         needs_precheck = (mode == "standard"
                           and not body.get("confirm_vllm")

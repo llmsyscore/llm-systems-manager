@@ -4,10 +4,11 @@
   const ov = (root && root.OV) || (typeof require === 'function' ? require('./overall-view') : null);
   const hv = (root && root.HV) || (typeof require === 'function' ? require('./hosts-view') : null);
   const pk = (root && root.LMPeaks) || (typeof require === 'function' ? require('./peaks') : null);
-  const api = factory(ov, hv, pk);
+  const en = (root && root.EN) || (typeof require === 'function' ? require('./energy') : null);
+  const api = factory(ov, hv, pk, en);
   if (typeof root !== 'undefined') root.HP = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
-})(typeof window !== 'undefined' ? window : globalThis, function (OV, HV, LMPeaks) {
+})(typeof window !== 'undefined' ? window : globalThis, function (OV, HV, LMPeaks, EN) {
 
 const DASH = '—';
 const PAGES = {
@@ -344,7 +345,7 @@ function _llamaDetails(live, inf) {
 // The LM Studio row the old server card showed: busy first, then a passed active row, then any loaded one.
 function _lmsActive(d) {
   const ps = _arr(d.ps).filter(p => p && typeof p === 'object');
-  return ps.find(p => p.status && !['IDLE', 'STOPPED'].includes(p.status))
+  return ps.find(p => EN.lmsBusy(p.status))
     || (_has(d.active) ? d.active : null) || ps.find(p => p.status && p.status !== 'STOPPED') || null;
 }
 function _lmsDetails(d, inf) {
@@ -625,7 +626,7 @@ function _lmsModels(d) {
     return !shown.some(m => norm(m.id) === pn) && !String(p.identifier || p.model || '').toLowerCase().includes('embed');
   }).map(p => ({ name: p.model || p.identifier, status: p.status || 'IDLE', size: p.size || '' })));
   return rows.map(r => {
-    const st = String(r.status || 'IDLE').toUpperCase(), on = !['IDLE', 'STOPPED', ''].includes(st);
+    const st = String(r.status || 'IDLE').toUpperCase(), on = EN.lmsBusy(st);
     return { label: String(r.name || ''), title: String(r.name || ''), status: _cap(st), tone: on ? 'ok' : 'off', sub: r.size };
   });
 }

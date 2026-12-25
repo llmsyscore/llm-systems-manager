@@ -292,6 +292,19 @@ def test_price_zero_is_honored(client):
     assert card["result"]["usd_per_mtok"] == 0.0
 
 
+@pytest.mark.parametrize("price", ["NaN", "Infinity", "-Infinity", "-1", "1" + "0" * 400, '"x"'])
+def test_bad_price_is_refused(client, price):
+    body = ('{"agent": "%s", "provider": "llama", "mode": "standard", "model_key": "small", "price_kwh": %s}' % ("a" * 32, price))
+    r = client.post("/api/reportcard/run", data=body, content_type="application/json")
+    assert (r.status_code, r.get_json()["error"]) == (400, "invalid price_kwh")
+
+
+def test_bad_configured_price_names_the_config(client, monkeypatch):
+    monkeypatch.setattr(rc, "_price_kwh_fn", lambda: -1.0)
+    r = client.post("/api/reportcard/run", json={"agent": "a" * 32, "provider": "llama", "mode": "standard", "model_key": "small"})
+    assert (r.status_code, r.get_json()["error"]) == (400, "invalid price_kwh in the config")
+
+
 def test_needs_download_short_circuits_with_size_and_restart_warning(client, monkeypatch):
     src = rc.preset_source("small", "llama")
     monkeypatch.setattr(rc, "ensure_ready",

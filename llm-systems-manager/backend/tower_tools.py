@@ -1874,7 +1874,8 @@ def prod_deps(ctx, *, db_path: str, tools_runs: Callable[[Optional[str], int], l
         if factory is None:
             return {"window": label, "error": "energy accounting not started"}
         qs, qe = int(start // 3600) * 3600, int(math.ceil(end / 3600)) * 3600
-        rows = energy.query_rows(factory(), qs, qe)
+        gb = a.get("group_by")
+        rows = (energy.query_rows if gb in ENERGY_BUCKET_CAP else energy.query_totals)(factory(), qs, qe)
         host = str(a.get("host") or "").strip()
         if host:
             rows = [r for r in rows if str(r.get("hostname") or "").lower() == host.lower()]
@@ -1887,9 +1888,8 @@ def prod_deps(ctx, *, db_path: str, tools_runs: Callable[[Optional[str], int], l
             out["host"] = host
             if not rows:
                 out["note"] = f"no energy rows for {host} in this range"
-        gb = a.get("group_by")
         if gb == "model":
-            mrows = energy.query_model_rows(factory(), qs, qe)
+            mrows = energy.query_model_totals(factory(), qs, qe)
             if host:
                 mrows = [r for r in mrows if str(r.get("hostname") or "").lower() == host.lower()]
             out["models"] = [{k: m.get(k) for k in _ENERGY_MODEL_KEYS}

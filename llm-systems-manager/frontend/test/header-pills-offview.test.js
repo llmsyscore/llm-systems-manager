@@ -1,9 +1,11 @@
 // #806: off-view (Admin, Events) the LMS and vLLM header pills still refresh
 // on every 5th tick, updating only the pill.
 import { describe, test, expect, beforeEach, afterEach, vi } from 'vitest';
+import EN from '../js/lib/energy.js';
 import { srcFile, fnSrc, evalGlobal } from './helpers/harness.js';
 
 const lmsSrc = srcFile('js/lmstudio.js');
+window.EN = EN;
 const vllmSrc = srcFile('js/vllm.js');
 
 function load(src, names) {
@@ -46,6 +48,27 @@ describe('LMS header pill off-view', () => {
     expect(document.getElementById('lmsStateText').textContent).toBe('LMS · Idle · nvidia/nemotron-3-nano-4b');
     expect(document.getElementById('lmsStateBanner').className).toBe('state-banner state-sleeping');
     expect(window._lmsMetrics).toBeUndefined();
+  });
+
+  test.each([['LOADING', 'Idle'], ['UNLOADING', 'Idle'], ['DOWNLOADING', 'Idle'], ['PROCESSINGPROMPT', 'Active'],
+    ['generating', 'Active']])('status %s reads %s (#1540)', (status, word) => {
+    window._updateLmsHeaderPill({ agent_online: true, ps: [{ model: 'phi4', status }] });
+    expect(document.getElementById('lmsStateText').textContent).toBe(`LMS · ${word} · phi4`);
+  });
+
+  test('the pill shows the busy model when another is loading', () => {
+    window._updateLmsHeaderPill({ agent_online: true, ps: [{ model: 'gemma', status: 'LOADING' }, { model: 'phi4', status: 'GENERATING' }] });
+    expect(document.getElementById('lmsStateText').textContent).toBe('LMS · Active · phi4');
+  });
+
+  test('a model card is active only while handling requests', () => {
+    load(lmsSrc, ['_lmsPill']);
+    const pill = (s, loaded = true) => { const p = window._lmsPill(s, loaded); return [p.state, p.label]; };
+    expect(pill('LOADING')).toEqual(['idle', 'Loading']);
+    expect(pill('PROCESSINGPROMPT')).toEqual(['active', 'Processing']);
+    expect(pill('GENERATING')).toEqual(['active', 'Generating']);
+    expect(pill('IDLE')).toEqual(['idle', 'Loaded']);
+    expect(pill('', false)).toEqual(['unloaded', 'Unloaded']);
   });
 
   test('a hidden pill (no LMS agent) never fetches off-view', async () => {

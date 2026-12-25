@@ -520,7 +520,7 @@ def test_model_rows_persist_and_prune_with_host_rows():
     en.upsert_increments(conn, [dict(base, hour_ts=3600, models=[mrow]),
                                 dict(base, hour_ts=3600, models=[mrow]),
                                 dict(base, hour_ts=3600 * 400, models=[dict(mrow, model="m2")])])
-    rows = en.query_model_rows(conn, 0, 3600 * 401)
+    rows = en.query_model_totals(conn, 0, 3600 * 401)
     assert [(r["model"], r["tokens_gen"], r["energy_wh"], r["resident_s"]) for r in rows] == [("m1", 10, 2.0, 20.0), ("m2", 5, 1.0, 10.0)]
     assert en.prune(conn, 1, now=3600 * 401) == 1
-    assert [r["model"] for r in en.query_model_rows(conn, 0, 3600 * 401)] == ["m2"]
+    assert [r["model"] for r in en.query_model_totals(conn, 0, 3600 * 401)] == ["m2"]

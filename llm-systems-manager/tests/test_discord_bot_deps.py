@@ -221,3 +221,11 @@ def test_resume_alert_action_posts_to_the_ae(deps):
     assert ok is True and err is None
     ok, err = deps["resume"]("missing")
     assert ok is False and err == "alert not found"
+
+
+@pytest.mark.parametrize("raw,shown", [("phi4 (unloaded)", None), ("phi4 (sleeping)", "phi4"), ("phi4", "phi4")])
+def test_fleet_lists_only_a_loaded_llama_model(deps, raw, shown):
+    """#1536: an unloaded model is not listed; a sleeping one goes by its plain name."""
+    provider_state.STORE.put("llama", AID, {**LLAMA_SAMPLE, "llama": {**LLAMA_SAMPLE["llama"], "model": raw}})
+    box = next(h for h in deps["fleet"]() if h["hostname"] == "box")
+    assert (box["model"], box["models"]) == (shown, [shown] if shown else [])

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import calendar
 import logging
+import math
 import sys
 import threading as _threading
 import time as _time
@@ -66,6 +67,12 @@ def extract_power(sample: dict) -> "tuple[float | None, str | None]":
 LMS_BUSY_MARKERS = ("PROMPT", "STREAM", "GENERAT", "PREDICT", "QUEUE")
 
 
+def lms_busy(row) -> bool:
+    """True when an LM Studio ps row is handling requests."""
+    st = str((row.get("status") if isinstance(row, dict) else None) or "").upper()
+    return any(m in st for m in LMS_BUSY_MARKERS)
+
+
 def extract_busy(sample: dict) -> bool:
     """True when the sample shows inference activity on any provider block."""
     s = sample or {}
@@ -76,11 +83,7 @@ def extract_busy(sample: dict) -> bool:
             v = blk.get(g)
             if isinstance(v, (int, float)) and v > 0:
                 return True
-    for row in s.get("ps") or []:
-        st = (row.get("status") or "") if isinstance(row, dict) else ""
-        if any(m in st for m in LMS_BUSY_MARKERS):
-            return True
-    return False
+    return any(lms_busy(row) for row in s.get("ps") or [])
 
 
 def extract_counters(sample: dict) -> dict:
@@ -230,9 +233,6 @@ _UPSERT_SQL = """
         """
 
 
-_MODEL_COLS = ("hour_ts, agent_id, model, hostname, resident_s, observed_s, active_s, power_s, "
-               "energy_wh, active_energy_wh, tokens_gen, tokens_prompt")
-
 _MODEL_UPSERT_SQL = """
         INSERT INTO energy_model_hourly (hour_ts, agent_id, model, hostname,
             resident_s, observed_s, active_s, power_s, energy_wh, active_energy_wh,
@@ -290,12 +290,28 @@ def query_rows(conn, start_ts: int, end_ts: int) -> "list[dict]":
     return [dict(zip(cols, r)) for r in rows]
 
 
-def query_model_rows(conn, start_ts: int, end_ts: int) -> "list[dict]":
-    cols = [c.strip() for c in _MODEL_COLS.split(",")]
+_SUM_COLS = ("observed_s", "active_s", "power_s", "energy_wh", "active_energy_wh", "tokens_gen", "tokens_prompt")
+
+
+def _query_sums(conn, table: str, keys: tuple, sums: tuple, order: str, start_ts: int, end_ts: int) -> "list[dict]":
+    cols = ", ".join(keys) + ", " + ", ".join(f"SUM({c})" for c in sums)
     rows = conn.execute(
-        f"SELECT {_MODEL_COLS} FROM energy_model_hourly WHERE hour_ts >= ? AND hour_ts < ?"
-        " ORDER BY hour_ts ASC", (int(start_ts), int(end_ts))).fetchall()
-    return [dict(zip(cols, r)) for r in rows]
+        f"SELECT {cols} FROM {table} WHERE hour_ts >= ? AND hour_ts < ?"
+        f" GROUP BY {', '.join(keys)} ORDER BY {order}", (int(start_ts), int(end_ts))).fetchall()
+    return [dict(zip(keys + sums, r)) for r in rows]
+
+
+def query_totals(conn, start_ts: int, end_ts: int) -> "list[dict]":
+    """Host rows of the window summed for summarize(): first-seen host first, its latest name and power source last."""
+    return _query_sums(conn, "energy_hourly", ("agent_id", "hostname", "power_source"), _SUM_COLS,
+                       "MIN(MIN(hour_ts)) OVER (PARTITION BY agent_id), MIN(MIN(rowid)) OVER (PARTITION BY agent_id), MAX(hour_ts)",
+                       start_ts, end_ts)
+
+
+def query_model_totals(conn, start_ts: int, end_ts: int) -> "list[dict]":
+    """Model rows of the window summed for summarize_models(), first-seen host first."""
+    return _query_sums(conn, "energy_model_hourly", ("agent_id", "model", "hostname"), ("resident_s",) + _SUM_COLS,
+                       "MIN(hour_ts), MIN(rowid)", start_ts, end_ts)
 
 
 def first_ts(conn) -> "int | None":
@@ -599,7 +615,7 @@ def _derive(agg: dict, window_s: float, price_kwh: float,
 
 def summarize(rows: "list[dict]", window_s: float, price_kwh: float,
               cloud_in: float, cloud_out: float) -> dict:
-    """Fleet totals + per-host breakdown + savings from hourly rows."""
+    """Fleet totals + per-host breakdown + savings from hourly or summed rows."""
     per_agent: dict = {}
     total = _agg_zero()
     for row in rows:
@@ -650,7 +666,7 @@ def summarize(rows: "list[dict]", window_s: float, price_kwh: float,
 
 def summarize_models(rows: "list[dict]", window_s: float, price_kwh: float,
                      cloud_in: float, cloud_out: float) -> "list[dict]":
-    """Per-model rollup of energy_model_hourly rows (#991), largest energy first."""
+    """Per-model rollup of hourly or summed model rows (#991), largest energy first."""
     per_model: dict = {}
     hosts: dict = {}
     resident: dict = {}
@@ -745,14 +761,15 @@ def _retention_days(ctx) -> "float | None":
 
 
 def _float_arg(args, name: str, default: float) -> "float | None":
-    """Query override; None signals a parse error."""
+    """Query override; None signals a parse error, a non-finite or a negative number."""
     raw = args.get(name)
     if raw is None or raw == "":
         return default
     try:
-        return float(raw)
+        v = float(raw)
     except (TypeError, ValueError):
         return None
+    return v if math.isfinite(v) and v >= 0 else None
 
 
 def _tz_offset_hours(args) -> "int | None":
@@ -870,9 +887,8 @@ def register_routes(app, ctx=None, db_path: "str | None" = None, primary_agent=N
         # hours of a month in progress.
         window_s = max(0.0, min(float(end), now) - start)
         conn = _conn_factory()
-        rows = query_rows(conn, start, end)
-        summary = summarize(rows, window_s, price, cloud_in, cloud_out)
-        summary["models"] = summarize_models(query_model_rows(conn, start, end),
+        summary = summarize(query_totals(conn, start, end), window_s, price, cloud_in, cloud_out)
+        summary["models"] = summarize_models(query_model_totals(conn, start, end),
                                              window_s, price, cloud_in, cloud_out)
         return jsonify({"ok": True,
                         "window": {"label": label, "start_ts": start,

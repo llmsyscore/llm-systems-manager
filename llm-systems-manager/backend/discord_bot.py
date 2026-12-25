@@ -525,12 +525,11 @@ def prod_deps(ctx) -> dict:
                 if watts is not None:
                     break
             _sample, last_seen = _freshest(buckets)
-            model = None
             models: list = []
             ll = _bucket_sample(buckets, "llama").get("llama") or {}
-            if ll.get("model"):
-                model = ll["model"]
-                models.append(ll["model"])
+            model = providers_mod.llama.clean_display_model(ll.get("model"))
+            if model:
+                models.append(model)
             for row in _bucket_sample(buckets, "lms").get("ps") or []:
                 if not isinstance(row, dict) or str(row.get("status") or "").upper() == "STOPPED":
                     continue

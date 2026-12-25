@@ -1395,8 +1395,7 @@ def _host_busy(provider: str, sample: dict) -> int:
         rr = (s.get("vllm") or {}).get("requests_running")
         return max(0, int(rr)) if isinstance(rr, (int, float)) else 0
     if provider == "lms":
-        return sum(1 for r in (s.get("ps") or [])
-                   if any(m in str(r.get("status") or "").upper() for m in energy.LMS_BUSY_MARKERS))
+        return sum(1 for r in (s.get("ps") or []) if energy.lms_busy(r))
     return 0
 
 
@@ -1460,7 +1459,7 @@ def _flow_energy(power_samples: list, now: float) -> dict:
         return out
     try:
         start, end = _today_bounds(now)
-        rows = energy.query_rows(factory(), start, end)
+        rows = energy.query_totals(factory(), start, end)
         summary = energy.summarize(rows, max(0.0, now - start),
                                    cfg["price_kwh"],
                                    cfg["cloud_price_in_per_mtok"],

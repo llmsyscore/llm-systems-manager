@@ -27,6 +27,14 @@ function _lmsMetricsViewActive() {
   return _activeTab === 'overall' || (_activeTab === 'llm' && !!_subTabState && _subTabState.llm === 'lmstudio');
 }
 
+// Model card pill for an uppercase ps status: active only while handling requests.
+function _lmsPill(status, loaded) {
+  if (!loaded) return { state: 'unloaded', label: 'Unloaded' };
+  if (['IDLE', 'STOPPED', ''].includes(status)) return { state: 'idle', label: 'Loaded' };
+  const label = status === 'PROCESSINGPROMPT' ? 'Processing' : status.charAt(0) + status.slice(1).toLowerCase();
+  return { state: EN.lmsBusy(status) ? 'active' : 'idle', label };
+}
+
 // Header LMS state pill from a /api/lmstudio/metrics payload.
 function _updateLmsHeaderPill(d) {
   const lmsBanner = document.getElementById('lmsStateBanner');
@@ -37,16 +45,16 @@ function _updateLmsHeaderPill(d) {
     lmsText.textContent  = 'LMS · offline';
     return;
   }
-  // Any loaded model (in ps) regardless of active/idle.
+  // The first busy model, else any loaded one.
   const ps = d.ps || [];
-  const loadedRow = ps.find(p => p.status && p.status !== 'STOPPED') || d.active || null;
+  const loadedRow = ps.find(p => EN.lmsBusy(p.status)) || ps.find(p => p.status && p.status !== 'STOPPED') || d.active || null;
   if (!loadedRow) {
     lmsBanner.className = 'state-banner state-sleeping';
     lmsText.textContent  = 'LMS · no model loaded';
     return;
   }
   const modelShort = (loadedRow.model || loadedRow.identifier || '').split('@')[0].split('_').slice(-2).join('_') || 'model';
-  const lmsStatus = ['IDLE', ''].includes((loadedRow.status || '').toUpperCase()) ? 'Idle' : 'Active';
+  const lmsStatus = EN.lmsBusy(loadedRow.status) ? 'Active' : 'Idle';
   lmsBanner.className = lmsStatus === 'Active' ? 'state-banner state-awake' : 'state-banner state-sleeping';
   lmsText.textContent  = `LMS · ${lmsStatus} · ${modelShort}`;
 }
@@ -202,7 +210,7 @@ function renderLMSModelCards(ps, models) {
   for (const e of allEntries) {
     const raw = ((e.psRow?.status) || '').toUpperCase();
     const loaded     = e.psRow != null;
-    const processing = loaded && !['IDLE', 'STOPPED', ''].includes(raw);
+    const processing = loaded && EN.lmsBusy(raw);
     statusLookup[e.modelId] = { value: processing ? 'loaded' : (loaded ? 'sleeping' : 'unloaded') };
   }
   const groups = _buildSortedGroups([...entryById.keys()], _currentLmsModelSort(), statusLookup, _authorOfLms);
@@ -211,14 +219,9 @@ function renderLMSModelCards(ps, models) {
     const { psRow } = entryById.get(modelId) || {};
     const rawStatus    = ((psRow?.status) || '').toUpperCase();
     const isLoaded     = psRow != null;
-    const isProcessing = isLoaded && !['IDLE', 'STOPPED', ''].includes(rawStatus);
     const busy         = MC.busyOf('lms', modelId);
 
-    let pill;
-    if      (busy)         pill = { state: 'busy',   label: busy };
-    else if (isProcessing) pill = { state: 'active', label: rawStatus === 'PROCESSINGPROMPT' ? 'Processing' : rawStatus.charAt(0) + rawStatus.slice(1).toLowerCase() };
-    else if (isLoaded)     pill = { state: 'idle',   label: 'Loaded' };
-    else                   pill = { state: 'unloaded', label: 'Unloaded' };
+    const pill = busy ? { state: 'busy', label: busy } : _lmsPill(rawStatus, isLoaded);
 
     const specs = psRow ? [
       psRow.size             && { k: 'Size',     v: psRow.size },

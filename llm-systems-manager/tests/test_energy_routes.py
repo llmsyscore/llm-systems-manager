@@ -1,6 +1,7 @@
 """#470: /api/energy route contract."""
 from __future__ import annotations
 
+import random
 import sqlite3
 import time
 
@@ -81,6 +82,9 @@ def test_summary_rejects_bad_inputs(client):
     assert c.get("/api/energy/summary?month=nope").status_code == 400
     assert c.get("/api/energy/summary?days=x").status_code == 400
     assert c.get("/api/energy/summary?price_kwh=abc").status_code == 400
+    for name in ("price_kwh", "cloud_in", "cloud_out"):
+        for bad in ("nan", "inf", "-1"):
+            assert c.get(f"/api/energy/summary?{name}={bad}").status_code == 400, (name, bad)
 
 
 def test_summary_empty_db(client):
@@ -373,3 +377,51 @@ def test_summary_model_residency_is_measured_over_the_window(client):
     body = c.get("/api/energy/summary?days=1").get_json()
     elapsed = body["window"]["elapsed_s"]
     assert body["models"][0]["resident_pct"] == pytest.approx(round(100.0 * 3600.0 / elapsed, 1), abs=0.2)
+
+
+def _model_rows(conn, start, end):
+    cur = conn.execute("SELECT * FROM energy_model_hourly WHERE hour_ts >= ? AND hour_ts < ? ORDER BY hour_ts, rowid", (start, end))
+    cols = [d[0] for d in cur.description]
+    return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+
+def _mixed_ledger(conn, hours):
+    """Renamed hosts, missing names and power sources, shared models, and three hosts without power:
+    2 leaves early, 0 joins late."""
+    rng = random.Random(1543)
+    incs = []
+    for h in range(hours):
+        for n in (4, 3, 2, 1, 0):
+            if rng.random() < 0.2 or (n == 2 and h > hours // 2) or (n == 0 and h < hours // 3):
+                continue
+            power = 0.0 if n in (0, 2, 3) else 3600.0
+            row = {"observed_s": 3600.0, "active_s": rng.uniform(0, 3600), "power_s": power,
+                   "energy_wh": rng.uniform(5, 200) if power else 0.0, "active_energy_wh": rng.uniform(0, 5) if power else 0.0,
+                   "tokens_gen": rng.randrange(10**6), "tokens_prompt": rng.randrange(10**6)}
+            name = rng.choice([None, f"old-{n}" if h < hours // 2 else f"new-{n}"])
+            incs.append({**row, "hour_ts": h * 3600, "agent_id": str(n) * 32, "hostname": name,
+                         "power_source": rng.choice([None, "gpu", "psu"]) if power else None,
+                         "models": [{**row, "model": m, "resident_s": 3600.0} for m in ("shared", f"own-{n}")]})
+    en.upsert_increments(conn, incs)
+
+
+def test_summed_rows_give_the_same_summary_as_hourly_rows(client):
+    _c, conn = client
+    _mixed_ledger(conn, 120)
+    start, end = 10 * 3600, 100 * 3600
+    args = (float(end - start), 0.15, 0.15, 0.60)
+    models = _model_rows(conn, start, end)
+    new, old = en.summarize(en.query_totals(conn, start, end), *args), en.summarize(en.query_rows(conn, start, end), *args)
+    # A mixed fleet has no single power source; the hosts carry their own.
+    assert {new["totals"].pop("power_source"), old["totals"].pop("power_source")} <= {"gpu", "psu"}
+    assert [h["agent_id"][0] for h in new["hosts"]][2:] == ["3", "2", "0"]
+    assert new == old
+    assert en.summarize_models(en.query_model_totals(conn, start, end), *args) == en.summarize_models(models, *args)
+
+
+def test_summed_rows_do_not_grow_with_the_window(client):
+    _c, conn = client
+    for h in range(300):
+        _seed(conn, h * 3600)
+    assert len(en.query_totals(conn, 0, 300 * 3600)) == 1
+    assert en.query_totals(conn, 0, 300 * 3600)[0]["tokens_gen"] == 300 * 1_000_000
