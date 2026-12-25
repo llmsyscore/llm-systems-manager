@@ -1396,6 +1396,7 @@ def test_real_readers_keep_findings_open_while_the_alarm_engine_fails(tmp_path):
     for _ in range(forecast.CLEAN_RUNS + 1):
         states = fx.f.run_once()["checks"]
     assert states["alarm_patterns"]["state"] == "failed" and states["memory_headroom"]["state"] == "failed"
-    assert {r["fingerprint"] for r in fx.store.open()} == before
+    after = {r["fingerprint"] for r in fx.store.open()}
+    assert after == before
     view = {c["id"]: c for c in fx.f.view()["checks"]}
     assert view["alarm_patterns"]["state"] == "failed" and view["alarm_patterns"]["partial"] is False
