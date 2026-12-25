@@ -5,10 +5,28 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 log = logging.getLogger("llm-systems-manager.db")
+
+# Held by the runtime audit.db writers (record, purge, autopilot).
+AUDIT_WRITE_LOCK = threading.Lock()
+AUDIT_LOCK_WAIT_S = 5.0
+
+
+@contextmanager
+def audit_write():
+    """One writer's turn on audit.db; raises OperationalError after AUDIT_LOCK_WAIT_S without a turn."""
+    if not AUDIT_WRITE_LOCK.acquire(timeout=AUDIT_LOCK_WAIT_S):
+        raise sqlite3.OperationalError("audit.db is busy: no turn to write")
+    try:
+        yield
+    finally:
+        AUDIT_WRITE_LOCK.release()
+
 
 LEGACY_NAME = "metrics.db"
 MANAGER_NAME = "manager.db"

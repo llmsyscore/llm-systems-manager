@@ -24,11 +24,11 @@ def client(monkeypatch, tmp_path):
 
 
 def _seed(conn, hour_ts, gen=1_000_000, prompt=0, wh=100.0, active_wh=60.0):
-    en.upsert_increment(conn, {
+    en.upsert_increments(conn, [{
         "hour_ts": hour_ts, "agent_id": A1, "hostname": "box",
         "observed_s": 3600.0, "active_s": 1200.0, "power_s": 3600.0,
         "energy_wh": wh, "active_energy_wh": active_wh,
-        "tokens_gen": gen, "tokens_prompt": prompt, "power_source": "psu"})
+        "tokens_gen": gen, "tokens_prompt": prompt, "power_source": "psu"}])
 
 
 def test_summary_defaults_to_current_month(client):
@@ -98,11 +98,11 @@ def test_hourly_rollup_across_agents(client):
     c, conn = client
     hour = int(time.time() // 3600) * 3600
     _seed(conn, hour)
-    en.upsert_increment(conn, {
+    en.upsert_increments(conn, [{
         "hour_ts": hour, "agent_id": "b" * 32, "hostname": "mac",
         "observed_s": 3600.0, "active_s": 0.0, "power_s": 0.0,
         "energy_wh": 0.0, "active_energy_wh": 0.0,
-        "tokens_gen": 0, "tokens_prompt": 0, "power_source": None})
+        "tokens_gen": 0, "tokens_prompt": 0, "power_source": None}])
     body = c.get("/api/energy/hourly?hours=2").get_json()
     assert body["ok"] is True
     assert len(body["rows"]) == 1
@@ -343,7 +343,7 @@ def test_host_peak_route_without_an_agent_is_a_400(client):
 def test_summary_carries_per_model_rows(client):
     c, conn = client
     hour = int(time.time() // 3600) * 3600
-    en.upsert_increment(conn, {
+    en.upsert_increments(conn, [{
         "hour_ts": hour, "agent_id": A1, "hostname": "box",
         "observed_s": 3600.0, "active_s": 1200.0, "power_s": 3600.0,
         "energy_wh": 100.0, "active_energy_wh": 60.0,
@@ -351,7 +351,7 @@ def test_summary_carries_per_model_rows(client):
         "models": [{"model": "m1", "resident_s": 3600.0, "observed_s": 2400.0, "active_s": 1200.0, "power_s": 2400.0,
                     "energy_wh": 70.0, "active_energy_wh": 60.0, "tokens_gen": 1000, "tokens_prompt": 0},
                    {"model": "m2", "resident_s": 3600.0, "observed_s": 1200.0, "active_s": 0.0, "power_s": 1200.0,
-                    "energy_wh": 30.0, "active_energy_wh": 0.0, "tokens_gen": 0, "tokens_prompt": 0}]})
+                    "energy_wh": 30.0, "active_energy_wh": 0.0, "tokens_gen": 0, "tokens_prompt": 0}]}])
     body = c.get("/api/energy/summary?days=1").get_json()
     assert [m["model"] for m in body["models"]] == ["m1", "m2"]
     assert body["models"][0]["hosts"] == ["box"] and body["models"][0]["energy_share_pct"] == 70.0
@@ -370,10 +370,10 @@ def test_summary_model_residency_is_measured_over_the_window(client):
     hour = int(now // 3600) * 3600
     mrow = {"model": "m1", "resident_s": 3600.0, "observed_s": 3600.0, "active_s": 0.0, "power_s": 3600.0,
             "energy_wh": 10.0, "active_energy_wh": 0.0, "tokens_gen": 0, "tokens_prompt": 0}
-    en.upsert_increment(conn, {
+    en.upsert_increments(conn, [{
         "hour_ts": hour - 3600, "agent_id": A1, "hostname": "box", "observed_s": 3600.0, "active_s": 0.0,
         "power_s": 3600.0, "energy_wh": 10.0, "active_energy_wh": 0.0, "tokens_gen": 0, "tokens_prompt": 0,
-        "power_source": "psu", "models": [mrow]})
+        "power_source": "psu", "models": [mrow]}])
     body = c.get("/api/energy/summary?days=1").get_json()
     elapsed = body["window"]["elapsed_s"]
     assert body["models"][0]["resident_pct"] == pytest.approx(round(100.0 * 3600.0 / elapsed, 1), abs=0.2)

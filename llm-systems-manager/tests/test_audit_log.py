@@ -722,3 +722,80 @@ def test_a_cross_origin_refusal_names_the_signed_in_user(monkeypatch):
     assert c.post("/api/agents/a1/approve", headers={"Origin": "http://other.example"}).status_code == 403
     row = conn.execute("SELECT actor, role, status FROM audit_log").fetchone()
     assert (row["actor"], row["role"], row["status"]) == ("ops", "admin", 403)
+
+
+def test_audit_writers_take_turns_under_non_stop_saves(monkeypatch, tmp_path):
+    """#1551: a writer that finds the file busy fails at once here, so any overlap drops an entry."""
+    import threading
+    import autopilot as ap
+    db = tmp_path / "audit.db"
+    seed = sqlite3.connect(str(db))
+    seed.execute("PRAGMA journal_mode=WAL")
+    seed.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, ts TEXT, actor TEXT, role TEXT, ip TEXT, auth TEXT,"
+                 " method TEXT, path TEXT, action TEXT, target TEXT, status INTEGER, outcome TEXT, detail TEXT, event TEXT)")
+    seed.commit()
+    tls = threading.local()
+
+    def audit_db():
+        if not hasattr(tls, "conn"):
+            tls.conn = sqlite3.connect(str(db), timeout=0)
+        return tls.conn
+
+    monkeypatch.setattr(manager_mod, "get_audit_db", audit_db)
+    monkeypatch.setattr(ap, "_AUDIT_DB_PATH", db)
+    failed = []
+
+    def save():
+        for _ in range(100):
+            try:
+                manager_mod._audit_record(("2026-12-25T00:00:00+00:00", "a", "admin", "", "session", "POST", "/x",
+                                           "model.alias.save", None, 200, "ok", None))
+            except sqlite3.OperationalError as e:
+                failed.append(str(e))
+        tls.conn.close()
+
+    def autopilot_save():
+        for _ in range(100):
+            ap._prod_audit("autopilot:load", "m1", "ok")
+
+    threads = [threading.Thread(target=save, daemon=True) for _ in range(4)] + [threading.Thread(target=autopilot_save, daemon=True)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert not any(t.is_alive() for t in threads)
+    count = seed.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0]
+    seed.close()
+    assert failed == [] and count == 500
+
+
+def test_audit_record_failure_leaves_no_open_write(monkeypatch):
+    conn = _mem_db()
+    conn.execute("CREATE TRIGGER no_prune BEFORE DELETE ON audit_log BEGIN SELECT RAISE(FAIL, 'nope'); END")
+    monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
+    monkeypatch.setattr(manager_mod, "_AUDIT_MAX_ROWS", 0)
+    monkeypatch.setattr(manager_mod, "_AUDIT_PRUNE_EVERY", 1)
+    with pytest.raises(sqlite3.Error):
+        manager_mod._audit_record(("2026-12-25T00:00:00+00:00", "a", "admin", "", "session", "POST", "/x",
+                                   "model.alias.save", None, 200, "ok", None))
+    assert conn.in_transaction is False
+    conn.execute("INSERT INTO audit_log (ts) VALUES ('2000-01-01T00:00:00+00:00')")
+    conn.commit()
+    monkeypatch.setitem(manager_mod._AUDIT_CFG, "retention_days", 1)
+    with pytest.raises(sqlite3.Error):
+        manager_mod._audit_purge()
+    assert conn.in_transaction is False and not manager_mod.manager_db.AUDIT_WRITE_LOCK.locked()
+
+
+def test_audit_writers_give_up_when_no_turn_comes(monkeypatch):
+    conn = _mem_db()
+    monkeypatch.setattr(manager_mod, "get_audit_db", lambda: conn)
+    monkeypatch.setitem(manager_mod._AUDIT_CFG, "retention_days", 1)
+    monkeypatch.setattr(manager_mod.manager_db, "AUDIT_LOCK_WAIT_S", 0.01)
+    with manager_mod.manager_db.AUDIT_WRITE_LOCK:
+        with pytest.raises(sqlite3.OperationalError):
+            manager_mod._audit_record(("2026-12-25T00:00:00+00:00", "a", "admin", "", "session", "POST", "/x",
+                                       "model.alias.save", None, 200, "ok", None))
+        with pytest.raises(sqlite3.OperationalError):
+            manager_mod._audit_purge()
+    assert conn.execute("SELECT COUNT(*) FROM audit_log").fetchone()[0] == 0

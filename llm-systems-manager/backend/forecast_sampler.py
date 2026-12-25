@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import logging
-import math
 import re
 import sys
 import threading
@@ -10,6 +9,8 @@ import time
 from typing import Callable, Optional
 
 from forecast_checks import slug
+from forecast_math import num as _num
+from forecast_wiring import GATEWAY_KEYS
 
 log = logging.getLogger("llm-systems-manager.forecast")
 
@@ -19,7 +20,6 @@ MAX_MODELS = 20
 GAUGES = ("db_manager_bytes", "db_audit_bytes", "db_energy_bytes", "db_wal_bytes",
           "backup_age_s", "backup_bytes", "agents_stale")
 COUNTERS = ("model_loads", "model_unloads", "model_wakes", "log_errors")
-GATEWAY_KEYS = ("requests", "errors", "timeouts", "failovers")
 AGENT_FIELDS = (("gap_s", "agent_heartbeat_gap_s"), ("skew_s", "agent_clock_skew_s"))
 MAX_SLUG = 80
 _GW_PREFIX = "gateway|"
@@ -32,15 +32,6 @@ def _unit(name: str) -> str:
     if name.endswith("_bytes"):
         return "bytes"
     return "s" if name.endswith("_s") else ""
-
-
-def _num(value) -> Optional[float]:
-    """Finite float reading, or None when it is missing, unparsable, NaN or infinite."""
-    try:
-        out = None if value is None else float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if out is None or math.isfinite(out) else None
 
 
 def _slug_part(model) -> str:

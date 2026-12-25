@@ -10,7 +10,7 @@ Adding a new provider = one new module here + one new module under
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 
@@ -29,7 +29,6 @@ class ProviderSpec:
     gateway_enabled: bool = False
     sub_tab_keys: tuple = ()
     aggregator: Optional[Callable[[dict[str, dict]], dict]] = None
-    card_labels: dict = field(default_factory=dict)
 
 
 PROVIDERS: dict[str, ProviderSpec] = {}

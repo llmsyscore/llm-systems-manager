@@ -20,6 +20,7 @@ import autopilot_planner as pl  # type: ignore[import-not-found]  # sibling
 import forecast_wiring  # type: ignore[import-not-found]  # sibling; #1031 counters
 import manager_db  # type: ignore[import-not-found]  # sibling
 import providers        # type: ignore[import-not-found]  # sibling
+import tower_tools      # type: ignore[import-not-found]  # sibling
 
 log = logging.getLogger("llm-systems-manager.autopilot")
 
@@ -389,15 +390,6 @@ def build_observed(deps: dict) -> dict:
             "speed": _speed_tables(deps.get("speed"), glob, agents_map)}
 
 
-def _iso_epoch(ts) -> "float | None":
-    if isinstance(ts, (int, float)):
-        return float(ts)
-    try:
-        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
-    except (TypeError, ValueError):
-        return None
-
-
 def _speed_tables(speed_dep, glob: dict, agents_map: dict) -> dict:
     """"llama:<model>" -> per-agent newest live-bench run (#907), for every
     managed llama entry; rows for agents not in the registry are dropped."""
@@ -421,7 +413,7 @@ def _speed_tables(speed_dep, glob: dict, agents_map: dict) -> dict:
             if aid not in agents_map:
                 continue
             per[aid] = {"gen_tps": r.get("gen_tps"), "latency_s": r.get("latency_s"),
-                        "wh_per_ktok": r.get("wh_per_ktok"), "ts": _iso_epoch(r.get("ts")),
+                        "wh_per_ktok": r.get("wh_per_ktok"), "ts": tower_tools.parse_ts(r.get("ts")),
                         "llama_build": str(r.get("llama_build") or ""), "run_id": r.get("run_id"),
                         "hostname": agents_map[aid].get("hostname") or str(aid)[:8]}
         out[key] = per
@@ -1305,22 +1297,23 @@ def _prod_audit(action_str: str, target: str, outcome: str, detail=None) -> None
     if not audit_enabled():
         return
     try:
-        conn = sqlite3.connect(str(_AUDIT_DB_PATH), timeout=5.0)
-        try:
-            conn.execute("PRAGMA busy_timeout=5000")
-            cur = conn.execute(
-                "INSERT INTO audit_log (ts, actor, role, ip, auth, method, path, action, target, status, outcome, detail, event)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                 "autopilot", "system", "-", "internal", "", "", action_str, target, None, outcome,
-                 json.dumps(detail, default=str) if detail else None, "autopilot.executor"))
-            if cur.lastrowid and cur.lastrowid % _AUDIT_PRUNE_EVERY == 0:
-                conn.execute(
-                    "DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?",
-                    (_AUDIT_MAX_ROWS,))
-            conn.commit()
-        finally:
-            conn.close()
+        with manager_db.audit_write():
+            conn = sqlite3.connect(str(_AUDIT_DB_PATH), timeout=5.0)
+            try:
+                conn.execute("PRAGMA busy_timeout=5000")
+                cur = conn.execute(
+                    "INSERT INTO audit_log (ts, actor, role, ip, auth, method, path, action, target, status, outcome, detail, event)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                     "autopilot", "system", "-", "internal", "", "", action_str, target, None, outcome,
+                     json.dumps(detail, default=str) if detail else None, "autopilot.executor"))
+                if cur.lastrowid and cur.lastrowid % _AUDIT_PRUNE_EVERY == 0:
+                    conn.execute(
+                        "DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?",
+                        (_AUDIT_MAX_ROWS,))
+                conn.commit()
+            finally:
+                conn.close()
     except Exception as e:
         log.debug("autopilot audit write failed: %s", e)
 

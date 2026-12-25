@@ -26,6 +26,15 @@ class Step:
     after: float
 
 
+def num(value) -> Optional[float]:
+    """Finite float reading, or None when it is missing, unparsable, NaN or infinite."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def clean(points) -> "list[tuple[float, float]]":
     out = []
     for p in points or []:
