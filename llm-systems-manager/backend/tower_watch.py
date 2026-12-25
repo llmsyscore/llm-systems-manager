@@ -40,18 +40,9 @@ def diag_budget_s(cfg) -> float:
     return float(max(DIAG_MIN_S, want)) if want > 0 else DIAG_BUDGET_S
 
 
-class _ReadOnly:
+class _ReadOnly(tower.ReadOnlyView):
     """cfg view for diagnosis runs: read tier, refuse off-topic, capped tool calls and first-token wait."""
-    capabilities = "read"
-    questions = False
-    timers = False
     off_topic = "refuse"
-
-    def __init__(self, cfg):
-        self._cfg = cfg
-
-    def __getattr__(self, name):
-        return getattr(self._cfg, name)
 
     @property
     def max_tool_calls(self) -> int:

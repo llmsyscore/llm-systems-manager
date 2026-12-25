@@ -331,6 +331,8 @@ def test_filter_alerts_by_status_window_host_and_rule():
     assert [r["id"] for r in tt.filter_alerts(rows, window="90d", host="MAC", now=now)] == ["a3"]
     assert [r["id"] for r in tt.filter_alerts(rows, rule="ram", now=now)] == ["a3"]
     assert tt.parse_ts("2026-09-12T12:00:00Z") == now and tt.parse_ts("junk") is None
+    assert all(tt.parse_ts(v) is None for v in (True, False, float("nan"), float("inf")))
+    assert tt.parse_ts("2026-09-12T12:00:00") == now
 
 
 def test_alarm_stats_groups_counts_and_draws_a_chart():

@@ -182,7 +182,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.25-1"
+__version__ = "v2026.12.25-2"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -4810,14 +4810,14 @@ def _audit_record(entry: tuple) -> None:
     if len(entry) == 12:
         entry = entry + (_audit_event_for(entry[7]),)
     conn = get_audit_db()
-    cur = conn.execute(
-        "INSERT INTO audit_log (ts, actor, role, ip, auth, method, path, action, target, status, outcome, detail, event)"
-        " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", entry)
-    if cur.lastrowid and cur.lastrowid % _AUDIT_PRUNE_EVERY == 0:
-        conn.execute(
-            "DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?",
-            (_AUDIT_MAX_ROWS,))
-    conn.commit()
+    with manager_db.audit_write(), conn:
+        cur = conn.execute(
+            "INSERT INTO audit_log (ts, actor, role, ip, auth, method, path, action, target, status, outcome, detail, event)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", entry)
+        if cur.lastrowid and cur.lastrowid % _AUDIT_PRUNE_EVERY == 0:
+            conn.execute(
+                "DELETE FROM audit_log WHERE id <= (SELECT MAX(id) FROM audit_log) - ?",
+                (_AUDIT_MAX_ROWS,))
 
 
 def _audit_flood(requests: int, refused: int, limit: int) -> None:
@@ -4897,8 +4897,8 @@ def _audit_purge(now=None) -> int:
         return 0
     cutoff = ((now or datetime.now(timezone.utc)) - timedelta(days=days)).isoformat(timespec="seconds")
     conn = get_audit_db()
-    cur = conn.execute("DELETE FROM audit_log WHERE ts < ?", (cutoff,))
-    conn.commit()
+    with manager_db.audit_write(), conn:
+        cur = conn.execute("DELETE FROM audit_log WHERE ts < ?", (cutoff,))
     removed = cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0
     _AUDIT_PURGE_STATE.update({"ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                                "removed": removed})

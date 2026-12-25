@@ -210,9 +210,9 @@ def test_upsert_accumulates_and_queries():
             "observed_s": 10.0, "active_s": 10.0, "power_s": 10.0,
             "energy_wh": 1.0, "active_energy_wh": 1.0,
             "tokens_gen": 5, "tokens_prompt": 2, "power_source": "psu"}
-    en.upsert_increment(conn, base)
-    en.upsert_increment(conn, dict(base, active_s=0.0, active_energy_wh=0.0,
-                                   power_source=None))
+    en.upsert_increments(conn, [base])
+    en.upsert_increments(conn, [dict(base, active_s=0.0, active_energy_wh=0.0,
+                                   power_source=None)])
     rows = en.query_rows(conn, 0, 7200)
     assert len(rows) == 1
     r = rows[0]
@@ -294,11 +294,11 @@ def test_prune_deletes_only_old_rows():
     old_hour = int((now - 60 * 86400) // 3600) * 3600
     new_hour = int(now // 3600) * 3600
     for hour in (old_hour, new_hour):
-        en.upsert_increment(conn, {
+        en.upsert_increments(conn, [{
             "hour_ts": hour, "agent_id": "a", "hostname": "box",
             "observed_s": 10.0, "active_s": 0.0, "power_s": 10.0,
             "energy_wh": 1.0, "active_energy_wh": 0.0,
-            "tokens_gen": 0, "tokens_prompt": 0, "power_source": "psu"})
+            "tokens_gen": 0, "tokens_prompt": 0, "power_source": "psu"}])
     assert en.prune(conn, 45, now=now) == 1
     left = conn.execute("SELECT hour_ts FROM energy_hourly").fetchall()
     assert [r[0] for r in left] == [new_hour]

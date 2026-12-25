@@ -338,12 +338,12 @@ def test_flow_energy_summarizes_todays_rows(admin, monkeypatch, tmp_path):
     conn = sqlite3.connect(str(tmp_path / "e.db"))
     energy.init_table(conn)
     hour = int(time.time() // 3600) * 3600
-    energy.upsert_increment(conn, {
+    energy.upsert_increments(conn, [{
         "hour_ts": hour, "agent_id": "a" * 32, "hostname": "h-a",
         "observed_s": 3600.0, "active_s": 1800.0, "power_s": 3600.0,
         "energy_wh": 200.0, "active_energy_wh": 120.0,
         "tokens_gen": 1_000_000, "tokens_prompt": 500_000,
-        "power_source": "gpu"})
+        "power_source": "gpu"}])
     monkeypatch.setattr(energy, "_conn_factory", lambda: conn)
     e = admin.get("/api/admin/gateway/flow").get_json()["energy"]
     assert e["kwh_today"] == 0.2

@@ -5,7 +5,6 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import math
 import re
 import time
 import unicodedata
@@ -16,6 +15,7 @@ import forecast_checks as fc
 import forecast_effort as fe
 import lms_native
 import tower
+from forecast_math import num as _num
 from tower_watch import _ReadOnly, _asleep
 
 log = logging.getLogger("llm-systems-manager.forecast")
@@ -114,14 +114,6 @@ class _Capped(_ReadOnly):
 def _live(cfg):
     """cfg may be the settings object itself or a callable returning the current one."""
     return cfg() if callable(cfg) else cfg
-
-
-def _num(v) -> Optional[float]:
-    try:
-        f = float(v)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 def _text(v) -> str:

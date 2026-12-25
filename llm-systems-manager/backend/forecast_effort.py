@@ -2,9 +2,10 @@
 Pure — no I/O, no model call; the caller passes the signals in."""
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 from typing import Any, Optional
+
+from forecast_math import num as _num
 
 TIERS = ("off", "light", "standard", "full")
 LABELS = {"off": "Off", "light": "Light", "standard": "Standard", "full": "Full"}
@@ -41,14 +42,6 @@ PROFILES = {
 # Every DIRECT call (digest, cause batches) forces thinking off and uses its own wall-clock cap by tier.
 DIRECT_THINKING = "off"
 DIRECT_TIMEOUT_S = {"light": 60, "standard": 90, "full": 90}
-
-
-def _num(value: Any) -> Optional[float]:
-    try:
-        f = float(value)
-    except (TypeError, ValueError):
-        return None
-    return f if math.isfinite(f) else None
 
 
 def _round(value: float) -> str:

@@ -301,8 +301,10 @@ _LIVE_STATUSES = ("active", "acknowledged")
 
 def parse_ts(v) -> Optional[float]:
     """ISO-8601 (with Z or offset, or naive = UTC) to epoch seconds; None when unparsable."""
+    if isinstance(v, bool):
+        return None
     if isinstance(v, (int, float)):
-        return float(v)
+        return float(v) if math.isfinite(v) else None
     if not isinstance(v, str) or not v.strip():
         return None
     import datetime as _dt

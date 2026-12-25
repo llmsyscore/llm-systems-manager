@@ -15,6 +15,8 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from forecast_checks import slug
+from forecast_math import num as _num
+from tower_tools import parse_ts as _epoch
 
 log = logging.getLogger("llm-systems-manager.forecast")
 
@@ -99,34 +101,8 @@ class ErrorCounter(logging.Handler):
 
 
 # ── helpers ───────────────────────────────────────────────────────────────
-def _epoch(value: Any) -> Optional[float]:
-    """ISO-8601 (Z, offset or naive UTC) or a number as epoch seconds; None when unparsable."""
-    if isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value) if math.isfinite(float(value)) else None
-    text = str(value or "").strip()
-    if not text:
-        return None
-    try:
-        d = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if d.tzinfo is None:
-        d = d.replace(tzinfo=timezone.utc)
-    return d.timestamp()
-
-
 def _iso(ts: float) -> str:
     return datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat(timespec="seconds")
-
-
-def _num(value: Any) -> Optional[float]:
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return None
-    return out if math.isfinite(out) else None
 
 
 class ReadFailed(Exception):

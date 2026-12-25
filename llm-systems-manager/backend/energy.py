@@ -125,10 +125,8 @@ def _llama_models(sample: dict) -> "list[str]":
                 and m.get("status") in ("loaded", "sleeping", "loading")]
     if llama.get("state") not in ("awake", "sleeping"):
         return []
-    raw = llama.get("model")
-    if not isinstance(raw, str) or raw.endswith(" (unloaded)"):
-        return []
-    m = raw.replace(" (sleeping)", "").strip()
+    from providers.llama import clean_display_model  # type: ignore[import-not-found]  # sibling
+    m = clean_display_model(llama.get("model"))
     return [m] if m else []
 
 
@@ -258,11 +256,6 @@ def _write_increment(conn, inc: dict) -> None:
         conn.execute(_MODEL_UPSERT_SQL, {
             "hour_ts": inc["hour_ts"], "agent_id": inc["agent_id"],
             "hostname": inc.get("hostname"), **m})
-
-
-def upsert_increment(conn, inc: dict) -> None:
-    _write_increment(conn, inc)
-    conn.commit()
 
 
 def upsert_increments(conn, incs: "list[dict]") -> None:
