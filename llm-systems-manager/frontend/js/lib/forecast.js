@@ -224,7 +224,8 @@ function checkState(c) {
   const st = String((c || {}).state || '').toLowerCase();
   if (st === 'ok') {
     const found = Number((c || {}).found || 0);
-    return { cls: 'ok', note: found > 0 ? String(found) : '' };
+    const notes = [found > 0 ? String(found) : '', (c || {}).partial ? 'some history not read' : ''];
+    return { cls: 'ok', note: notes.filter(Boolean).join(' · ') };
   }
   if (st === 'collecting') {
     return { cls: 'collect',

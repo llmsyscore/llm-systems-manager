@@ -257,11 +257,13 @@ def test_audit_expands_logical_actions_and_resolves_the_host_from_the_detail(dbs
     assert all(isinstance(r["ts"], float) for r in out)
 
 
-def test_sqlite_readers_survive_a_missing_table(dbs, tmp_path):
+def test_a_missing_table_raises_for_audit_and_reads_empty_elsewhere(dbs, tmp_path):
     empty = {k: tmp_path / f"empty-{k}.db" for k in ("manager", "audit", "energy")}
     r = _build(dbs, db_paths=empty)
     assert r["energy"](0, 1) == [] and r["bench_runs"]() == [] and r["report_cards"]() == []
-    assert r["audit"](("model.load",), 0, 1) == []
+    assert r["failed_reads"]() == 3
+    with pytest.raises(sqlite3.OperationalError):
+        r["audit"](("model.load",), 0, 1)
 
 
 def test_agents_reader_keeps_only_host_rows(dbs):
@@ -424,3 +426,33 @@ def test_db_bytes_sums_and_skips_missing(tmp_path):
 
 def test_tz_offset_is_a_number():
     assert isinstance(fw.tz_offset_s(time.time()), float)
+
+
+# ── failed reads ──
+def test_alerts_raise_on_an_error_answer_and_stay_empty_without_an_alarm_engine(dbs):
+    r = _build(dbs, ae_get=lambda p: _Resp(ok=False))
+    for _ in range(2):
+        with pytest.raises(fw.ReadFailed):
+            r["alerts"](0, 1)
+    assert _build(dbs)["alerts"](0, 1) == []
+
+
+@pytest.mark.parametrize("status,misses", [(400, 0), (404, 0), (422, 0), (401, 2), (500, 2), (503, 2)])
+def test_a_refused_name_is_empty_history_not_a_failed_read(dbs, status, misses):
+    resp = _Resp(ok=False)
+    resp.status_code = status
+    r = _build(dbs, ae_get=lambda p: resp)
+    assert r["series"]("system", "disk_mnt_backup(1)_percent", "box-a") == [] and r["names"]("processes", "box-a") == []
+    assert r["failed_reads"]() == misses
+
+
+def test_failed_history_reads_are_counted_and_an_empty_answer_is_not(dbs):
+    r = _build(dbs, ae_get=lambda p: _Resp(ok=False))
+    r["series"]("system", "ram_percent", "box-a")
+    r["names"]("forecast", "box-a")
+    r["names"]("forecast", "box-a")
+    assert r["failed_reads"]() == 3
+    for ae in (lambda p: None, lambda p: _Resp([])):
+        r = _build(dbs, ae_get=ae)
+        assert r["series"]("system", "ram_percent", "box-a") == [] and r["names"]("forecast", "box-a") == []
+        assert r["failed_reads"]() == 0

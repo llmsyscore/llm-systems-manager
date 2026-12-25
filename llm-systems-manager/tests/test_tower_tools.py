@@ -620,7 +620,7 @@ def test_alert_rows_carry_closed_and_acknowledged_times_in_local_time(monkeypatc
            "a2,RAM high,warning,closed,box,full,2026-09-12T12:00:00+00:00,,2026-09-12T13:00:00+00:00\n")
     deps = _ae_deps(monkeypatch, [row] * 1000, csv)
     hist = deps["alarm_history"]("90d", "rule", 10)
-    assert hist["total"] == 1 and hist["timezone"] == time.strftime("%Z") and hist["by"][0]["key"] == "RAM high"
+    assert hist["total"] == 1 and hist["timezone"] == "EDT" and hist["by"][0]["key"] == "RAM high"
 
 
 # ── #957: agent connect failures never show the agent URL ────────────
@@ -1899,3 +1899,59 @@ def test_fleet_hosts_reads_hosts_overview_once():
     assert tt.fleet_hosts({}) == []
     bad = {"hosts_overview": tt.Tool("hosts_overview", "", tt._obj({}), "read", "read", lambda a: {"error": "down"})}
     assert tt.fleet_hosts(bad) == []
+
+
+@pytest.mark.parametrize("states", [{"LM Studio": "running"}, {"LM Studio": "running", "llama.cpp": "sleeping"}])
+def test_model_loaded_on_lm_studio_does_not_need_an_awake_llama_server(states):
+    rows = [{"model": "phi4", "provider": "llama", "loaded": True}, {"model": "phi4", "provider": "lms", "loaded": True}]
+    deps = {"host": lambda name, section="all": {"provider_states": states}, "models": lambda host=None, provider=None: rows}
+    check, _ = tt.wait_check(deps, "model_loaded", {"host": "mac", "model": "phi4"})
+    assert check() == rows[1]
+    rows.pop()
+    assert check() is None
+
+
+@pytest.fixture()
+def berlin(monkeypatch):
+    with monkeypatch.context() as m:
+        m.setenv("TZ", "Europe/Berlin")
+        time.tzset()
+        yield 1792886400        # 2026-10-25T00:00Z = 02:00 summer time; 01:00Z = 02:00 winter time
+    time.tzset()
+
+
+def test_the_repeated_hour_of_a_clock_change_sorts_and_groups_by_time(berlin):
+    first, second = berlin + 1800, berlin + 4200          # 02:30 summer time, then 02:10 winter time
+    rows = [{"id": "old", "triggered_at": first}, {"id": "new", "triggered_at": second}, {"id": "none"}]
+    assert [i["incident"] for i in tt.incidents(rows)] == ["new", "old", "none"]
+    hours = tt.history_buckets([(second, 9), (first, 1), (berlin + 7200, 5)], "hour")
+    assert [(h["period"], h["max"]) for h in hours] == [
+        ("2026-10-25 02:00 CEST", 1), ("2026-10-25 02:00 CET", 9), ("2026-10-25 03:00", 5)]
+    energy = tt.energy_buckets([{"hour_ts": berlin + 3600}, {"hour_ts": berlin}], "hour")
+    assert [(k, rs[0]["hour_ts"]) for k, rs, _ in energy] == [
+        ("2026-10-25 02:00 CEST", berlin), ("2026-10-25 02:00 CET", berlin + 3600)]
+    st = tt.alarm_stats(rows, "hour")
+    assert [(g["key"], g["count"]) for g in st["by"]] == [
+        ("2026-10-25 02:00 CEST", 1), ("2026-10-25 02:00 CET", 1), ("unknown", 1)]
+
+
+def test_alarm_stats_use_the_clock_offset_of_each_alert(berlin):
+    rows = [{"triggered_at": "2026-07-01T10:00:00Z"}, {"triggered_at": "2026-12-01T10:00:00Z"}]
+    assert [g["key"] for g in tt.alarm_stats(rows, "hour_of_day")["by"]] == ["11:00", "12:00"]
+    st = tt.alarm_stats(rows, "day")
+    assert (st["first"], st["last"]) == ("2026-07-01 12:00", "2026-12-01 11:00") and st["timezone"] == "CEST/CET"
+
+
+def test_hour_buckets_follow_a_half_hour_zone():
+    india = timezone(timedelta(hours=5, minutes=30))
+    assert tt._time_key(1792886400, "%Y-%m-%d %H:00", india) == (1792886400 - 1800, "2026-10-25 05:00")
+    assert tt._time_key(1792886400 + 1700, "%Y-%m-%d %H:00", india)[0] == 1792886400 - 1800
+
+
+def test_held_dep_reads_the_hold_of_any_agent_on_the_host(monkeypatch):
+    import agent_registry
+    deps = _ae_deps(monkeypatch, [])
+    agents = {"a": {"hostname": "Box"}, "b": {"hostname": "box", "hold_until": time.time() + 600},
+              "c": {"hostname": "mac", "hold_until": time.time() - 1}}
+    monkeypatch.setattr(agent_registry, "load_agents", lambda: {"agents": agents})
+    assert deps["held"]("BOX") is True and deps["held"]("mac") is False and deps["held"]("other") is False

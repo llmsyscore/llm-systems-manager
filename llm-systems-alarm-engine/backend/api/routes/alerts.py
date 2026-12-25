@@ -144,9 +144,7 @@ async def export_alerts(
         alerts = await alert_repo.list_alerts(limit=10000, include_closed=True)
     except Exception:
         logger.exception("export: list_alerts failed")
-        # Return an empty CSV with headers rather than 500 — keeps the
-        # browser download UX intact when the data store is unhappy.
-        alerts = []
+        raise HTTPException(status_code=503, detail="alerts could not be read")
 
     buf = io.StringIO()
     writer = csv.writer(buf)

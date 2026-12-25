@@ -498,3 +498,44 @@ def test_asleep_insight_still_captures_the_snapshot():
     w.tick(); alerts.append({**ALERT, "id": "a2"}); w.tick()
     row = st.list_insights()[0]
     assert row["summary"] == tw._ASLEEP and row["snapshot"]["points"] == [[1, 1.0]]
+
+
+def test_auto_apply_leaves_a_held_host_alone_until_the_hold_ends():
+    hold = {"box": True}
+    alerts = []
+    w, st, calls = _watcher(alerts, [ANSWER, ANSWER, ANSWER], cfg=_cfg(playbooks_auto=True, capabilities="operate"))
+    w._deps["held"] = lambda host: hold[host]
+    w.tick()
+    alerts.append(ALERT)
+    assert w.tick() == 1 and calls == []
+    row = st.list_insights()[0]
+    assert row["status"] == "new" and row["playbook_id"] == "wake_llama"
+    assert row["result"]["held"] is True and row["result"]["message"] == "Not run automatically: the host was on hold."
+    hold["box"] = False
+    alerts.append({**ALERT, "id": "a2"})
+    assert w.tick() == 1 and calls == [("wake", "box")]
+
+    def unreadable(host):
+        raise OSError("agents.json")
+
+    w._deps["held"] = unreadable
+    alerts.append({**ALERT, "id": "a3"})
+    assert w.tick() == 1 and calls == [("wake", "box")]
+
+
+def test_the_hold_note_reaches_an_insight_that_was_already_seen():
+    alerts = []
+    w, st, calls = _watcher(alerts, [ANSWER], cfg=_cfg(playbooks_auto=True, capabilities="operate"))
+    w._deps["held"] = lambda host: bool(st.mark_insights_seen())
+    w.tick()
+    alerts.append(ALERT)
+    assert w.tick() == 1 and calls == []
+    row = st.list_insights()[0]
+    assert row["status"] == "seen" and row["result"]["held"] is True
+
+
+def test_a_hold_does_not_stop_an_acknowledge():
+    w, _, _ = _watcher([], [])
+    w._deps["held"] = lambda host: True
+    assert w._any_held([["ack_alert", {"alert_id": "a1"}]]) is False
+    assert w._any_held([["ack_alert", {"alert_id": "a1"}], ["wake_server", {"host": "box"}]]) is True

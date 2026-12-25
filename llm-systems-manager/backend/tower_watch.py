@@ -321,12 +321,29 @@ class Watcher:
                 and bool(getattr(live, "enabled", False)) and bool(getattr(live, "diagnose_alarms", False))):
             self._auto_apply(iid, pb, steps, aid, cfg)
 
+    def _any_held(self, steps: list) -> bool:
+        """True when a step's host is on hold, or its hold cannot be read."""
+        held = self._deps.get("held")
+        if held is None:
+            return False
+        try:
+            return any(held(str(a["host"])) for _t, a in steps if isinstance(a, dict) and a.get("host"))
+        except Exception as e:  # noqa: BLE001 — an unreadable hold never permits an automatic run
+            log.warning("tower watch hold check failed: %s", type(e).__name__)
+            return True
+
     def _auto_apply(self, iid: str, pb, steps: list, aid: str, cfg) -> None:
         if not permitted(steps, safe=pb.safe, registry=self._registry_factory(), cfg=cfg, role="operator"):
             log.debug("tower watch auto-apply skipped insight=%s reason=not_permitted", iid)
             return
         if current_steps(pb, aid, self._deps) != steps:
             log.debug("tower watch auto-apply skipped insight=%s reason=stale", iid)
+            return
+        if self._any_held(steps):
+            log.debug("tower watch auto-apply skipped insight=%s reason=host_on_hold", iid)
+            res = {"ok": False, "held": True, "message": "Not run automatically: the host was on hold.", "steps": []}
+            if not self._store.set_insight_status(iid, "new", result=res, allow=("new",)):
+                self._store.set_insight_status(iid, "seen", result=res, allow=("seen",))
             return
         if not self._store.claim_insight(iid):
             return

@@ -1335,3 +1335,67 @@ def test_causes_never_double_the_cause_over_two_runs():
     row = fx.store.find("disk_fill|rig|models")
     assert len(tw.caused) == 2 and row["verified"] == "tower+code"
     assert row["detail"].count(forecast_tower.CAUSE) == 1 and row["detail"] == "d Likely cause: heavy nightly model pulls"
+
+
+def test_a_check_with_a_failed_read_does_not_clear_its_findings():
+    failed, batches = [], [[obj(predicted_at=NOW + 10 * DAY)], [], [], [], [], []]
+
+    def detect(d):
+        if len(batches) in (3, 4, 5):
+            failed.append("series")
+        return batches.pop(0)
+
+    fx = Fx(checks=[ck(detect=detect)])
+    fx.f._data = lambda now, window_s: types.SimpleNamespace(failed_reads=lambda: len(failed))
+    seen = []
+    for _ in range(6):
+        fx.f.run_once()
+        row = fx.store.find("disk_fill|rig|models")
+        seen.append((row["status"], row["clean_runs"]))
+    assert seen == [("open", 0)] * 4 + [("open", 1), ("cleared", 2)]
+
+
+def test_real_readers_keep_findings_open_while_the_alarm_engine_fails(tmp_path):
+    from datetime import datetime, timezone
+
+    import forecast_wiring as fw
+
+    now, day = 1_700_000_000.0, 86400
+    climb = [{"timestamp": datetime.fromtimestamp(now - 10 * day + i * 3600, timezone.utc).isoformat(), "value": 50 + i * 0.15}
+             for i in range(240)]
+    down = {"box-a": False, "all": False}
+
+    def ae(path):
+        if down["all"] or (down["box-a"] and "hostname=box-a" in path):
+            return types.SimpleNamespace(ok=False, status_code=503)
+        body = climb if "/system/" in path else []
+        return types.SimpleNamespace(ok=True, status_code=200, text="", json=lambda: body)
+
+    paths = {k: tmp_path / f"{k}.db" for k in ("manager", "audit", "energy")}
+    conn = sqlite3.connect(str(paths["audit"]))
+    conn.execute("CREATE TABLE audit_log (id INTEGER PRIMARY KEY, ts TEXT, action TEXT, target TEXT, detail TEXT)")
+    conn.close()
+
+    def data(at, window_s):
+        readers = fw.build_readers(ae_get=ae, db_paths=paths, now=at, hosts=lambda: ["box-a", "box-b"], host_samples=dict,
+                                   agent_rows=list, host_of_agent=str, catalog=list, latest_agent_version=str,
+                                   price_kwh=float, findings=list)
+        return forecast_checks.CheckData(now=at, window_s=window_s, **readers)
+
+    fx = Fx(checks=[forecast_checks.BY_ID["memory_headroom"], forecast_checks.BY_ID["alarm_patterns"]], clock=Clock(now))
+    fx.f._data = data
+    fx.f.merge(finding(check="alarm_patterns", host="box-a", subject="flapping"), "code")
+    fx.f.run_once()
+    before = {r["fingerprint"] for r in fx.store.open()}
+    assert any(f.startswith("memory_headroom|box-a") for f in before) and any(f.startswith("alarm_patterns") for f in before)
+    down["box-a"] = True
+    for _ in range(forecast.CLEAN_RUNS + 1):
+        states = fx.f.run_once()["checks"]
+    assert states["memory_headroom"]["state"] == "ok" and states["memory_headroom"]["partial"] is True
+    down["all"] = True
+    for _ in range(forecast.CLEAN_RUNS + 1):
+        states = fx.f.run_once()["checks"]
+    assert states["alarm_patterns"]["state"] == "failed" and states["memory_headroom"]["state"] == "failed"
+    assert {r["fingerprint"] for r in fx.store.open()} == before
+    view = {c["id"]: c for c in fx.f.view()["checks"]}
+    assert view["alarm_patterns"]["state"] == "failed" and view["alarm_patterns"]["partial"] is False
