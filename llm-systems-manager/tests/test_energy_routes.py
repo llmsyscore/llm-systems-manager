@@ -413,7 +413,8 @@ def test_summed_rows_give_the_same_summary_as_hourly_rows(client):
     models = _model_rows(conn, start, end)
     new, old = en.summarize(en.query_totals(conn, start, end), *args), en.summarize(en.query_rows(conn, start, end), *args)
     # A mixed fleet has no single power source; the hosts carry their own.
-    assert {new["totals"].pop("power_source"), old["totals"].pop("power_source")} <= {"gpu", "psu"}
+    sources = {new["totals"].pop("power_source"), old["totals"].pop("power_source")}
+    assert sources <= {"gpu", "psu"}
     assert [h["agent_id"][0] for h in new["hosts"]][2:] == ["3", "2", "0"]
     assert new == old
     assert en.summarize_models(en.query_model_totals(conn, start, end), *args) == en.summarize_models(models, *args)
