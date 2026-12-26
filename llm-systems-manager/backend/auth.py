@@ -28,13 +28,14 @@ import logging
 import os
 import posixpath
 import re
+import secrets
 import sys
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 from flask import g, jsonify, redirect, request as flask_request, session
 from flask.sessions import SecureCookieSessionInterface
@@ -339,6 +340,21 @@ def _bypass_role() -> str:
     return r if r in ("admin", "operator") else "admin"
 
 
+class SignIn(NamedTuple):
+    """Who opened a connection: the user, their password stamp then, and the sign-in's own id."""
+    user: str
+    pw_at: str
+    login: str
+
+
+def sign_in() -> "Optional[SignIn]":
+    """The sign-in that admitted this request, or None when none did."""
+    pw_at = g.get("auth_pw_at")
+    if pw_at is None or not g.get("auth_user"):
+        return None
+    return SignIn(g.auth_user, pw_at, g.get("auth_login") or "")
+
+
 def password_stamp(user_rec: "dict | None") -> str:
     """Value a sign-in keeps to tell whether the user's password changed since."""
     return str((user_rec or {}).get("password_changed_at") or "")
@@ -626,6 +642,7 @@ def _tool_listener_gate():
         if resp is None:
             return jsonify({"ok": False, "error": "tool ticket invalid or expired"}), 403
         return resp
+    g.auth_store_saves = _store_saves()
     claims = tool_origin.cookie_claims()
     if claims is None:
         return jsonify({"ok": False, "error": "tool sign-in required", "tool_auth_required": True}), 403
@@ -708,6 +725,7 @@ def _auth_gate():
     g.auth_role = role
     g.auth_user = session.get("user")
     g.auth_pw_at = (session.get("pw_at") or "") if via_session else None
+    g.auth_login = session.get("login")
     if _foreign_origin():
         return jsonify({"ok": False, "error": "cross-origin request refused"}), 403
     if role != "admin" and _operator_denied(path):
@@ -968,6 +986,7 @@ def _manager_login():
         session["user"] = res["username"]
         session["role"] = res["role"]
         session["pw_at"] = res["pw_at"]
+        session["login"] = secrets.token_hex(8)
         log.info("manager login OK (user=%s role=%s) from %s",
                  res["username"], res["role"], flask_request.remote_addr)
         # Query arg (form action kept it) or the value stashed on the GET;

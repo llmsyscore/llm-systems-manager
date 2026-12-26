@@ -53,18 +53,21 @@ def _dec() -> None:
 
 
 def _verify_handoff(token: str, agent_id: str, path: str, secret: bytes) -> bool:
-    """Verify "<expiry>.<sig>" where sig=HMAC-SHA256(secret, "<agent_id>|<path>|<expiry>"),
+    """Verify "<expiry>.<sig>[.<nonce>]" where sig=HMAC-SHA256(secret, "<agent_id>|<path>[#<nonce>]|<expiry>"),
     matching agent_registry.issue_handoff_token. agent_id comes from the URL; a
     tampered agent_id fails the HMAC."""
     if not token or "." not in token or not agent_id:
         return False
     try:
         expiry_str, sig = token.split(".", 1)
+        sig, _, nonce = sig.partition(".")
         expiry = int(expiry_str)
     except (ValueError, TypeError):
         return False
     if expiry < time.time():
         return False
+    if nonce:
+        path = f"{path}#{nonce}"
     msg = f"{agent_id}|{path}|{expiry}".encode()
     expected = hmac.new(secret, msg, hashlib.sha256).hexdigest()
     return hmac.compare_digest(expected.encode(), sig.encode())
@@ -72,9 +75,10 @@ def _verify_handoff(token: str, agent_id: str, path: str, secret: bytes) -> bool
 
 def _build_app(*, secret: bytes, snapshot_fn, lifetime_s: float = 600.0,
                keepalive_s: float = 8.0, is_shutting_down=lambda: False,
-               store=None):
+               store=None, admit=None, track=None):
     """Construct the aiohttp app. `store` defaults to the live STORE singleton;
     tests inject a fresh _ProviderSampleStore for isolation."""
+    # admit(token) -> (may connect, sign-in); track(sign-in, close) -> a function that unlists.
     import asyncio
     from aiohttp import web
 
@@ -88,6 +92,9 @@ def _build_app(*, secret: bytes, snapshot_fn, lifetime_s: float = 600.0,
         aid = request.query.get("agent", "")
         if not _verify_handoff(token, aid, PATH, secret):
             return web.Response(status=401, text="invalid stream token")
+        ok, who = await asyncio.to_thread(admit, token) if admit is not None else (True, None)
+        if not ok:
+            return web.Response(status=401, text="invalid stream token")
         loop = asyncio.get_running_loop()
         resp = web.StreamResponse(status=200, headers={
             "Content-Type": "text/event-stream",
@@ -97,6 +104,8 @@ def _build_app(*, secret: bytes, snapshot_fn, lifetime_s: float = 600.0,
         })
         await resp.prepare(request)
         q = st.subscribe_async("llama", aid, loop)
+        untrack = track(who, lambda: loop.call_soon_threadsafe(
+            provider_state._async_put, q, None)) if track is not None else None
         _inc()
         try:
             await resp.write(f"data: {json.dumps(snapshot_fn(aid))}\n\n".encode())
@@ -116,6 +125,8 @@ def _build_app(*, secret: bytes, snapshot_fn, lifetime_s: float = 600.0,
             # Runs on client-disconnect cancel (async finally DOES run, unlike a
             # sync-gen finally — CLAUDE.md gotcha #23) and on normal end.
             st.unsubscribe_async("llama", aid, q)
+            if untrack is not None:
+                untrack()
             _dec()
         return resp
 
@@ -126,7 +137,7 @@ def _build_app(*, secret: bytes, snapshot_fn, lifetime_s: float = 600.0,
 
 
 def start(*, port: int, lifetime_s: float, keepalive_s: float,
-          secret: bytes, snapshot_fn, is_shutting_down) -> None:
+          secret: bytes, snapshot_fn, is_shutting_down, admit=None, track=None) -> None:
     """Launch the daemon thread. No-op (logged) when port<=0 or aiohttp missing."""
     if not port or int(port) <= 0:
         log.info("  SSE daemon:  disabled (set [manager].stream_proxy_port to enable)")
@@ -147,7 +158,7 @@ def start(*, port: int, lifetime_s: float, keepalive_s: float,
         _loop = loop
         app = _build_app(secret=secret, snapshot_fn=snapshot_fn,
                          lifetime_s=lifetime_s, keepalive_s=keepalive_s,
-                         is_shutting_down=is_shutting_down)
+                         is_shutting_down=is_shutting_down, admit=admit, track=track)
         runner = web.AppRunner(app)
 
         async def _serve() -> None:

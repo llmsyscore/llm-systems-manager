@@ -26,14 +26,18 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from collections import OrderedDict
 from types import SimpleNamespace
 
 from flask import current_app, jsonify, request as flask_request
 
 import agent_registry  # type: ignore[import-not-found]  # sibling
+import auth  # type: ignore[import-not-found]  # sibling
+import open_connections  # type: ignore[import-not-found]  # sibling
 import proxies  # type: ignore[import-not-found]  # sibling (thread_pumped helper)
 import stream_pool  # type: ignore[import-not-found]  # sibling
+from _best_effort import best_effort  # type: ignore[import-not-found]  # sibling
 
 log = logging.getLogger("llm-systems-manager.terminal")
 
@@ -60,6 +64,89 @@ __all__ = ["register_routes"]
 _TERM_OWNER_MAX = 256
 _term_owner: "OrderedDict[str, str]" = OrderedDict()
 _term_owner_lock = threading.Lock()
+# sid -> its entry in open_connections, for shells opened by a signed-in user.
+_term_entry: "dict[str, open_connections.Entry | None]" = {}
+# agent_id -> {sid: when to give up} for shells waiting to be closed. Agents end an unwatched shell after 600 s.
+_to_close: "dict[str, dict[str, float]]" = {}
+_CLOSE_RETRY_S = 5.0
+_CLOSE_GIVE_UP_S = 660.0
+
+
+def _forget(sid: str) -> None:
+    """Drops a shell's owner and its open_connections entry."""
+    with _term_owner_lock:
+        _term_owner.pop(sid, None)
+        entry = _term_entry.pop(sid, None)
+    open_connections.remove(entry)
+
+
+def _close_shell(sid: str, agent_id: str) -> bool:
+    """Ends a shell on its agent; False when that should be tried again."""
+    agent = (agent_registry.load_agents().get("agents") or {}).get(agent_id)
+    if not agent or not agent.get("token"):
+        log.warning("terminal %s: its agent is no longer registered", sid)
+        return True
+    r, tried, err = agent_registry.agent_request(
+        "POST", agent, f"/terminal/close/{sid}",
+        headers={"Authorization": f"Bearer {agent['token']}"}, timeout=15)
+    if r is None or r.status_code >= 300:
+        log.debug("could not close terminal %s on %s: %s", sid, agent.get("hostname"),
+                  err if r is None else f"HTTP {r.status_code}")
+        return False
+    log.info("closed terminal %s on %s: its user's access ended", sid, agent.get("hostname"))
+    return True
+
+
+def _close_queued(agent_id: str) -> None:
+    """Closes an agent's queued shells, retrying each until its deadline."""
+    while True:
+        with _term_owner_lock:
+            queued = dict(_to_close[agent_id])
+            if not queued:
+                del _to_close[agent_id]
+                return
+        failed = False
+        for sid, deadline in queued.items():
+            done = False
+            with best_effort(f"close terminal {sid}", log=log):
+                done = _close_shell(sid, agent_id)
+            if not done and time.monotonic() < deadline:
+                failed = True
+                continue
+            if not done:
+                log.warning("gave up closing terminal %s: its agent did not confirm it", sid)
+            with _term_owner_lock:
+                _to_close[agent_id].pop(sid, None)
+            with best_effort(f"forget terminal {sid}", log=log):
+                _forget(sid)
+        if failed:
+            time.sleep(_CLOSE_RETRY_S)
+
+
+def _queue_close(sid: str, agent_id: str) -> None:
+    """Closes a shell in the background, on one thread per agent."""
+    with _term_owner_lock:
+        running = agent_id in _to_close
+        _to_close.setdefault(agent_id, {})[sid] = time.monotonic() + _CLOSE_GIVE_UP_S
+    if not running:
+        threading.Thread(target=_close_queued, args=(agent_id,), name="terminal-close", daemon=True).start()
+
+
+def _track_shell(sid: str, agent: dict) -> None:
+    """Lists a new shell so it ends with its user's access."""
+    entry = open_connections.add(auth.sign_in(), f"terminal {sid}", admin_only=True,
+                                 close=lambda: _queue_close(sid, agent["agent_id"]))
+    evicted = []
+    with _term_owner_lock:
+        _term_owner[sid] = agent["agent_id"]
+        _term_owner.move_to_end(sid)
+        _term_entry[sid] = entry
+        while len(_term_owner) > _TERM_OWNER_MAX:
+            old, _agent = _term_owner.popitem(last=False)
+            evicted.append(_term_entry.pop(old, None))
+    for e in evicted:
+        open_connections.remove(e)
+    open_connections.opened()
 
 # Bounded read timeout for the proxied PTY output stream. A None read timeout
 # pins a Cheroot worker thread forever if the agent goes silent; the agent
@@ -118,11 +205,7 @@ def _proxy_create(default_kind: str, agent_path: str = "/terminal/create",
         log.warning("terminal-create: agent returned non-JSON (status %s)", r.status_code)
         body = {"ok": False, "error": "agent did not return JSON"}
     if body.get("ok") and body.get("sid"):
-        with _term_owner_lock:
-            _term_owner[body["sid"]] = agent["agent_id"]
-            _term_owner.move_to_end(body["sid"])
-            while len(_term_owner) > _TERM_OWNER_MAX:
-                _term_owner.popitem(last=False)
+        _track_shell(body["sid"], agent)
         log.info("terminal-create proxy → agent:%s host=%s sid=%s",
                  agent["agent_id"][:8], agent.get("hostname"), body["sid"])
     resp = current_app.response_class(json.dumps(body),
@@ -287,7 +370,6 @@ def register_routes(app, ctx) -> None:
             # On a transient 502 the PTY is still alive on the agent;
             # keep the mapping so a retry lands at the right host.
             if 200 <= proxied.status_code < 300:
-                with _term_owner_lock:
-                    _term_owner.pop(sid, None)
+                _forget(sid)
             return proxied
         return jsonify({"ok": False, "error": "unknown sid"}), 404
