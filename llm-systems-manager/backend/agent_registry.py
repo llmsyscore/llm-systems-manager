@@ -1186,8 +1186,9 @@ def handoff_key() -> bytes:
 
 
 def issue_handoff_token(agent_id: str, path: str, ttl: "int | None" = None) -> str:
-    """Manager SSE-daemon hand-off token, signed with the hand-off key."""
-    return _sign_stream_token(handoff_key(), agent_id, path, ttl)
+    """Manager SSE-daemon hand-off token, signed with the hand-off key; no two are the same."""
+    nonce = _secrets.token_hex(8)
+    return f"{_sign_stream_token(handoff_key(), agent_id, f'{path}#{nonce}', ttl)}.{nonce}"
 
 
 # ── Private: cert build/sign (shared by heartbeat-ack issuer + admin-tab rotation) ──

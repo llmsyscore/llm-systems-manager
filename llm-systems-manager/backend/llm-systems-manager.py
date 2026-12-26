@@ -91,6 +91,7 @@ Local endpoints served:
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import hashlib
 import hmac
@@ -182,7 +183,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.25-2"
+__version__ = "v2026.12.26-1"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -1047,6 +1048,12 @@ def _static_cache_headers(resp):
     elif path.startswith(_STATIC_DAY_PREFIXES):
         resp.headers["Cache-Control"] = _STATIC_DAY_CC
     return resp
+
+
+@app.after_request
+def _track_open_response(resp):
+    """Lists a signed-in user's streamed response so it ends with their access."""
+    return open_connections.track_response(resp, _flask_request.path)
 
 
 @app.errorhandler(Exception)
@@ -3657,6 +3664,7 @@ def stream_llama_state_info():
         return jsonify({"enabled": False})
     ttl = int(getattr(settings.manager.security, "stream_token_ttl_s", 300) or 300)
     token = agent_registry.issue_handoff_token(aid, sse_daemon.PATH, ttl)
+    open_connections.note_owner(token, auth.sign_in(), ttl)
     host = _request_host_no_port() or "127.0.0.1"
     url = f"http://{host}:{port}{sse_daemon.PATH}?agent={quote(aid)}&token={token}"
     return jsonify({"enabled": True, "url": url})
@@ -4321,6 +4329,7 @@ def _require_admin():
     if auth.effective_role() != "admin":
         log.warning("admin route role-denied for %s", flask_request.remote_addr)
         return jsonify({"ok": False, "error": "admin role required", "role_denied": True}), 403
+    g.admin_required = True
     return None
 
 
@@ -6824,6 +6833,7 @@ agent_registry.set_deps(
     pki_ensure_ca=_pki_ensure_ca,
 )
 agent_registry.register_routes(app)
+import open_connections  # type: ignore[import-not-found]  # sibling; #1555
 import terminal  # type: ignore[import-not-found]  # sibling; PR M3
 terminal.register_routes(app, ctx)
 proxies.register_routes(
@@ -8139,6 +8149,7 @@ manager_users.init(
     window_s=settings.manager.auth.lockout_window_s,
     duration_s=settings.manager.auth.lockout_duration_s,
 )
+manager_users.STORE.on_save = open_connections.user_saved
 # Seed the first admin from a provisioned credential, then retire the old shipped password.
 # Skipped under pytest so the eager test import never writes the live store.
 if "pytest" not in sys.modules:
@@ -10616,7 +10627,9 @@ def _issue_ws_ticket(ttl: "int | None" = None, path: str = "/ws/alarm") -> str:
     nonce = secrets.token_hex(8)
     msg = f"{_ws_ticket_subject(path)}|{expiry}|{nonce}".encode()
     sig = hmac.new(_ws_ticket_key(), msg, hashlib.sha256).hexdigest()
-    return f"{expiry}.{nonce}.{sig}"
+    ticket = f"{expiry}.{nonce}.{sig}"
+    open_connections.note_owner(ticket, auth.sign_in() if has_request_context() else None, expiry - time.time())
+    return ticket
 
 
 def _parse_ws_ticket(ticket: str, path: str = "/ws/alarm") -> "tuple[int, str] | None":
@@ -10659,15 +10672,19 @@ def _consume_ws_ticket(ticket: str, path: str = "/ws/alarm") -> bool:
     return True
 
 
+def _ws_ticket_in(req_target: str) -> str:
+    from urllib.parse import parse_qs, urlsplit
+    return (parse_qs(urlsplit(req_target or "/").query).get("ticket") or [""])[0]
+
+
 def ws_handshake_denial(req_target: str) -> "tuple[int, str] | None":
     """Pre-bridge gate for the WS proxy: (close_code, reason) to refuse the
     handshake, or None to bridge it."""
-    from urllib.parse import parse_qs, urlsplit
-    parts = urlsplit(req_target or "/")
     path = _ws_bridge_path(req_target)
     if not path:
         return (1008, "unknown path")
-    if not _consume_ws_ticket((parse_qs(parts.query).get("ticket") or [""])[0], path):
+    ticket = _ws_ticket_in(req_target)
+    if not _consume_ws_ticket(ticket, path) or not open_connections.admit(ticket)[0]:
         return (1008, "unauthorized")
     return None
 
@@ -10762,6 +10779,8 @@ def _tool_cookie_claims() -> "tuple[str, str] | None":
         role = auth.bypass_admitted_role()
         return (user, role) if role is not None else None
     role, valid = auth.live_role(user, claims["p"], role)
+    if valid:
+        g.auth_pw_at = claims["p"]
     return (user, role) if valid else None
 
 
@@ -10867,6 +10886,20 @@ def _log_ws_relay_close(side: str, exc) -> None:
             side, code, f" {reason}" if reason else "")
 
 
+async def _run_until_ended(ended, *pipes) -> None:
+    """Runs the pipes until all of them finish or `ended` is set, then stops them."""
+    import asyncio
+    stop = asyncio.create_task(ended.wait())
+    relay = asyncio.gather(*pipes, return_exceptions=True)
+    try:
+        await asyncio.wait({stop, relay}, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        stop.cancel()
+        relay.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await relay
+
+
 def _maybe_start_alarm_ws_proxy() -> None:
     """Standalone websockets server (separate daemon thread, own asyncio loop)
     that bridges browser → alarm-engine WS (/ws/alarm) and browser → OpenClaw
@@ -10952,7 +10985,8 @@ def _maybe_start_alarm_ws_proxy() -> None:
             # client_ws.request.path.
             req = getattr(client_ws, "request", None)
             req_target = getattr(req, "path", "/")
-            denial = ws_handshake_denial(req_target)
+            who = open_connections.owner_of(_ws_ticket_in(req_target))
+            denial = await asyncio.to_thread(lambda: ws_handshake_denial(req_target))
             if denial is not None:
                 code, reason = denial
                 if reason == "unauthorized":
@@ -10975,15 +11009,20 @@ def _maybe_start_alarm_ws_proxy() -> None:
             if not up_url:
                 await client_ws.close(code=1011, reason="upstream unavailable")
                 return
+            ended = asyncio.Event()
+            loop = asyncio.get_running_loop()
+            entry = open_connections.add(who, _ws_bridge_path(req_target),
+                                         close=lambda: loop.call_soon_threadsafe(ended.set))
+            open_connections.opened()
             try:
                 async with websockets.connect(up_url, ssl=up_ssl, open_timeout=4, origin=origin,
                                               additional_headers=up_headers,
                                               max_size=_WS_BRIDGE_MAX_SIZE, **ws_extra) as up:
-                    await asyncio.gather(
-                        _pipe(client_ws, up, "dashboard", up_side),
-                        _pipe(up, client_ws, up_side, "dashboard"),
-                        return_exceptions=True,
-                    )
+                    await _run_until_ended(ended, _pipe(client_ws, up, "dashboard", up_side),
+                                           _pipe(up, client_ws, up_side, "dashboard"))
+                    if ended.is_set():
+                        with best_effort("ws proxy: close a signed-out client", log=log):
+                            await client_ws.close(code=1008, reason="signed out")
             except Exception as e:
                 if ws_extra and isinstance(e, ssl.SSLCertVerificationError):
                     log.error("WS proxy: refused the alarm engine — its certificate does not carry the required role %s",
@@ -10991,6 +11030,8 @@ def _maybe_start_alarm_ws_proxy() -> None:
                 log.warning("WS proxy: upstream connect failed: %s", e)
                 with best_effort("ws proxy: close client after upstream fail", log=log):
                     await client_ws.close(code=1011, reason="upstream unavailable")
+            finally:
+                open_connections.remove(entry)
 
         async def _serve() -> None:
             async with websockets.serve(_handler, "0.0.0.0", ws_port, max_size=_WS_BRIDGE_MAX_SIZE):
@@ -11370,6 +11411,8 @@ if __name__ == "__main__":
     except Exception as _e:
         log.warning("forecast startup failed: %s", _e)
 
+    open_connections.start(lambda: _shutting_down)
+
     # Audit log retention purge (#794): at start, then every 24 h.
     _start_audit_purge_thread()
 
@@ -11403,6 +11446,8 @@ if __name__ == "__main__":
             secret=agent_registry.handoff_key(),
             snapshot_fn=_build_llama_state_payload,
             is_shutting_down=lambda: _shutting_down,
+            admit=open_connections.admit,
+            track=open_connections.track,
         )
     except Exception as _e:
         log.warning("SSE daemon startup failed: %s", _e)

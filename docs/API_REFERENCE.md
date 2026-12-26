@@ -1637,7 +1637,7 @@ Creates a new user account.
 ---
 
 ### `PATCH /api/admin/users/<username>`
-Updates a user's role, enabled/disabled status or password. Setting a password signs the user out everywhere, tool pages included; when you set your own, the browser you use stays signed in.
+Updates a user's role, enabled/disabled status or password. Setting a password signs the user out everywhere, tool pages included; when you set your own, the browser you use stays signed in. Open streams, terminals and WebSockets end within seconds when the password is set or the user is disabled or deleted; changing an admin to operator ends their terminals and other admin-only streams.
 
 **Access:** [Admin]
 
@@ -1646,7 +1646,7 @@ Updates a user's role, enabled/disabled status or password. Setting a password s
 ---
 
 ### `DELETE /api/admin/users/<username>`
-Deletes a user account. The system prevents deleting the last enabled admin account or your own account.
+Deletes a user account and ends that user's open streams, terminals and WebSockets within seconds. The system prevents deleting the last enabled admin account or your own account.
 
 **Access:** [Admin]
 

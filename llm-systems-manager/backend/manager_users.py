@@ -39,6 +39,7 @@ class UserStore:
         self._cache: "dict | None" = None
         self._cache_key = None
         self.saves = 0  # counts writes made by this process
+        self.on_save = None  # called after each write, under the store lock
 
     # ── persistence ──────────────────────────────────────────────
     def _file_key(self):
@@ -78,6 +79,8 @@ class UserStore:
         write_durable(self._path, json.dumps(data, indent=2))
         self._cache, self._cache_key = None, None
         self.saves += 1
+        if self.on_save is not None:
+            self.on_save()
 
     # ── helpers ──────────────────────────────────────────────────
     @staticmethod
@@ -396,6 +399,15 @@ def _bad(msg, code=400):
     return jsonify({"ok": False, "error": msg}), code
 
 
+def _change_own_password(me: str, pw_hash: str) -> None:
+    """Sets the requester's password; this browser stays signed in and keeps its connections."""
+    import open_connections  # lazy: it imports this module
+    with open_connections.own_password_change(auth.sign_in()) as keep:
+        stamp = auth.password_stamp(STORE.set_password(me, pw_hash))
+        session["pw_at"] = stamp
+        keep(stamp)
+
+
 def register_routes(app, ctx) -> None:
     require_admin = ctx.require_admin
 
@@ -453,9 +465,11 @@ def register_routes(app, ctx) -> None:
             if b.get("password"):
                 if (err := password_error(b["password"])):
                     return _bad(err)
-                u = STORE.set_password(target, auth.scrypt_hash(b["password"]))
+                pw_hash = auth.scrypt_hash(b["password"])
                 if target == me:
-                    session["pw_at"] = auth.password_stamp(u)  # stay signed in here
+                    _change_own_password(me, pw_hash)
+                else:
+                    STORE.set_password(target, pw_hash)
         except ValueError as e:
             log.warning("user update rejected: %s", e)
             last_admin = "last enabled admin" in str(e)
@@ -523,6 +537,5 @@ def register_routes(app, ctx) -> None:
             return _bad(err)
         if u.get("must_change") and new == b.get("current_password"):
             return _bad("choose a password different from the temporary one")
-        u = STORE.set_password(me, auth.scrypt_hash(new))
-        session["pw_at"] = auth.password_stamp(u)  # stay signed in here
+        _change_own_password(me, auth.scrypt_hash(new))
         return jsonify({"ok": True})
