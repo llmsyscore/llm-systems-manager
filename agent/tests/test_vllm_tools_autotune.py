@@ -836,3 +836,132 @@ def test_an_edit_after_an_applied_set_is_reported(mods, ctx, monkeypatch, disk, 
     assert len(lines) == reported and all("was kept" in t for t in lines)
     assert disk.calls == ["write"] and _kept_lines(events) == []
     assert [e["applied"] for e in events if e.get("type") == "model_done"] == [True] and events[-1]["ok"] is True
+
+
+# ── other edits of the service during the run ──
+
+class _Files:
+    """The unit file, a drop-in, the agent's drop-in and an EnvironmentFile, as systemd reports them."""
+
+    def __init__(self, vllm, monkeypatch, root):
+        self.unit, self.other, self.own, self.env = (root / n for n in ("vllm.service", "10-x.conf", "50-llm-systems-agent.conf", "env"))
+        self.unit.write_text(f"[Service]\nEnvironmentFile=-{self.env}\nExecStart=/opt/v/bin/vllm serve org/m\nLimitNOFILE=1\n")
+        self.other.write_text("[Service]\nNice=1\n")
+        self.env.write_text("HF_TOKEN=secret-1\n")
+        self.info = {"unit_path": str(self.unit), "drop_ins": [str(self.other)], "load_state": "loaded",
+                     "environment": {"HF_TOKEN": "secret-1"}}
+        monkeypatch.setattr(vllm.Path, "read_text", lambda path, *a, **k: open(path).read())
+        monkeypatch.setattr(vllm, "_agent_dropin", lambda unit: str(self.own))
+        monkeypatch.setattr(vllm, "_unit_info", lambda unit: dict(self.info))
+
+
+def _unread(path):
+    path.unlink()
+
+
+SERVICE_EDITS = {
+    "nothing": (lambda f: None, False),
+    "start command": (lambda f: f.unit.write_text(f.unit.read_text().replace("org/m", "org/n --seed 7")), False),
+    "comment": (lambda f: f.unit.write_text("# note\n" + f.unit.read_text()), False),
+    "agent drop-in": (lambda f: (f.own.write_text("[Service]\nExecStart=\n"), f.info["drop_ins"].append(str(f.own))), False),
+    "unit setting": (lambda f: f.unit.write_text(f.unit.read_text().replace("LimitNOFILE=1", "LimitNOFILE=2")), True),
+    "drop-in setting": (lambda f: f.other.write_text("[Service]\nNice=2\n"), True),
+    "drop-in removed": (lambda f: f.info.update(drop_ins=[]), True),
+    "drop-in added": (lambda f: (f.own.with_name("20-y.conf").write_text("[Service]\nNice=3\n"),
+                                 f.info["drop_ins"].append(str(f.own.with_name("20-y.conf")))), True),
+    "environment": (lambda f: f.info.update(environment={"HF_TOKEN": "secret-2"}), True),
+    "unreadable unit": (lambda f: _unread(f.unit), False),
+    "environment file gone": (lambda f: (f.env.unlink(), f.info.update(environment={})), True),
+    "systemctl failure": (lambda f: f.info.update(unit_path="", drop_ins=[], environment={}, load_state=""), False),
+}
+
+
+@pytest.mark.parametrize("edit", SERVICE_EDITS)
+def test_which_edits_count_as_a_changed_service(mods, ctx, monkeypatch, tmp_path, edit):
+    vllm = mods[1]
+    files = _Files(vllm, monkeypatch, tmp_path)
+    before = vllm.service_snapshot("vllm.service")
+    assert "secret-1" not in repr(before)
+    change, counts = SERVICE_EDITS[edit]
+    change(files)
+    assert vllm.service_changed(before, "vllm.service") is counts
+
+
+@pytest.mark.parametrize("at_start,now,counts", [
+    ("missing", "there", True), ("there", "missing", True), ("missing", "missing", False), ("there", "there", False),
+    ("unreadable", "there", False), ("there", "unreadable", False), ("unreadable", "missing", False), ("missing", "unreadable", False)])
+def test_an_environment_file_that_appears_or_goes(mods, ctx, monkeypatch, tmp_path, at_start, now, counts):
+    vllm = mods[1]
+    files = _Files(vllm, monkeypatch, tmp_path)
+    readable = [True]
+    monkeypatch.setattr(vllm.os, "access", lambda *_a, **_k: readable[0])
+
+    def put(state):
+        files.env.unlink(missing_ok=True)
+        if state != "missing":
+            files.env.write_text("A=1\n")
+        readable[0] = state != "unreadable"
+        files.info["environment"] = {"A": "1"} if state == "there" else {}
+    put(at_start)
+    before = vllm.service_snapshot("vllm.service")
+    put(now)
+    assert vllm.service_changed(before, "vllm.service") is counts
+
+
+def test_a_new_empty_environment_file_counts(mods, ctx, monkeypatch, tmp_path):
+    vllm = mods[1]
+    files = _Files(vllm, monkeypatch, tmp_path)
+    files.env.unlink()
+    before = vllm.service_snapshot("vllm.service")
+    files.env.write_text("")
+    assert vllm.service_changed(before, "vllm.service") is True
+
+
+def test_an_unreadable_start_never_counts_as_a_change(mods, ctx, monkeypatch, tmp_path):
+    vllm = mods[1]
+    files = _Files(vllm, monkeypatch, tmp_path)
+    text = files.unit.read_text()
+    files.unit.unlink()
+    before = vllm.service_snapshot("vllm.service")
+    files.unit.write_text(text)
+    assert vllm.service_changed(before, "vllm.service") is False
+    files.info["unit_path"] = ""
+    assert vllm.service_snapshot("vllm.service") is None and vllm.service_changed(None, "vllm.service") is False
+
+
+def test_another_edit_ends_the_run_and_the_start_command_comes_back(mods, ctx, monkeypatch, disk):
+    vllm = mods[1]
+    info, extra = vllm._unit_info, {"environment": {"HF_TOKEN": "secret-1"}}
+    monkeypatch.setattr(vllm, "_unit_info", lambda unit: {**info(unit), **extra})
+    seen = []
+
+    def step(backend):
+        seen.append(backend)
+        backend.load({"max_model_len": 4096}, None)
+        extra["environment"] = {"HF_TOKEN": "secret-2"}
+        backend.load({"max_model_len": 2048}, None)
+    events = _run_steps(mods, monkeypatch, disk, step, models=2)
+    assert len(seen) == 1 and disk.tokens() == ORIG and disk.calls[-1] in ("restart", "write+restart")
+    assert events[-1]["ok"] is False
+    assert events[-1]["error"] == "The vLLM service was changed during the run. The change was kept and auto-tune stopped."
+    assert [e["stop_reason"] for e in events if e.get("type") == "model_done"] == [events[-1]["error"]]
+    assert "secret" not in repr(events) and _kept_lines(events) == []
+    assert any("restoring" in e.get("text", "") for e in events)
+
+
+@pytest.mark.parametrize("models", [1, 2], ids=["before the first write", "after an earlier model"])
+def test_the_restart_hint_shows_only_when_no_restart_follows(mods, ctx, monkeypatch, disk, models):
+    vllm = mods[1]
+    info, extra, seen = vllm._unit_info, {"environment": {}}, []
+    monkeypatch.setattr(vllm, "_unit_info", lambda unit: {**info(unit), **extra})
+
+    def step(backend):
+        seen.append(backend)
+        if len(seen) < models:
+            backend.load({"max_model_len": 4096}, None)
+            return
+        extra["environment"] = {"A": "1"}
+        backend.load({"max_model_len": 2048}, None)
+    events = _run_steps(mods, monkeypatch, disk, step, models=models)
+    restarted = any("restart" in c for c in disk.calls)
+    assert restarted is (models == 2) and events[-1]["error"].endswith(RESTART_HINT) is not restarted

@@ -1296,12 +1296,12 @@ describe('AT vLLM server states (#1421)', () => {
     expect(await banner({ state: 'running', settings: { controllable: true, needs_key: true } })).toContain('needs an API key');
     expect(await banner({ state: 'down' })).toBe('vLLM server is not running. Start it on the vLLM tab, then come back.');
   });
-  const following = async () => {
+  const following = async (state = 'starting') => {
     const down = { ...VLLM_PRE, server: { up: false, models: [], loaded_id: null }, models: [] };
     const win = runHarness({ sources: [LAYOUT, STUBS, fnSrc(srcFile('js/foundation.js'), '_esc'),
       blockSrc(srcFile('js/vllm.js'), '// ===== vLLM settings notices (#1421) begin', '// ===== vLLM settings notices (#1421) end'),
       srcFile('js/lib/spread.js'), srcFile('js/autotune.js')], bodyHtml: BODY,
-      bootstrap: VLLM_BOOT + ` window.__pre = ${JSON.stringify(down)}; window.__v = { state: 'starting', settings: { controllable: true } };
+      bootstrap: VLLM_BOOT + ` window.__pre = ${JSON.stringify(down)}; window.__v = { state: '${state}', settings: { controllable: true } };
         window.__due = []; const _st = window.setTimeout.bind(window); window.setTimeout = (f, ms) => (ms === 5000 ? window.__due.push(f) : _st(f, ms));
         const _f = window.fetch;
         window.fetch = (u, o) => String(u).startsWith('/api/vllm/metrics') ? Promise.resolve({ ok: true, json: () => Promise.resolve({ agent_online: true, vllm: window.__v }) }) : _f(u, o);` });
@@ -1320,6 +1320,24 @@ describe('AT vLLM server states (#1421)', () => {
     expect(win.document.getElementById('atPreflight').style.display).toBe('none');
     expect(win.document.querySelectorAll('#atModelList .mc-toggle').length).toBeGreaterThan(0);
     expect(win.__due).toHaveLength(0);
+  });
+  it('follows a stopping server until it has stopped', async () => {
+    const { win, settle } = await following('stopping');
+    const msg = () => win.document.getElementById('atPreflightMsg').textContent;
+    expect(msg()).toBe('vLLM server is stopping. This can take up to 3 minutes.');
+    expect(win.document.getElementById('atRunBtn').disabled).toBe(true);
+    expect(win.__due).toHaveLength(1);
+    win.__v = { state: 'stopped', settings: { controllable: true } };
+    win.__due.shift()(); await settle();
+    expect(msg()).toBe('vLLM server is not running. Start it on the vLLM tab, then come back.');
+    expect(win.__due).toHaveLength(0);
+  });
+  it('follows a server that is being checked again', async () => {
+    const { win, settle } = await following();
+    win.__v = { state: 'running', settings: { controllable: true, needs_key: true, rechecking: true } };
+    win.__due.shift()(); await settle();
+    expect(win.document.getElementById('atPreflightMsg').textContent).toBe('The agent is checking the vLLM server again. Try again in a few seconds.');
+    expect(win.__due).toHaveLength(1);
   });
   it('a failed read does not reopen the page from an old answer', async () => {
     const { win, settle } = await following();

@@ -568,7 +568,7 @@ Starts a model download within LM Studio.
 These endpoints control the vLLM inference server, mirroring the llama.cpp control surface above.
 
 ### `GET /api/vllm/metrics`
-Returns the latest vLLM sample for the default (or `?agent=`) vLLM agent. The `vllm` block has `state` (`running`, `starting`, `stopped` or `down`), `port` and a `settings` block:
+Returns the latest vLLM sample for the default (or `?agent=`) vLLM agent. The `vllm` block has `state` (`running`, `starting`, `stopping`, `stopped` or `down`), `port` and a `settings` block:
 
 | Field | Meaning |
 |---|---|
@@ -583,7 +583,8 @@ Returns the latest vLLM sample for the default (or `?agent=`) vLLM agent. The `v
 | `control_reason` | Why it cannot; blank when it can |
 | `needs_key` | The server asks for an API key |
 | `key_set` | The agent has a key to send (the key itself is never returned) |
-| `key_note` | What to do when `VLLM_API_KEY` is set but not sent to this server; blank otherwise |
+| `key_note` | What to do when `VLLM_API_KEY` is set but not sent to this server, or that the agent is checking the server again; blank otherwise |
+| `rechecking` | `true` while the agent checks the server again after a lost connection and sends no key; left out otherwise |
 | `config_file` | File named by vLLM's `--config`, if any |
 | `unit_user` / `agent_user` | User the service runs as, and the agent's user |
 | `helper_update` | The root helper needs an update to control this service |
@@ -1077,7 +1078,7 @@ Returns per-agent communication statistics: request counts, error rates, and lat
 ---
 
 ### `GET /api/fleet/<provider>/aggregate`
-Returns aggregated metrics across all agents for the specified provider (`llama`, `lms`, or `vllm`). Used by the Overall tab to show GPU utilisation, throughput, and power aggregated across every agent of that provider type. For `vllm`, each row in `agents` also has `state` (`running`, `starting`, `stopped`, `down`), `controllable` and `container`; all three are null for an offline agent, and the last two for an agent without the `settings` block.
+Returns aggregated metrics across all agents for the specified provider (`llama`, `lms`, or `vllm`). Used by the Overall tab to show GPU utilisation, throughput, and power aggregated across every agent of that provider type. For `vllm`, each row in `agents` also has `state` (`running`, `starting`, `stopping`, `stopped`, `down`), `controllable` and `container`; all three are null for an offline agent, and the last two for an agent without the `settings` block.
 
 ---
 

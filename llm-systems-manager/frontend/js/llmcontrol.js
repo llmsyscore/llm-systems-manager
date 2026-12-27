@@ -312,7 +312,7 @@ async function serverAction(action) {
   if (!ok) return;
   const statusEl = document.getElementById('serverCtrlStatus');
   statusEl.style.color = 'var(--warn-text)';
-  statusEl.textContent = `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
+  statusEl.textContent = `${action.charAt(0).toUpperCase() + action.slice(1).replace(/op$/, 'opp')}ing...`;
 
   try {
     const r = await fetch(`/api/llm/server/${action}`, {method: 'POST'}).then(r => r.json());

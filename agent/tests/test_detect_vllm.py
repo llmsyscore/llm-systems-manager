@@ -1370,6 +1370,11 @@ def test_owner_trust_and_answer(tmp_path, monkeypatch, cgroup, uid, trusted, ans
     monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
     _proc(tmp_path, 100, [VLLM, "serve", "org/m"], cgroup, uid=uid)
     units = {"v.service": _unit(f"{VLLM} serve org/m")} if "v.service" in cgroup else {"cron.service": _unit("/usr/sbin/cron -f")}
+    owner = re.search(r"user-(\d+)[.]slice/user@", cgroup)
+    _table(tmp_path, (8000, int(owner.group(1)) if owner and "docker" in cgroup else uid))
+    if cgroup == DOCKER:
+        _ip_table(tmp_path, 100, *HOST_IPS)
+        _ip_table(tmp_path, "", *HOST_IPS)
     d = _detect(tmp_path, units=units, answers={8000: answer})
     assert (d.found, d.trusted, d.identified) == (True, trusted, bool(answer))
 
@@ -1383,6 +1388,7 @@ def _ci(user="ci"):
 def test_a_users_job_in_another_service(tmp_path, monkeypatch, ppid, pid, answers):
     monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
     _proc(tmp_path, pid, [VLLM, "serve", "org/x", "--port", "9999"], _svc("ci.service"), uid=1001, ppid=ppid)
+    _table(tmp_path, (9999, 1001), (8000, 1234))
     d = _detect(tmp_path, 8000, "vllm.service", units={"ci.service": _ci()}, answers=answers)
     assert (d.pid, d.port, d.unit, d.trusted) == (pid, 9999, "", False)
     _proc(tmp_path, 500, [VLLM, "serve", "org/m"], uid=1234)
@@ -1396,6 +1402,7 @@ def test_a_service_known_by_its_name_only(tmp_path, monkeypatch, given, trusted)
     monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
     monkeypatch.setattr(dv, "_user_uid", lambda user: 1001)
     _proc(tmp_path, 400, [VLLM, "serve", "org/x", "--port", "9999"], _svc("ci.service"), uid=1001, ppid=50)
+    _table(tmp_path, (9999, 1001))
     d = _detect(tmp_path, 8000, "ci.service", units={"ci.service": _ci()}, unit_given=given)
     assert (d.unit, d.trusted) == ("ci.service", trusted)
     assert _detect(tmp_path, 8000, "vllm.service", units={"ci.service": _ci()}).trusted is False
@@ -1404,6 +1411,7 @@ def test_a_service_known_by_its_name_only(tmp_path, monkeypatch, given, trusted)
 def test_a_wrapped_start_command_is_trusted(tmp_path, monkeypatch):
     monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
     _proc(tmp_path, 100, [PY, VLLM, "serve", "org/m"], _svc("v.service"), uid=1001, ppid=60)
+    _table(tmp_path, (8000, 1001))
     d = _detect(tmp_path, None, "vllm.service", units={"v.service": _unit("/bin/bash -c exec vllm serve org/m; echo done")})
     assert (d.unit, d.launch, d.trusted) == ("v.service", "wrapped", True)
 
@@ -1429,7 +1437,9 @@ def test_a_program_started_as_root_by_another_user_is_not_trusted(tmp_path, monk
 
 
 @pytest.mark.parametrize("state,answer", [("inactive", ""), ("active", ""), ("active", "key")])
-def test_a_service_seen_by_its_start_command_is_trusted(tmp_path, state, answer):
+def test_a_service_seen_by_its_start_command_is_trusted(tmp_path, monkeypatch, state, answer):
+    monkeypatch.setattr(dv, "_user_uid", lambda user: 1001 if user == "ai" else 0)
+    _table(tmp_path, (8000, 1001))
     d = _detect(tmp_path, units={"v.service": _unit(f"{VLLM} serve org/m", state)}, answers={8000: answer})
     assert (d.unit, d.trusted, d.identified) == ("v.service", True, bool(answer))
 
@@ -1817,3 +1827,993 @@ def test_isolated_run():
     assert res.returncode == 0 and "found" in json.loads(res.stdout)
     res = subprocess.run([*cmd, "--bogus", "--sh"], capture_output=True, text=True, timeout=60)
     assert res.returncode == 0 and "VLLM_DETECTED_FOUND=false" in res.stdout
+
+
+# ---- rootless Podman of another user ----
+
+def _hidden_rootless(root, *listeners):
+    """A rootless container whose rootlessport cannot be read, with the host's listeners."""
+    _rootless(root, ip="10.89.0.2", listeners=listeners)
+    _rootlessport(root, 90, 100)
+
+
+def test_rootless_container_found_through_its_users_listeners(tmp_path):
+    _hidden_rootless(tmp_path, (8005, 1000), (7000, 1001), (22, 0))
+    d, asked = _ask_at(tmp_path, {("127.0.0.1", 8005): "key"})
+    assert (d.pid, d.port, d.model, d.identified, d.holds_port) == (100, 8005, "org/100", True, True)
+    assert d.trusted is (os.geteuid() == 1000) and asked == [("127.0.0.1", 8005)]
+
+
+def test_rootless_container_found_when_its_pasta_cannot_be_read(tmp_path):
+    _rootless(tmp_path, listeners=[(8005, 1000, "::")])
+    _pasta(tmp_path, 90, "none")
+    assert _ask_at(tmp_path, {("::1", 8005): "open"})[0].api_url == "http://[::1]:8005"
+
+
+@pytest.mark.parametrize("port", [8000, 8001])
+def test_two_hidden_rootless_containers_stay_untied(tmp_path, port):
+    _hidden_rootless(tmp_path, (8005, 1000))
+    _rootless(tmp_path, 200, ip="10.89.0.3", listeners=[(8005, 1000)])
+    argv = ["python3", VLLM, "serve", "org/200", "--port", str(port)]
+    (tmp_path / "200" / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+    _rootlessport(tmp_path, 190, 200)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8005): "open"}, 8005 if port == 8000 else None)
+    assert (d.port, d.pid, d.model, d.holds_port, d.trusted) == (8005, None, "", False, False)
+
+
+def test_ports_known_to_be_others_are_not_guessed(tmp_path):
+    _hidden_rootless(tmp_path, (8005, 1000), (8006, 1000), (8007, 1000), (8008, 1000))
+    _docker_proxy(tmp_path, 91, 8005, 8000)
+    _pasta(tmp_path, 92, "8006:8000")
+    _rootless(tmp_path, 200, ip="10.89.0.3", listeners=[(p, 1000) for p in (8005, 8006, 8007, 8008)])
+    _rootlessport(tmp_path, 190, 200, 9002)
+    (tmp_path / "200" / "cmdline").write_bytes(b"other\0")
+    d, asked = _ask_at(tmp_path, {("127.0.0.1", p): "open" for p in (8005, 8006, 8007, 8008)})
+    assert (d.port, asked) == (8008, [("127.0.0.1", 8008)])
+
+
+def test_guessed_ports_are_lowest_first_and_capped(tmp_path):
+    _hidden_rootless(tmp_path, *((9000 + n, 1000) for n in reversed(range(30))))
+    d, asked = _ask_at(tmp_path, {})
+    assert d.port is None and [p for _, p in asked] == list(range(9000, 9010))
+
+
+def test_listeners_are_not_guessed_without_a_hidden_helper(tmp_path):
+    _rootless(tmp_path, ip="10.89.0.2", listeners=[(8005, 1000)])
+    assert _ask_at(tmp_path, {("127.0.0.1", 8005): "open"})[1] == []
+
+
+# ---- services that start vLLM through a script ----
+
+def _write_script(tmp_path, body, name="start.sh", mode=0o755):
+    folder = tmp_path / "scripts"
+    folder.mkdir(exist_ok=True)
+    folder.chmod(0o755)
+    path = folder / name
+    path.write_text(body)
+    path.chmod(mode)
+    return path
+
+
+def _script_det(tmp_path, body, cmd="{}", env="", **kw):
+    path = _write_script(tmp_path, body, **kw)
+    return _detect(tmp_path / "none", units={"llm.service": _unit(cmd.format(path), "inactive", env=env)})
+
+
+@pytest.mark.parametrize("body,model,port,host", [
+    (f"#!/bin/sh\n{VLLM} serve org/m --port 8001\n", "org/m", 8001, ""),
+    (f"#!/usr/bin/env bash\nset -euo pipefail\nexec {VLLM} serve org/m\n", "org/m", 8000, ""),
+    (f"#!/usr/bin/env -S bash -e\nexport PORT=8002\nMODEL='org/m'\nexec {VLLM} serve \"$MODEL\" --port $PORT",
+     "org/m", 8002, ""),
+    ("#!/bin/bash\nexec vllm serve \\\n  org/m \\\n  --port 8003 # --port 1\n", "org/m", 8003, ""),
+    ("#!/bin/bash\n# vllm serve org/old --port 1\nvllm serve org/m --port ${X:-8001}\n", "org/m", 8001, ""),
+    ("#!/bin/bash\nvllm serve org/m --port ${X-8001} --host \"${H:-0.0.0.0}\"\n", "org/m", 8001, "0.0.0.0"),
+    ("#!/bin/bash\nvllm serve \"${M:-${N:-org/m}}\" --port \"${P:-\"8004\"}\"\n", "org/m", 8004, ""),
+    ("#!/bin/bash\nX=8009\nvllm serve org/m --port ${X:-8001}\n", "org/m", 8009, ""),
+    ("#!/bin/bash\nX=$(cat /etc/port)\nvllm serve org/m --port ${X:-8001}\n", "org/m", None, ""),
+    ("#!/bin/bash\nvllm serve org/m --port $(cat /etc/port) --host 0.0.0.0\n", "org/m", None, "0.0.0.0"),
+    ("#!/bin/bash\nvllm serve org/m --port `cat p` --host 0.0.0.0\n", "org/m", None, "0.0.0.0"),
+    ("#!/bin/bash\nvllm serve org/m --port ${X:?no port}\n", "org/m", None, ""),
+    ("#!/bin/bash\nvllm serve \"$MODEL\" --port $PORT\n", "", None, ""),
+    ("#!/bin/bash\nARGS=\"--port 8001 --host 0.0.0.0\"\nvllm serve org/m $ARGS >> /var/log/x 2>&1\n",
+     "org/m", 8001, "0.0.0.0"),
+    ("#!/bin/bash\ncd /srv && . v/bin/activate; exec vllm serve org/m --port 8001 2>&1 | tee log\n", "org/m", 8001, ""),
+    ("#!/bin/bash\nif true; then vllm serve org/m#1 --port 8001; fi\n", "org/m#1", 8001, ""),
+    ("#!/bin/bash\nVENV=$HOME/venv\n\"$VENV/bin/python\" -m vllm.entrypoints.openai.api_server --model org/m --port 8001\n",
+     "org/m", 8001, ""),
+    ("#!/bin/bash\necho 'usage:\nvllm serve org/help'\nvllm serve org/m --port 8001\n", "org/m", 8001, ""),
+])
+def test_stopped_service_with_a_script(tmp_path, body, model, port, host):
+    d = _script_det(tmp_path, body)
+    assert (d.found, d.unit, d.running, d.launch, d.trusted) == (True, "llm.service", False, "wrapped", True)
+    assert (d.model, d.port, d.host, d.listen, d.holds_port) == (model, port, host, "", False)
+
+
+@pytest.mark.parametrize("cmd,body", [
+    ("/bin/bash {}", "vllm serve org/m --port 8001\n"),
+    ("/usr/bin/bash -e {} x", "vllm serve org/m --port 8001\n"),
+    ("{} org/m --port 8001", '#!/bin/sh\nexec vllm serve "$@"\n'),
+])
+def test_script_run_by_a_shell_or_with_arguments(tmp_path, cmd, body):
+    d = _script_det(tmp_path, body, cmd)
+    assert (d.unit, d.model, d.port, d.launch) == ("llm.service", "org/m", 8001, "wrapped")
+
+
+def test_shifted_arguments_are_unknown(tmp_path):
+    d = _script_det(tmp_path, '#!/bin/sh\nshift\nexec vllm serve "$@"\n', "{} x org/m")
+    assert (d.found, d.model) == (True, "")
+
+
+def test_script_uses_the_units_environment(tmp_path):
+    d = _script_det(tmp_path, "#!/bin/sh\nvllm serve $M --port ${P:-1}\n", env="M=org/m P=8007")
+    assert (d.model, d.port) == ("org/m", 8007)
+
+
+@pytest.mark.parametrize("body,key", [
+    ("export VLLM_API_KEY=sk-1\nvllm serve org/m\n", "sk-1"),
+    ("K=sk-1\nvllm serve org/m --api-key $K\n", "sk-1"),
+    ("vllm serve org/m --api-key 'a$b\"c'\n", 'a$b"c'),
+    ("VLLM_API_KEY=sk-1 vllm serve org/m\n", "sk-1"),
+    ("vllm serve org/m --api-key \"sk-$X\"\n", ""),
+    ("vllm serve org/m --api-key \"a=$X\"\n", ""),
+    ("vllm serve org/m --api-key=sk-$(cat k)\n", ""),
+    ("export VLLM_API_KEY=\"sk-$(cat /etc/key)\"\nvllm serve org/m\n", ""),
+    ("VLLM_API_KEY=sk-$X vllm serve org/m\n", ""),
+])
+def test_key_in_a_script(tmp_path, body, key):
+    path = _write_script(tmp_path, "#!/bin/bash\n" + body)
+    units = {"llm.service": _unit(str(path), "inactive")}
+    d = _detect(tmp_path / "none", units=units)
+    assert d.unit == "llm.service" and d.needs_key is bool(key)
+    assert dv.read_key(d, proc_root=str(tmp_path / "none"), run=_run(units)) == key
+    assert "sk-1" not in repr(d)
+
+
+def test_docker_run_in_a_script_is_a_container(tmp_path):
+    d = _script_det(tmp_path, "#!/bin/bash\ndocker run --rm -p 8005:8000 \\\n vllm/vllm-openai:latest --model org/m\n")
+    assert (d.container, d.port, d.model, d.unit, d.launch) == (True, 8005, "org/m", "llm.service", "wrapped")
+
+
+@pytest.mark.parametrize("why", ["file", "folder", "group", "folder group", "owner", "size", "unreadable", "missing",
+                                 "not a shell", "elf", "-c", "directory"])
+def test_scripts_that_are_not_used(tmp_path, monkeypatch, why):
+    path = _write_script(tmp_path, "#!/bin/bash\nvllm serve org/m\n")
+    cmd = str(path)
+    if why in ("file", "folder"):
+        (path if why == "file" else path.parent).chmod(0o777)
+    elif why in ("group", "folder group"):
+        (path if why == "group" else path.parent).chmod(0o775)
+        me = dv.pwd.getpwuid(os.geteuid())
+        monkeypatch.setattr(dv.pwd, "getpwuid", lambda _uid: type(me)((*me[:3], me[3] + 1, *me[4:])))
+    elif why == "owner":
+        real = os.geteuid()
+        monkeypatch.setattr(dv.os, "geteuid", lambda: real + 1)
+        monkeypatch.setattr(dv, "_user_uid", lambda _user: real + 2)
+    elif why == "size":
+        path.write_text(path.read_text() + "#" * dv._SCRIPT_BYTES)
+    elif why == "unreadable":
+        monkeypatch.setattr(dv.os, "open", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
+    elif why == "missing":
+        path.unlink()
+    elif why == "not a shell":
+        path.write_text("#!/usr/bin/perl\nvllm serve org/m\n")
+    elif why == "elf":
+        path.write_bytes(b"\x7fELF\nvllm serve org/m\n")
+    elif why == "-c":
+        cmd = f"/bin/bash -c {path}"
+    elif why == "directory":
+        path.unlink()
+        path.mkdir()
+    assert _detect(tmp_path / "none", units={"llm.service": _unit(cmd, "inactive")}) == dv.Detection()
+
+
+@pytest.mark.parametrize("mine", ["owner", "unit user"])
+def test_script_of_the_agent_or_the_units_user_is_used(tmp_path, monkeypatch, mine):
+    real = os.geteuid()
+    if mine == "unit user":
+        monkeypatch.setattr(dv.os, "geteuid", lambda: real + 1)
+        monkeypatch.setattr(dv, "_user_uid", lambda _user: real)
+    assert _script_det(tmp_path, "#!/bin/sh\nvllm serve org/m\n").unit == "llm.service"
+
+
+@pytest.mark.parametrize("line", ["echo vllm serve org/m", "X=1 echo vllm serve org/m", "printf vllm serve org/m",
+                                  "if true; then echo vllm serve org/m; fi", "# vllm serve org/m",
+                                  "cat <<'EOF'\nvllm serve org/m\nEOF", "vllm bench serve --model org/m"])
+def test_script_that_only_mentions_the_command(tmp_path, line):
+    assert _script_det(tmp_path, f"#!/bin/bash\n{line}\n").found is False
+
+
+def test_growing_script_variables_stay_small(tmp_path):
+    body = "#!/bin/bash\nA=xxxxxxxx\n" + "A=$A$A\n" * 200 + "B=" + "$A" * 5000 + "\nvllm serve org/m --host $A\n"
+    d = _script_det(tmp_path, body)
+    assert (d.model, d.host) == ("org/m", "")
+
+
+@pytest.mark.parametrize("user", ["ai", ""], ids=["other user", "dynamic user"])
+def test_script_service_owns_a_process_deep_below_it(tmp_path, monkeypatch, user):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: os.stat(tmp_path).st_uid)
+    path = _write_script(tmp_path, "#!/bin/bash\nsu other -c start\nexec vllm serve org/m --port 8001\n")
+    root = tmp_path / "proc"
+    _proc(root, 100, [VLLM, "serve", "org/m", "--port", "8001"], _svc("llm.service"), uid=61234, ppid=70)
+    _table(root, (8001, 61234))
+    units = {"llm.service": dict(_unit(str(path), user=user), MainPID="50")}
+    d = _detect(root, units=units, answers={8001: "open"})
+    assert (d.pid, d.unit, d.launch, d.holds_port, d.trusted) == (100, "llm.service", "wrapped", True, True)
+
+
+def test_script_services_cost_no_systemctl_call_each(tmp_path):
+    path = _write_script(tmp_path, "#!/bin/bash\nsleep 1\n")
+    calls = []
+    units = {f"s{n}.service": _unit(str(path), "inactive") for n in range(20)}
+    dv.detect(proc_root=str(tmp_path / "none"), run=_run(units, calls), probe=lambda p, **_: "")
+    assert [c[1] for c in calls] == ["list-unit-files", "list-units", "show"]
+
+
+# ---- more look-alikes than are examined ----
+
+@pytest.mark.parametrize("readable", [True, False])
+def test_server_on_the_saved_port_is_found_among_many(tmp_path, monkeypatch, readable):
+    _crowd(tmp_path, 30)
+    _proc(tmp_path, 900, [VLLM, "serve", "org/real", "--port", "8005"], uid=1001)
+    if readable:
+        (tmp_path / "900" / "fd").mkdir()
+        (tmp_path / "900" / "fd" / "3").symlink_to("socket:[9000]")
+    _table(tmp_path, (8005, 1001))
+    real, read = dv._environ, []
+    monkeypatch.setattr(dv, "_environ", lambda root, pid: read.append(pid) or real(root, pid))
+    d = _detect(tmp_path, 8005, answers={8005: "open"})
+    assert (d.pid, d.port, d.holds_port) == (900, 8005, True)
+    assert len(read) == len(d.candidates) == dv._MAX_OTHERS
+
+
+def test_own_and_listening_look_alikes_come_before_the_rest(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
+    _crowd(tmp_path, 30)
+    _proc(tmp_path, 800, [VLLM, "serve", "org/other", "--port", "8006"], uid=1001)
+    _proc(tmp_path, 900, [VLLM, "serve", "org/mine", "--port", "8005"], uid=1234)
+    _table(tmp_path, (8006, 1001))
+    assert _detect(tmp_path).candidates == [*range(100, 118), 800, 900]
+
+
+def test_crowded_containers_are_counted_before_the_cap(tmp_path):
+    _hidden_rootless(tmp_path, (8000, 1000))
+    for pid in range(200, 225):
+        _rootless(tmp_path, pid, ip="10.89.0.3", listeners=[(8000, 1000)])
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8000): "open"}, 8000)
+    assert (d.port, d.pid, d.holds_port) == (8000, None, False)
+
+
+# ---- the bound address, and who holds the port ----
+
+def _fds(root, pid, *rows):
+    """Let pid hold these rows of the listen table that _table wrote."""
+    (root / str(pid) / "fd").mkdir(exist_ok=True)
+    for row in rows:
+        (root / str(pid) / "fd" / str(row)).symlink_to(f"socket:[{9000 + row}]")
+
+
+@pytest.mark.parametrize("rows,mine,listen", [
+    ([(8000, 1234)], (0,), "0.0.0.0"), ([(8000, 1234, "::"), (8000, 1234)], (0, 1), "::"),
+    ([(8000, 1234, "127.0.0.1")], (0,), "127.0.0.1"),
+    ([(8000, 1234, "127.0.0.1"), (8000, 1234, "192.0.2.10")], (0, 1), "127.0.0.1"),
+    ([(8001, 1234)], (0,), ""), ([], (), "")])
+@pytest.mark.parametrize("readable", [True, False])
+def test_listen_address(tmp_path, rows, mine, listen, readable):
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m"], uid=1234)
+    _table(tmp_path, *(r if i in mine else (r[0], 77, *r[2:]) for i, r in enumerate(rows)))
+    if readable:
+        _fds(tmp_path, 100, *mine)
+    assert _detect(tmp_path).listen == listen
+
+
+def test_listen_address_is_the_servers_own_socket(tmp_path):
+    _ip_table(tmp_path, "", *HOST_IPS)
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m", "--host", "192.0.2.10"], uid=1234)
+    _table(tmp_path, (8000, 1234, "127.0.0.1"), (8000, 1234, "192.0.2.10"))
+    _fds(tmp_path, 100, 1)
+    d = _detect(tmp_path, answers={8000: "open"})
+    assert (d.api_url, d.listen, d.holds_port) == ("http://192.0.2.10:8000", "192.0.2.10", True)
+
+
+def test_listen_address_of_services_and_containers(tmp_path):
+    units = {"v.service": _unit(f"{VLLM} serve org/m", user="1001")}
+    _table(tmp_path, (8000, 1001))
+    d = _detect(tmp_path, units=units, answers={8000: "open"})
+    assert (d.listen, d.holds_port, d.trusted) == ("0.0.0.0", True, True)
+    units["v.service"]["ActiveState"] = "inactive"
+    d = _detect(tmp_path, units=units)
+    assert (d.listen, d.holds_port, d.trusted) == ("", False, True)
+    _proc(tmp_path, 100, ["python3", VLLM, "serve", "org/m"], DOCKER, uid=1001)
+    d = _detect(tmp_path, answers={8000: "open"})
+    assert (d.container, d.listen) == (True, "")
+
+
+@pytest.mark.parametrize("held,child,holds", [
+    ((0,), (), True), ((), (0,), True), ((), (), False), ((1,), (), False)],
+    ids=["itself", "descendant", "same user, other process", "another port"])
+def test_visible_process_must_hold_the_port(tmp_path, monkeypatch, held, child, holds):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m"], uid=1234)
+    _proc(tmp_path, 110, ["sh"], uid=1234, ppid=100)
+    _proc(tmp_path, 120, ["worker"], uid=1234, ppid=110)
+    _proc(tmp_path, 130, ["thief"], uid=1234)
+    _table(tmp_path, (8000, 1234), (8001, 1234))
+    _fds(tmp_path, 100, *held)
+    _fds(tmp_path, 120, *child)
+    _fds(tmp_path, 130, *(() if holds else (0,)))
+    d = _detect(tmp_path, answers={8000: "key"})
+    assert (d.pid, d.port, d.identified, d.holds_port, d.trusted) == (100, 8000, True, holds, holds)
+
+
+def test_listener_on_the_used_address_belongs_to_someone_else(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1234)
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m", "--host", "::"], uid=1234)
+    _table(tmp_path, (8000, 1234, "::"), (8000, 1234, "127.0.0.1"))
+    _fds(tmp_path, 100, 0)
+    d = _detect(tmp_path, answers={8000: "key"})
+    assert (d.listen, d.holds_port, d.trusted) == ("::", False, False)
+
+
+@pytest.mark.parametrize("uid,rows,holds", [
+    (1001, [(8000, 1001)], True), (1001, [(8000, 1001), (8000, 1001)], True), (1001, [(8000, 0)], False),
+    (1001, [(8000, 1001), (8000, 0)], False), (1001, [(8001, 1001)], False), (0, [(8000, 0)], True),
+    (0, [(8000, 1001)], False), (1001, None, False)])
+@pytest.mark.parametrize("process", [True, False])
+def test_unreadable_service_is_checked_by_user(tmp_path, uid, rows, holds, process):
+    if process:
+        _proc(tmp_path, 100, [VLLM, "serve", "org/m"], _svc("v.service"), uid=uid)
+    if rows is not None:
+        _table(tmp_path, *rows)
+    d = _detect(tmp_path, units={"v.service": _unit(f"{VLLM} serve org/m", user=str(uid))}, answers={8000: "key"})
+    assert (d.unit, d.running, d.holds_port, d.trusted) == ("v.service", True, holds, holds)
+
+
+@pytest.mark.parametrize("kind,holds", [
+    ("docker-proxy", True), ("root listener", True), ("host network", True), ("exact pasta", True),
+    ("untied pasta", True), ("equal port", True), ("rootlessport", True)])
+def test_container_that_holds_its_port(tmp_path, monkeypatch, kind, holds):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1000)
+    _port_kind(tmp_path, kind)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8000): "key"})
+    assert (d.port, d.holds_port, d.trusted, d.listen) == (8000, holds, holds, "")
+    for kept in ("tcp", "tcp6"):
+        (tmp_path / "net" / kept).write_text("header\n")
+    assert _ask_at(tmp_path, {("127.0.0.1", 8000): "key"})[0].holds_port is False
+
+
+def test_container_at_its_own_address_holds_the_port(tmp_path):
+    _isolated(tmp_path)
+    _routes(tmp_path, BRIDGE)
+    d, _asked = _ask_at(tmp_path, {("172.17.0.2", 8000): "key"})
+    assert (d.holds_port, d.trusted, d.listen) == (True, True, "")
+
+
+@pytest.mark.parametrize("uid,holds", [(2000, True), (0, False)])
+def test_root_container_on_the_host_network(tmp_path, uid, holds):
+    _proc(tmp_path, 100, ["python3", VLLM, "serve", "org/m"], DOCKER, uid=2000)
+    _ip_table(tmp_path, 100, *HOST_IPS)
+    _ip_table(tmp_path, "", *HOST_IPS)
+    _table(tmp_path, (8000, uid))
+    d = _detect(tmp_path, answers={8000: "open"})
+    assert (d.port, d.holds_port, d.trusted) == (8000, holds, holds)
+
+
+def test_root_listener_does_not_stand_for_a_rootless_container(tmp_path):
+    _rootless(tmp_path, listeners=[(8005, 0)])
+    _pasta(tmp_path, 90, "8005:8000", netns="/run/user/1000/netns/n1")
+    _netns(tmp_path, 100, "/run/user/1000/netns/n1")
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8005): "open"})
+    assert (d.port, d.identified, d.holds_port) == (8005, True, False)
+
+
+def test_listen_and_holds_port_are_printed(capsys, monkeypatch):
+    monkeypatch.setattr(dv, "detect", lambda *a, **kw: dv.Detection(found=True, listen="::", holds_port=True))
+    dv.main(["--sh"])
+    out = capsys.readouterr().out.splitlines()
+    assert "VLLM_DETECTED_LISTEN=::" in out and "VLLM_DETECTED_HOLDS_PORT=true" in out
+    dv.main(["--json"])
+    out = json.loads(capsys.readouterr().out)
+    assert (out["listen"], out["holds_port"]) == ("::", True)
+
+
+# ---- root Podman, and processes that end during the check ----
+
+@pytest.mark.parametrize("rows,answer,hint,port,holds", [
+    ([(8000, 0)], "key", None, 8000, True), ([(8005, 0)], "key", 8005, 8005, True),
+    ([(8000, 0)], "", None, 8000, False), ([(8000, 1000)], "key", None, None, False),
+    ([(8000, 0), (8000, 1000)], "key", None, None, False),
+    ([(8000, 0), (8000, 1000, "127.0.0.1")], "key", None, None, False)])
+def test_root_podman_with_a_published_port(tmp_path, rows, answer, hint, port, holds):
+    _isolated(tmp_path, cgroup="0::/machine.slice/libpod-0123.scope/container\n", listeners=rows)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", p): answer for p in (8000, 8005)}, hint)
+    assert (d.port, d.holds_port, d.trusted) == (port, holds, holds)
+
+
+@pytest.mark.parametrize("readable", [True, False])
+@pytest.mark.parametrize("left", ["nothing", "zombie"])
+def test_process_that_ends_during_the_check_is_gone(tmp_path, left, readable):
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m"], uid=1234)
+    _table(tmp_path, (8000, 1234))
+
+    def probe(_port, **_):
+        shutil.rmtree(tmp_path / "100")
+        if left == "zombie":
+            _proc(tmp_path, 100, [], uid=1234)
+            (tmp_path / "100" / "cmdline").write_text("")
+        return "open"
+    if readable:
+        _fds(tmp_path, 100, 0)
+    d = dv.detect(proc_root=str(tmp_path), run=_run(), probe=probe)
+    assert (d.found, d.candidates) == (False, [])
+
+
+def test_unreadable_fd_links_fall_back_to_the_user(tmp_path, monkeypatch):
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m"], uid=1234)
+    _table(tmp_path, (8000, 1234))
+    _fds(tmp_path, 100, 0)
+
+    def denied(path):
+        raise PermissionError(path)
+    monkeypatch.setattr(sys.modules["detect_lms"].os, "readlink", denied)
+    d = _detect(tmp_path, answers={8000: "open"})
+    assert (d.port, d.listen, d.holds_port) == (8000, "0.0.0.0", True)
+
+
+# ---- does a service run vLLM ----
+
+def _runs(root, unit, units, name="v.service"):
+    return dv.runs_vllm(name, proc_root=str(root), run=_run({"v.service": unit} if unit else units))
+
+
+@pytest.mark.parametrize("cmd,want", [
+    (f"{VLLM} serve org/m", "yes"), ("/usr/bin/uv run vllm serve org/m", "yes"),
+    ("/bin/bash -c exec vllm serve org/m", "yes"),
+    ("/usr/bin/docker run -p 8000:8000 vllm/vllm-openai:latest --model org/m", "yes"),
+    ("/usr/sbin/sshd -D", "no"), (f"{VLLM} bench serve", "no"), ("/usr/bin/tail -f /var/log/vllm", "no")])
+@pytest.mark.parametrize("name", ["v.service", "v"])
+def test_runs_vllm_by_its_start_command(tmp_path, cmd, want, name):
+    assert _runs(tmp_path, dict(_unit(cmd, "inactive"), MainPID="0"), None, name) == want
+
+
+@pytest.mark.parametrize("mode,body,want", [
+    (0o755, "exec vllm serve org/m", "yes"), (0o777, "exec vllm serve org/m", "no"), (0o755, "echo vllm serve", "no")])
+def test_runs_vllm_by_its_script(tmp_path, mode, body, want):
+    path = _write_script(tmp_path, f"#!/bin/sh\n{body}\n", mode=mode)
+    assert _runs(tmp_path / "none", dict(_unit(str(path), "inactive"), MainPID="0"), None) == want
+
+
+@pytest.mark.parametrize("mode,want", [(0o644, "yes"), (0o666, "no")])
+def test_runs_vllm_ignores_an_environment_file_others_can_write(tmp_path, mode, want):
+    env = tmp_path / "x.env"
+    env.write_text("ARGS='vllm serve org/m'\n")
+    env.chmod(mode)
+    unit = dict(_unit("/usr/bin/run $ARGS", "inactive", env_files=f"{env} (ignore_errors=no)"), MainPID="0")
+    assert _runs(tmp_path / "none", unit, None) == want
+
+
+@pytest.mark.parametrize("pid,ppid,uid,want", [
+    (50, 1, 1001, "yes"), (100, 50, 1001, "yes"), (100, 50, 0, "yes"),
+    (100, 60, 1001, "no"), (100, 1, 1001, "no"), (100, 50, 1002, "no")],
+    ids=["main process", "child", "root's child", "grandchild", "only in the cgroup", "another user"])
+def test_runs_vllm_by_its_main_process(tmp_path, monkeypatch, pid, ppid, uid, want):
+    monkeypatch.setattr(dv, "_user_uid", lambda _user: 1001)
+    _proc(tmp_path, pid, [VLLM, "serve", "org/m"], _svc("v.service"), uid=uid, ppid=ppid)
+    unit = dict(_unit("/opt/missing.sh"), MainPID="50")
+    assert _runs(tmp_path, unit, None) == want
+    assert _runs(tmp_path, dict(unit, MainPID="0"), None) == "no"
+
+
+def test_runs_vllm_not_for_a_program_another_user_started_as_root(tmp_path):
+    _proc(tmp_path, 100, [VLLM, "serve", "org/m"], _svc("v.service"), ppid=50)
+    (tmp_path / "100" / "status").write_text("Name:\tx\nPPid:\t50\nUid:\t1001\t0\t0\t0\n")
+    assert _runs(tmp_path, dict(_unit("/opt/missing.sh", user=""), MainPID="50"), None) == "no"
+
+
+@pytest.mark.parametrize("name", ["", "-x", "../v", "v service", "v.service\n", "v:1", "v@.service", "v.service;x",
+                                  "llm-systems-agent", "gone"])
+def test_runs_vllm_is_no_for_other_names(tmp_path, name):
+    units = {"v.service": _unit(f"{VLLM} serve org/m"), "llm-systems-agent.service": _unit(f"{VLLM} serve org/m")}
+    assert _runs(tmp_path, None, units, name) == "no"
+
+
+def test_runs_vllm_is_unknown_without_an_answer(tmp_path, monkeypatch):
+    def fails(*_a, **_kw):
+        raise FileNotFoundError("systemctl")
+    assert dv.runs_vllm("v", proc_root=str(tmp_path), run=fails) == "unknown"
+    assert dv.runs_vllm("v", run=lambda c, **_: subprocess.CompletedProcess(c, 1, stdout="", stderr="")) == "unknown"
+    assert _runs(tmp_path, _unit("/opt/missing.sh"), None) == "unknown"
+    monkeypatch.setattr(dv, "_unit_launch", lambda *_a: 1 / 0)
+    assert _runs(tmp_path, _unit(f"{VLLM} serve"), None) == "unknown"
+
+
+@pytest.mark.parametrize("args", [["--runs-vllm", "x.service"], ["--runs-vllm=x.service"]])
+def test_runs_vllm_option(capsys, monkeypatch, args):
+    monkeypatch.setattr(dv, "runs_vllm", lambda unit: f"asked {unit}")
+    assert dv.main(args) == 0 and capsys.readouterr().out == "asked x.service\n"
+
+
+def test_runs_vllm_option_without_a_name():
+    res = subprocess.run([sys.executable, "-I", str(_INSTALL / "detect_vllm.py"), "--runs-vllm"],
+                         capture_output=True, text=True, timeout=60)
+    assert (res.returncode, res.stdout) == (0, "no\n")
+
+
+# ---- limits and rules of the script reader ----
+
+def _launch(body, args=(), env=None):
+    clock = dv._ScriptClock()
+    with clock.script():
+        return dv._script_launch(body, list(args), env or {}, clock)
+
+
+def _port_of(body, **kw):
+    found = _launch(body, **kw)
+    return dv.launch_settings(found.argv, found.env)["port"]
+
+
+def test_script_that_grows_is_dropped_quickly():
+    body = 'A="' + "x " * 2040 + '"\n' + (" ".join(["$A"] * 250) + "\n") * 80 + "vllm serve org/m\n"
+    start = time.monotonic()
+    assert _launch(body).unsure
+    assert _launch("x " * (dv._MAX_WORDS + 1) + "\nvllm serve org/m\n").unsure
+    assert _launch('"$@" ' * 1000 + "\nvllm serve org/m\n", args=["x"] * 1000).unsure
+    assert time.monotonic() - start < 5
+
+
+def test_wrapped_launch_in_a_long_command_is_found_quickly():
+    start = time.monotonic()
+    assert dv._wrapped_args(["-m", "vllm.x"] * 50000 + ["vllm", "serve", "org/m", ";", "x"]) == (["org/m"], False)
+    assert time.monotonic() - start < 5
+
+
+def test_many_slow_scripts_share_one_time_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv, "_SCRIPTS_SECONDS", 0.3)
+    real = dv._shell_commands
+    monkeypatch.setattr(dv, "_shell_commands", lambda *a: time.sleep(0.05) or real(*a))
+    path = _write_script(tmp_path, "#!/bin/bash\necho vllm\n")
+    units = {f"s{n}.service": _unit(str(path), "inactive") for n in range(100)}
+    start = time.monotonic()
+    assert _detect(tmp_path / "none", units=units).found is False
+    assert time.monotonic() - start < 3
+
+
+@pytest.mark.parametrize("word", ["readonly", "declare", "declare -x", "local", "typeset -r", "export"])
+def test_declared_variables_are_recorded(word):
+    assert _port_of(f"{word} P=8005\nvllm serve org/m --port ${{P:-8001}}\n") == 8005
+
+
+@pytest.mark.parametrize("line", [". ./x.env", "source x.env", "eval \"$X\"", "read P", "while read -r P; do :; done",
+                                  "mapfile -t L < x", "printf -v P 8005", "[ -f x ] && . ./x", "getopts p: P"])
+def test_defaults_are_unknown_once_other_code_can_set_them(line):
+    assert _port_of(f"{line}\nvllm serve org/m --port ${{P:-8001}}\n") is None
+    assert _port_of(f"{line}\nP=8002\nvllm serve org/m --port ${{P:-8001}}\n") == 8002
+
+
+@pytest.mark.parametrize("body,port", [
+    ("if x; then P=1; else P=2; fi", None), ("[ -n \"$X\" ] && P=1", None), ("x || P=1", None),
+    ("case $1 in a) P=1;; b) P=2;; esac", None), ("for i in 1 2; do P=$i; done", None), ("for P in 1 2; do :; done", None),
+    ("while x; do\nP=1\ndone", None), ("if x; then unset P; fi", None), ("if x; then if y; then P=1; fi; fi", None),
+    ("if x; then P=8005; fi", None), ("if x; then Q=1; fi", 8005), ("if x; then P=1; fi; P=8006", None), ("P=8006", None), ("P=8005", 8005),
+    ("x &&\n  P=1", None), ("P+=1", None), ("P=(1 2)", None), ("unset P", None)])
+def test_values_set_in_only_some_branches_are_unknown(body, port):
+    assert _port_of(f"P=8005\n{body}\nvllm serve org/m --port ${{P:-8001}}\n") == port
+
+
+@pytest.mark.parametrize("body", ["if x; then\nP=8005\nvllm serve org/m --port $P\nfi", "cd /x && P=8005 && vllm serve org/m --port $P",
+                                  "case x in x) P=8005; vllm serve org/m --port $P;; esac"])
+def test_value_set_in_a_branch_is_unknown_inside_it_too(body):
+    assert _port_of(body) is None
+
+
+@pytest.mark.parametrize("args,port", [
+    ("org/m --host 0.0.0.0", 8000), ("\"$MODEL\" --host 0.0.0.0", 8000), ("org/m --host $H", 8000),
+    ("org/m --host $(hostname)", 8000), ("org/m --port \"\"", None), ("org/m --port=$P", None), ("org/m $ARGS", None),
+    ("$ARGS", None), ("org/m \"${ARGS[@]}\"", None), ("org/m ${P:+--port $P}", None), ("org/m $(cat args)", None),
+    ("org/m --port 8005 $ARGS", 8005)])
+def test_port_that_may_be_in_an_unknown_part_is_unknown(args, port):
+    assert _port_of(f"vllm serve {args}\n") == port
+
+
+@pytest.mark.parametrize("options,found", [
+    ("-o pipefail", True), ("-eo pipefail", True), ("-e -O extglob --", True), ("--rcfile x", True), ("-ec", False),
+    ("-o", False)])
+def test_shell_options_before_the_script(tmp_path, options, found):
+    d = _script_det(tmp_path, "vllm serve org/m\n", f"/bin/bash {options} {{}}")
+    assert d.found is found
+
+
+@pytest.mark.parametrize("folder,mode,found", [("{}", 0o755, True), ("!{}", 0o755, True), ("{}", 0o777, False),
+                                               ("", 0o755, False), ("~", 0o755, False)])
+@pytest.mark.parametrize("name", ["start.sh", "./start.sh"])
+def test_relative_script_in_the_working_directory(tmp_path, folder, mode, found, name):
+    path = _write_script(tmp_path, "vllm serve org/m\n")
+    path.parent.chmod(mode)
+    calls = []
+    units = {"llm.service": dict(_unit(f"/bin/bash {name}", "inactive"), WorkingDirectory=folder.format(path.parent))}
+    d = dv.detect(proc_root=str(tmp_path / "none"), run=_run(units, calls), probe=lambda p, **_: "")
+    assert d.found is found and len(calls) == (4 if found else 3)
+    assert not found or "WorkingDirectory" in calls[-1][-1]
+
+
+def test_script_named_by_the_units_environment(tmp_path):
+    path = _write_script(tmp_path, "vllm serve org/m\n")
+    unit = _unit("/bin/bash ${SCRIPT}", "inactive", env=f"SCRIPT={path}")
+    assert _detect(tmp_path / "none", units={"llm.service": unit}).unit == "llm.service"
+
+
+@pytest.mark.parametrize("lines", [
+    'echo "a <<EOF b"', "echo '<<EOF'", "cat <<< EOF", "cat <<<EOF", "(( X = 1 << EOF ))", "X=$((1 << EOF))"])
+def test_what_is_no_here_document(lines):
+    found = _launch(f"{lines}\nvllm serve org/m --port 8001\n")
+    assert dv.launch_settings(found.argv, found.env)["model"] == "org/m"
+
+
+@pytest.mark.parametrize("line", [">&2 echo vllm serve org/no", "> /dev/null vllm serve org/m --port 8001",
+                                  "vllm serve org/m > log --port 8001"])
+def test_redirections_are_left_out(line):
+    assert _port_of(f"{line}\nvllm serve org/m --port 8001\n") == 8001
+
+
+def test_runs_vllm_only_as_the_first_argument(capsys, monkeypatch):
+    monkeypatch.setattr(dv, "runs_vllm", lambda unit: "yes")
+    monkeypatch.setattr(dv, "detect", lambda *a, **kw: dv.Detection())
+    dv.main(["--unit", "--runs-vllm", "--sh"])
+    dv.main(["--sh", "--runs-vllm", "x"])
+    out = capsys.readouterr().out
+    assert "yes" not in out and out.count("VLLM_DETECTED_FOUND=false") == 2
+
+
+# ---- a script that could not be followed ----
+
+_LONG = "#!/bin/bash\nvllm serve org/m --port 8001\n" + "#" * dv._SCRIPT_BYTES
+
+
+def _slow(tmp_path, body=_LONG, name="long.sh"):
+    return _write_script(tmp_path, body, name)
+
+
+@pytest.mark.parametrize("body,want", [
+    (_LONG, "unknown"), ("#!/bin/bash\n" + "#" * dv._SCRIPT_BYTES, "no"), ("#!/bin/bash\n" + "x\n" * 40000 + "vllm", "unknown"),
+    ("#!/bin/bash\n" + "x " * 3000 + "\nvllm serve org/m\n", "unknown")])
+def test_runs_vllm_with_a_script_beyond_the_limits(tmp_path, body, want):
+    assert _runs(tmp_path / "none", dict(_unit(str(_slow(tmp_path, body)), "inactive"), MainPID="0"), None) == want
+
+
+def test_runs_vllm_when_time_runs_out_or_the_reader_fails(tmp_path, monkeypatch):
+    path = _write_script(tmp_path, "#!/bin/sh\nvllm serve org/m\n")
+    unit = dict(_unit(str(path), "inactive"), MainPID="0")
+    with monkeypatch.context() as m:
+        m.setattr(dv, "_SCRIPT_SECONDS", 0)
+        assert _runs(tmp_path / "none", unit, None) == "unknown"
+    with monkeypatch.context() as m:
+        m.setattr(dv, "_shell_commands", lambda *_a: 1 / 0)
+        assert _runs(tmp_path / "none", unit, None) == "unknown"
+    with monkeypatch.context() as m:
+        m.setattr(dv.os, "open", lambda *a, **kw: (_ for _ in ()).throw(PermissionError()))
+        assert _runs(tmp_path / "none", unit, None) == "unknown"
+    path.chmod(0o777)
+    assert _runs(tmp_path / "none", unit, None) == "no"
+
+
+def test_runs_vllm_by_the_process_when_the_script_is_too_long(tmp_path):
+    root = tmp_path / "proc"
+    _proc(root, 50, [VLLM, "serve", "org/m"], _svc("v.service"))
+    assert _runs(root, dict(_unit(str(_slow(tmp_path)), user=""), MainPID="50"), None) == "yes"
+
+
+@pytest.mark.parametrize("given", [True, False])
+@pytest.mark.parametrize("hint", ["", "llm.service"])
+@pytest.mark.parametrize("name", [VLLM, "VLLM::APIServer"])
+def test_process_of_a_service_with_a_too_long_script_keeps_it(tmp_path, monkeypatch, given, hint, name):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: os.stat(tmp_path).st_uid)
+    root = tmp_path / "proc"
+    argv = [name, "serve", "org/m", "--port", "8001"] if name == VLLM else [name]
+    _proc(root, 100, argv, _svc("llm.service"), uid=61234, ppid=70)
+    _table(root, (8001, 61234))
+    units = {"llm.service": dict(_unit(str(_slow(tmp_path))), MainPID="50")}
+    d = _detect(root, 8001, hint, units=units, answers={8001: "open"}, unit_given=given)
+    assert (d.pid, d.unit, d.launch, d.trusted) == (100, "llm.service", "wrapped", bool(given and hint and d.holds_port))
+    assert name != VLLM or (d.port, d.holds_port) == (8001, True)
+
+
+def test_process_keeps_its_unit_when_the_script_reader_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv, "_script_launch", lambda *_a: 1 / 0)
+    path = _write_script(tmp_path, "#!/bin/sh\nvllm serve org/m\n")
+    _proc(tmp_path / "proc", 100, [VLLM, "serve", "org/m"], _svc("llm.service"), ppid=70)
+    d = _detect(tmp_path / "proc", units={"llm.service": dict(_unit(str(path)), MainPID="50")})
+    assert (d.pid, d.unit) == (100, "llm.service")
+
+
+def test_stopped_service_with_a_too_long_script_shows_only_when_configured(tmp_path):
+    units = {"llm.service": _unit(str(_slow(tmp_path)), "inactive")}
+    assert _detect(tmp_path / "none", units=units) == dv.Detection()
+    for given in (True, False):
+        d = _detect(tmp_path / "none", 8000, "llm", units=units, unit_given=given)
+        assert (d.found, d.unit, d.running, d.launch, d.port, d.api_url, d.model, d.trusted) == (
+            True, "llm.service", False, "wrapped", None, "", "", given)
+
+
+@pytest.mark.parametrize("running", [True, False])
+def test_other_scripts_do_not_use_up_the_configured_services_time(tmp_path, monkeypatch, running):
+    path = _write_script(tmp_path, "#!/bin/sh\nvllm serve org/m --port 8001\n")
+    if running:
+        _proc(tmp_path / "proc", 100, [VLLM, "serve", "org/m", "--port", "8001"], _svc("llm.service"), ppid=70)
+    monkeypatch.setattr(dv._ScriptClock, "__init__", _first_clock_is_used_up(dv._ScriptClock.__init__))
+    units = {"llm.service": dict(_unit(str(path), "active" if running else "inactive"), MainPID="50")}
+    d = _detect(tmp_path / "proc", None, "llm", units=units)
+    assert (d.unit, d.model, d.port, d.launch) == ("llm.service", "org/m", 8001, "wrapped")
+
+
+def _first_clock_is_used_up(real):
+    made = []
+
+    def init(self):
+        real(self)
+        self.left = 2.0 if made else 0.0
+        made.append(1)
+    return init
+
+
+@pytest.mark.parametrize("body,port", [
+    ("x && { Q=1; P=1; }", None), ("x || { Q=1\nP=1\n}", None), ("{ Q=1; P=8006; }", None),
+    ("x && { Q=1; }; P=8006", None), ("x && { { P=1; }; Q=1; }", None), ("x && (Q=1; P=1)", None), ("(P=1)", None),
+    ("f() { Q=1; }", 8005), ("function f { P=1; }", None), ("function f {\n  P=1\n}", None), ("function f() {\nP=1\n}", None),
+    ("function f { Q=1; }", 8005), ("(cd /x && ls)\nQ=1", 8005)])
+def test_groups_after_and_or_stay_conditional(body, port):
+    assert _port_of(f"P=8005\n{body}\nvllm serve org/m --port $P\n") == port
+
+
+@pytest.mark.parametrize("doc", ["cat <<EOF\nvllm serve org/help\nEOF", "cat <<-'E F'\nx\n\tE F", "cat > x << A\nA"])
+def test_a_here_document_ends_the_reading(tmp_path, doc):
+    assert _launch(f"{doc}\nvllm serve org/m --port 8001\n").unsure
+    assert _port_of(f"vllm serve org/m --port 8001\n{doc}\n") == 8001
+    path = _write_script(tmp_path, f"#!/bin/sh\n{doc}\nvllm serve org/m\n")
+    assert _runs(tmp_path / "none", dict(_unit(str(path), "inactive"), MainPID="0"), None) == "unknown"
+
+
+def test_a_variable_that_is_set_once_or_to_the_same_value_is_known():
+    assert _port_of("P=8005\nP=8005\nvllm serve org/m --port $P\n") == 8005
+    assert _port_of("P=8005\nvllm serve org/m --port $P\n", env={"P": "1"}) == 8005
+
+
+def test_a_subshell_and_a_function_end_where_they_close():
+    assert _port_of("(cd /x && ls)\nP=8005\nvllm serve org/m --port ${P:-8001}\n") == 8005
+    assert _port_of("x && (y)\nP=8005\nvllm serve org/m --port $P\n") == 8005
+    assert _port_of("x && (y) && P=8005\nvllm serve org/m --port $P\n") is None
+    launch = _launch("function setup {\n  export VLLM_API_KEY=other\n}\nvllm serve org/m\n")
+    assert dv.find_key(launch.argv, launch.env) == ""
+
+
+def test_eval_that_starts_vllm():
+    assert _port_of("eval exec vllm serve org/m --port 8001\n") == 8001
+    assert _port_of("P=1; eval vllm serve org/m --port '$P'\n") is None
+
+
+@pytest.mark.parametrize("first,want", [("#!/bin/bash", "unknown"), ("\x7fELF", "no")])
+def test_runs_vllm_with_a_script_too_large_to_search(tmp_path, first, want):
+    path = _slow(tmp_path, f"{first}\n" + "#" * dv._SEARCH_BYTES + "\nvllm serve org/m\n")
+    assert _runs(tmp_path / "none", dict(_unit(str(path), "inactive"), MainPID="0"), None) == want
+
+
+# ---- rootless Docker, slirp4netns and Podman without its own cgroup ----
+
+ROOTLESS_DOCKER = ROOTLESS.replace("libpod-0123", "docker-0123")
+
+
+def _rootless_docker(root, *published, proxy_uid=1000, driver="rootlesskit"):
+    """Rootless Docker with a vLLM on container port 8000; published are (host port, container address, its port)."""
+    _rootless(root, ip="172.17.0.2", listeners=[(p, 1000, ip) for p, _, _ in published for ip in ("0.0.0.0", "::")])
+    (root / "100" / "cgroup").write_text(ROOTLESS_DOCKER)
+    _proc(root, 80, ["rootlesskit", "--state-dir=/run/user/1000/dockerd-rootless", "dockerd-rootless.sh"], uid=1000)
+    if driver == "slirp4netns":
+        _proc(root, 81, ["slirp4netns", "--mtu", "65520", "-r", "3", "85", "tap0"], uid=1000)
+    pid = 40
+    for host, ip, port in published:
+        for host_ip in ("0.0.0.0", "::") if proxy_uid is not None else ():
+            _proc(root, pid, ["/usr/bin/rootlesskit-docker-proxy", "-proto", "tcp", "-host-ip", host_ip, "-host-port",
+                              str(host), "-container-ip", ip, "-container-port", str(port)], uid=proxy_uid)
+            _proc(root, pid + 1, ["docker-proxy", "-container-ip", ip, "-container-port", str(port), "-host-ip",
+                                  "127.0.0.1" if driver == "rootlesskit" else "10.0.2.100", "-host-port", str(host),
+                                  "-proto", "tcp"], uid=proxy_uid, ppid=pid)
+            pid += 2
+
+
+@pytest.mark.parametrize("driver", ["rootlesskit", "slirp4netns"])
+@pytest.mark.parametrize("answer", ["key", "unclear", ""])
+def test_rootless_docker_with_a_published_port(tmp_path, monkeypatch, driver, answer):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1000)
+    _rootless_docker(tmp_path, (8001, "172.17.0.2", 8000), (8002, "172.17.0.3", 8000), driver=driver)
+    d, asked = _ask_at(tmp_path, {("127.0.0.1", 8001): answer, ("127.0.0.1", 8002): "open"})
+    assert (d.pid, d.container, d.api_url, d.identified) == (100, True, "http://127.0.0.1:8001", answer == "key")
+    assert (d.holds_port, d.trusted, asked) == (True, True, [("127.0.0.1", 8001)])
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1001)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8001): answer})
+    assert (d.port, d.holds_port, d.trusted) == (8001, True, False)
+
+
+def test_rootless_docker_port_held_by_someone_else(tmp_path):
+    _rootless_docker(tmp_path, (8001, "172.17.0.2", 8000))
+    _table(tmp_path, (8001, 1001))
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8001): "open"})
+    assert (d.port, d.holds_port) == (None, False)
+
+
+def test_proxies_of_other_users_do_not_count(tmp_path):
+    _rootless_docker(tmp_path, (8001, "172.17.0.2", 8000), proxy_uid=1001)
+    _table(tmp_path, (8001, 1001))
+    assert _ask_at(tmp_path, {("127.0.0.1", 8001): "open"})[0].port is None
+    (tmp_path / "100" / "cgroup").write_text(DOCKER)
+    assert _ask_at(tmp_path, {("127.0.0.1", 8001): "open"})[0].port is None
+
+
+@pytest.mark.parametrize("driver", ["rootlesskit", "slirp4netns"])
+def test_rootless_docker_without_a_proxy_process(tmp_path, driver):
+    _rootless_docker(tmp_path, (8001, "172.17.0.2", 8000), proxy_uid=None, driver=driver)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8001): "open"})
+    assert (d.pid, d.port, d.holds_port) == (100, 8001, True)
+
+
+def test_unpublished_rootless_container_has_no_port(tmp_path):
+    _rootless_docker(tmp_path, (8001, "172.17.0.3", 80))
+    _proc(tmp_path, 300, [VLLM, "serve", "org/plain"], uid=1000)
+    _table(tmp_path, (8001, 1000), (8000, 1000))
+    answers = {("127.0.0.1", 8001): "open", ("127.0.0.1", 8000): "open"}
+    d, asked = _ask_at(tmp_path, answers)
+    assert (d.pid, d.container, asked) == (300, False, [("127.0.0.1", 8000)])
+    shutil.rmtree(tmp_path / "300")
+    _table(tmp_path, (8001, 1000))
+    d, asked = _ask_at(tmp_path, answers)
+    assert (d.pid, d.port, asked) == (100, None, [])
+
+
+def _slirp(root, pid, name, *inodes):
+    _proc(root, pid, ["/usr/bin/slirp4netns", "--disable-host-loopback", "--mtu=65520", "-c", "-r", "3",
+                      "--netns-type=path", f"/run/user/1000/netns/{name}", "tap0"], uid=1000)
+    if inodes:
+        (root / str(pid) / "fd").mkdir()
+    for i, inode in enumerate(inodes):
+        (root / str(pid) / "fd" / str(i)).symlink_to(f"socket:[{inode}]")
+
+
+def test_podman_with_the_slirp4netns_port_handler(tmp_path):
+    _rootless(tmp_path, ip="10.0.2.100", listeners=[(8001, 1000)])
+    _slirp(tmp_path, 90, "netns-1")
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8001): "key"})
+    assert (d.pid, d.api_url, d.holds_port) == (100, "http://127.0.0.1:8001", True)
+
+
+def test_slirp4netns_is_tied_to_its_container(tmp_path):
+    for pid, name in ((100, "n1"), (200, "n2")):
+        _rootless(tmp_path, pid, ip="10.0.2.100", listeners=[(8001, 1000), (8002, 1000)])
+        _slirp(tmp_path, pid - 10, name, 9000 if pid == 100 else 9001)
+        _netns(tmp_path, pid, f"/run/user/1000/netns/{name}")
+    for pid, other in ((100, "n2"), (200, "n1")):
+        (tmp_path / str(pid + 1) / "root/run/user/1000/netns" / other).write_text("")
+    both = {("127.0.0.1", 8001): "open", ("127.0.0.1", 8002): "open"}
+    for hint, pid in ((8001, 100), (8002, 200)):
+        d, _asked = _ask_at(tmp_path, both, hint)
+        assert (d.pid, d.port, d.holds_port) == (pid, hint, True)
+    (tmp_path / "200" / "cmdline").write_bytes(b"other\0")
+    (tmp_path / "90" / "fd" / "0").unlink()
+    d, asked = _ask_at(tmp_path, both, 8002)
+    assert (d.pid, d.port, asked) == (100, None, [])
+
+
+SCOPE = "0::/user.slice/user-1000.slice/session-21.scope\n"
+
+
+def _cgroupfs(root, cgroup=SCOPE):
+    """Rootless Podman without its own cgroup, published on 8001 through pasta."""
+    _rootless(root, listeners=[(8001, 1000)])
+    (root / "100" / "cgroup").write_text(cgroup)
+    _pasta(root, 90, "8001-8001:8000-8000")
+
+
+def test_podman_without_its_own_cgroup_is_a_container(tmp_path, monkeypatch):
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1000)
+    _cgroupfs(tmp_path)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8001): "key"})
+    assert (d.pid, d.container, d.unit, d.port, d.listen) == (100, True, "", 8001, "")
+    assert (d.identified, d.holds_port, d.trusted) == (True, True, True)
+    monkeypatch.setattr(dv.os, "geteuid", lambda: 1001)
+    assert _ask_at(tmp_path, {("127.0.0.1", 8001): "key"})[0].trusted is False
+
+
+@pytest.mark.parametrize("cgroup", [_svc("v.service"), _svc("cron.service"),
+                                    SCOPE.replace("session-21.scope", "user@1000.service/app.slice/v.service")])
+def test_service_with_a_private_network_is_no_container(tmp_path, cgroup):
+    _cgroupfs(tmp_path, cgroup)
+    units = {"v.service": _unit(f"{VLLM} serve org/m")} if cgroup == _svc("v.service") else {
+        "cron.service": dict(_unit("/usr/sbin/cron"), MainPID="1")}
+    d, _asked = _ask_at(tmp_path, {}, units=units)
+    assert (d.pid, d.container) == (100, False)
+
+
+@pytest.mark.parametrize("missing", ["100", ""])
+def test_process_whose_network_cannot_be_compared_is_no_container(tmp_path, missing):
+    _cgroupfs(tmp_path)
+    (tmp_path / missing / "net" / "tcp").unlink()
+    assert _ask_at(tmp_path, {})[0].container is False
+
+
+def test_hand_started_process_on_this_network_is_no_container(tmp_path):
+    _cgroupfs(tmp_path)
+    (tmp_path / "100" / "net" / "tcp").unlink()
+    os.link(tmp_path / "net" / "tcp", tmp_path / "100" / "net" / "tcp")
+    assert _ask_at(tmp_path, {})[0].container is False
+
+
+# ---- start commands that hide what they run ----
+
+_HIDDEN = ["docker compose up", "docker start -a vllm", "podman start -a vllm-openai", "docker-compose up", "podman-compose up",
+           "docker exec x run", "docker run --rm $IMAGE", "docker run --gpus all localhost/my-vllm:1", "docker run --rm -it",
+           "python3 /opt/llm/serve.py", "python -m my.server", "node server.js", "uv run serve.py",
+           "conda run -n x python serve.py", "env X=1 /opt/run", "nohup /opt/run", "sudo -u x /opt/run", "runuser -u x /opt/run",
+           "su x -c /opt/run", "tini -- /opt/run"]
+_SHOWN = ["docker run --rm -p 80:80 nginx:latest", "docker run --name vllm someother/image", "podman run -d someother/image serve",
+          "docker run --name=vllm -e A=b -it nginx vllm", "sshd -D", "cron -f", "nginx -g vllm", "tail -f /var/log/vllm"]
+
+
+@pytest.mark.parametrize("cmd,want", [(c, "unknown") for c in _HIDDEN] + [(c, "no") for c in _SHOWN])
+@pytest.mark.parametrize("how", ["direct", "script", "bash -c"])
+def test_runs_vllm_with_a_command_that_may_hide_it(tmp_path, cmd, want, how):
+    start = f"/usr/bin/{cmd}"
+    if how == "script":
+        start = str(_write_script(tmp_path, f"#!/bin/sh\nset -e\ncd /srv && exec {cmd}\n"))
+    elif how == "bash -c":
+        start = f"/bin/bash -c exec {cmd}"
+    assert _runs(tmp_path / "none", dict(_unit(start, "inactive"), MainPID="0"), None) == want
+
+
+@pytest.mark.parametrize("cmd", ["/usr/bin/docker compose up", "/usr/bin/python3 /opt/llm/serve.py"])
+def test_runs_vllm_sees_the_process_behind_a_hidden_command(tmp_path, cmd):
+    _proc(tmp_path, 50 if "python" in cmd else 100, [VLLM, "serve", "org/m"], _svc("v.service"), ppid=50)
+    assert _runs(tmp_path, dict(_unit(cmd, user=""), MainPID="50"), None) == "yes"
+
+
+@pytest.mark.parametrize("first,mode,want", [
+    ("#!/usr/bin/python3", 0o755, "unknown"), ("#!/usr/bin/env node", 0o755, "unknown"),
+    ("#!/usr/bin/python3", 0o777, "no"), ("#!/bin/sh", 0o755, "no"), ("plain text", 0o755, "no")])
+def test_runs_vllm_with_a_program_of_an_interpreter(tmp_path, first, mode, want):
+    path = _write_script(tmp_path, f"{first}\nstart()\n", "serve", mode)
+    assert _runs(tmp_path / "none", dict(_unit(str(path), "inactive"), MainPID="0"), None) == want
+
+
+@pytest.mark.parametrize("line,want", [("{} x", "unknown"), ("bash {}", "unknown"), ("$RUN x", "unknown"),
+                                       ("RUN=/usr/bin/true; $RUN x", "no"), ("echo docker compose up", "no")])
+def test_runs_vllm_with_a_script_that_calls_something_else(tmp_path, line, want):
+    inner = _write_script(tmp_path, "#!/bin/sh\nvllm serve org/m\n", "inner.sh")
+    path = _write_script(tmp_path, f"#!/bin/sh\n{line.format(inner)}\n")
+    assert _runs(tmp_path / "none", dict(_unit(str(path), "inactive"), MainPID="0"), None) == want
+
+
+# ---- a vLLM outside the container on the same port ----
+
+@pytest.mark.parametrize("uid", [1000, 1001])
+@pytest.mark.parametrize("readable", [True, False])
+def test_host_network_container_keeps_its_port_beside_a_look_alike(tmp_path, uid, readable):
+    _proc(tmp_path, 100, ["python3", VLLM, "serve", "org/m"], ROOTLESS, uid=1000)
+    _ip_table(tmp_path, 100, *HOST_IPS)
+    _ip_table(tmp_path, "", *HOST_IPS)
+    _proc(tmp_path, 300, [VLLM, "serve", "org/fake"], uid=uid)
+    _table(tmp_path, (8000, 1000))
+    if readable:
+        _fds(tmp_path, 100, 0)
+        _fds(tmp_path, 300)
+    procs = dv._scan(str(tmp_path), _run(), open, "", True, dv._ScriptClock())[0]
+    now = dv._Pass(None, [], [], str(tmp_path), lambda p, **_: "open")
+    now.rootless, now.plain = procs[:1], {8000: procs[1:]}
+    det, answer = now.from_proc(procs[0])
+    assert (det.pid, det.port, det.holds_port, answer) == (100, 8000, True, "open")
+
+
+@pytest.mark.parametrize("uid,fds,port", [
+    (1001, None, 8000), (1000, (), 8000), (1000, (0,), None), (1000, None, None)],
+    ids=["another user", "does not hold it", "holds it", "its user holds it"])
+def test_isolated_container_loses_only_a_port_a_plain_vllm_holds(tmp_path, uid, fds, port):
+    _rootless(tmp_path, ip="10.89.0.2", listeners=[(8000, 1000)])
+    _proc(tmp_path, 300, [VLLM, "serve", "org/plain"], uid=uid)
+    if fds is not None:
+        _fds(tmp_path, 300, *fds)
+    d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8000): "open"})
+    assert (d.pid, d.port) == ((100, 8000) if port else (300, 8000))

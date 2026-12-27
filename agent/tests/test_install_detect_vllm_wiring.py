@@ -23,7 +23,7 @@ import detect_vllm as dv  # noqa: E402
 FUNCS = ("_yaml_scalar", "_saved_vllm", "_vllm_saved_off", "_resolved_vllm_unit", "_vllm_unit_exists",
          "_vllm_detected", "_vllm_has_service", "_vllm_grant_wanted", "_run_detect_vllm_py", "_printable",
          "_vllm_owns_port", "_find_vllm_for_update", "_vllm_summary_line", "_vllm_set_overrides", "_grant_vllm_journal_access",
-         "_propose_agent_user", "_detect_vllm", "_write_vllm_off")
+         "_propose_agent_user", "_detect_vllm", "_write_vllm_off", "_runs_vllm", "_choose_vllm_rights")
 KEY_LINE = "This server needs an API key."
 
 
@@ -53,11 +53,12 @@ def _script(tmp_path: Path, fake: str, body: str, pre: str) -> list:
     (tmp_path / "inst").mkdir(exist_ok=True)
     return ["bash", "-c", "\n".join([
         "set -euo pipefail",
-        f"TMPL_DIR={tmp_path} INSTALL_DIR={tmp_path}/inst CALLS={tmp_path}/calls SUDO=''",
+        f"TMPL_DIR={tmp_path} INSTALLER_DIR={tmp_path} INSTALL_DIR={tmp_path}/inst CALLS={tmp_path}/calls SUDO=''",
         "AGENT_OS=linux ENABLE_VLLM=false INSTALL_VLLM=false VLLM_FLAG_EXPLICIT=false USER_ARG=llmsys",
         "VLLM_SYSTEMD_UNIT_OVERRIDE='' VLLM_API_URL_OVERRIDE='' VLLM_VENV_DIR=/opt/vllm",
         "_user_exists() { case \"$1\" in vllm|ana|llama|llmsys|root|0|1000) ;; *) return 1 ;; esac; }",
         "systemctl() { return 1; }", "_vllm_rule_installed() { return 1; }",
+        "_granted_vllm_unit() { :; }", "_root_helper_ours() { return 1; }",
         "usermod() { echo \"usermod $*\" >> \"$CALLS\"; }",
         "_ok() { echo \"ok: $*\"; }", "_warn() { echo \"warn: $*\"; }",
         *(_func(f) for f in FUNCS), pre, body,
@@ -134,7 +135,10 @@ def _privileges(tmp_path: Path, out: str, look: str = "_detect_vllm") -> dict:
     _run(tmp_path, out, "\n".join([
         "visudo() { return 0; }",
         f'install() {{ [[ "$*" == *" -d "* || "$1" == -d ]] || cp "${{@: -2:1}}" "{placed}/$(basename "${{@: -1}}")"; }}',
-        _func("_resolved_llama_unit"), _func("_subst_tokens"), _func("_apply_sudoers_and_wrapper")]),
+        f'mv() {{ command mv -f "{placed}/$(basename "$2")" "{placed}/$(basename "$3")"; }}',
+        "_root_helpers_copy() { :; }",
+        *(_func(f) for f in ("_resolved_llama_unit", "_subst_tokens", "_install_root_file", "_install_svcconfig_helper",
+                             "_render_sudoers", "_apply_sudoers_and_wrapper"))]),
         f"{look}\n_apply_sudoers_and_wrapper\n_grant_vllm_journal_access")
     return {f.name: f.read_text() for f in placed.iterdir()}
 
@@ -178,10 +182,11 @@ def test_detector_gets_the_agents_defaults_or_the_saved_values(tmp_path):
     cmd = _script(tmp_path, fake, 'eval "ARGS="; _detect_vllm; echo "ARGS=$ARGS"', "")
     r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
     assert "ARGS=--port 8000 --unit vllm.service --sh" in r.stdout, r.stdout + r.stderr
-    (tmp_path / "inst" / "agent_config.yaml").write_text(
-        'VLLM_API_URL: "http://localhost:8123/"\nVLLM_SYSTEMD_UNIT: "saved"\n')
-    r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
-    assert "ARGS=--port 8123 --unit saved.service --sh" in r.stdout, r.stdout + r.stderr
+    for url, port in (("http://localhost:8123/", 8123), ("http://localhost:8123/v1", 8123), ("host:8123", 8123),
+                      ("http://[::1]:8123/v1/", 8123), ("http://localhost/v1:99", 8000)):
+        (tmp_path / "inst" / "agent_config.yaml").write_text(f'VLLM_API_URL: "{url}"\nVLLM_SYSTEMD_UNIT: "saved"\n')
+        r = subprocess.run(cmd, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+        assert f"ARGS=--port {port} --unit saved.service --sh" in r.stdout, r.stdout + r.stderr
 
 
 def test_saved_service_is_not_replaced(tmp_path):
@@ -683,8 +688,218 @@ def test_functions_used_by_update_are_defined_before_it():
     text = INSTALL_SH.read_text()
     start = text.index("\nif $DO_UPDATE; then")
     for name in ("_run_detect_vllm_py", "_find_vllm_for_update", "_grant_vllm_journal_access", "_saved_vllm", "_vllm_saved_off",
-                 "_write_vllm_off", "_run_as"):
+                 "_write_vllm_off", "_run_as", "_runs_vllm", "_granted_vllm_unit", "_choose_vllm_rights",
+                 "_root_helper_ours", "_install_root_file", "_install_svcconfig_helper", "_render_sudoers",
+                 "_root_helpers_copy"):
         assert text.index(f"\n{name}() {{") < start, name
+
+
+# ---- a service only the config names ----
+
+def _rights(tmp_path: Path, said: str, pre: str = "", rule: str = "", look: str = "_detect_vllm",
+            saved: str = 'VLLM_ENABLED: true\nVLLM_SYSTEMD_UNIT: "ssh.service"\n') -> tuple:
+    """(the service allowed or '', the calls) when the detector says this about ssh.service; `rule` was allowed before."""
+    _saved(tmp_path, saved)
+    pre = "\n".join([
+        f'_runs_vllm() {{ echo "asked $1" >> "$CALLS"; [[ "$1" == ssh.service ]] && printf %s {said} || printf yes; }}',
+        f"_vllm_rule_installed() {{ [[ -n '{rule}' ]]; }}", f"_granted_vllm_unit() {{ printf %s '{rule}'; }}",
+        "_root_helper_ours() { return 0; }",
+        'rm() { [[ "$*" != *svcconfig-apply* ]] || echo "rm $*" >> "$CALLS"; }',
+        '_warn() { echo "warn: $*" >> "$CALLS"; }', pre])
+    got = _privileges(tmp_path, _lines(), f"{pre}\n{look}")
+    rules = got["llm-systems-agent"]
+    m = re.search(r"systemctl stop (\S+),", rules.split("Cmnd_Alias LSA_VLLM", 1)[1]) if "LSA_VLLM" in rules else None
+    unit, helper, calls = m.group(1) if m else "", got.get("llm-vllm-svcconfig-apply", ""), _calls(tmp_path)
+    assert (f"UNIT_PATH='/etc/systemd/system/{unit}'" in helper) if unit else not helper
+    assert ("rm -f /usr/local/sbin/llm-vllm-svcconfig-apply" in calls) is (not unit)
+    return unit, calls
+
+
+@pytest.mark.parametrize("look", LOOKS)
+@pytest.mark.parametrize("said,rule,want,warned", [
+    ("yes", "", "ssh.service", ""), ("no", "", "", "service ssh.service does not run vLLM"),
+    ("unknown", "", "", "could not be checked"), ("no", "ssh.service", "", "service ssh.service does not run vLLM"),
+    ("unknown", "ssh.service", "ssh.service", "could not be checked"),
+    ("no", "my-vllm.service", "my-vllm.service", "ssh.service does not run vLLM"),
+    ("unknown", "my-vllm.service", "my-vllm.service", "could not be checked"),
+    ("no", "vllm.service", "vllm.service", "ssh.service does not run vLLM")])
+def test_a_service_from_the_config_must_run_vllm(tmp_path, look, said, rule, want, warned):
+    unit, calls = _rights(tmp_path, said, rule=rule, look=look)
+    assert unit == want
+    assert calls.count("warn: ") == (1 if warned else 0) and warned in calls
+    assert GROUP in calls
+
+
+def test_the_unit_flag_needs_no_check(tmp_path):
+    unit, calls = _rights(tmp_path, "no", "VLLM_SYSTEMD_UNIT_OVERRIDE=ssh.service", look=":")
+    assert unit == "ssh.service" and "asked" not in calls
+
+
+@pytest.mark.parametrize("pre", ["VLLM_FLAG_EXPLICIT=true ENABLE_VLLM=true", "INSTALL_VLLM=true"])
+@pytest.mark.parametrize("said,want", [("no", ""), ("unknown", ""), ("yes", "ssh.service")])
+def test_the_other_flags_do_not_vouch_for_the_configs_service(tmp_path, pre, said, want):
+    unit, calls = _rights(tmp_path, said, pre, look=":")
+    assert unit == want and "asked ssh.service" in calls
+
+
+@pytest.mark.parametrize("pre", ["VLLM_FLAG_EXPLICIT=true ENABLE_VLLM=true", "INSTALL_VLLM=true"])
+def test_the_other_flags_still_allow_the_default_service(tmp_path, pre):
+    unit, calls = _rights(tmp_path, "no", pre, look=":", saved="")
+    assert unit == "vllm.service" and "asked" not in calls
+
+
+# ---- a step that fails ----
+
+SBIN, RULES = "/usr/local/sbin/", "/etc/sudoers.d/llm-systems-agent"
+
+
+def _old(rule: str) -> str:
+    return f"# Managed by llm-systems-agent installer. old {rule}\n"
+
+
+def _apply_with_failure(tmp_path: Path, step: str, broken: "str | tuple", rule: str = "", unit: str = "mine.service") -> tuple:
+    """(succeeded, files by name) of a run where install or mv fails for the file or files `broken`."""
+    root = tmp_path / "root"
+    folders = [root / "etc/sudoers.d", root / "usr/local/sbin"]
+    for d in folders:
+        d.mkdir(parents=True)
+    for f in ("llm-systems-agent", "llm-svcconfig-apply", "llm-vllm-svcconfig-apply") if rule else ():
+        (folders[f != "llm-systems-agent"] / f).write_text(_old(rule))
+    for f in ("llm-systems-agent.sudoers.tmpl", "llm-svcconfig-apply.sh.tmpl"):
+        shutil.copy(AGENT_DIR / "install" / f, tmp_path / f)
+    funcs = "".join(_func(f) for f in (
+        "_resolved_llama_unit", "_subst_tokens", "_root_helper_ours", "_root_helpers_copy", "_install_root_file",
+        "_install_svcconfig_helper", "_render_sudoers", "_apply_sudoers_and_wrapper"))
+    for d in ("/etc/sudoers.d", "/usr/local/sbin"):
+        funcs = funcs.replace(d, f"{root}{d}")
+    broken = "|".join(f"{root}{b}" for b in ([broken] if isinstance(broken, str) else broken))
+    fail = f'case "${{@: -1}}" in {broken}) return 1 ;; esac'
+    pre = "\n".join([
+        "visudo() { return 0; }", funcs, f"VLLM_FLAG_EXPLICIT=true ENABLE_VLLM=true VLLM_SYSTEMD_UNIT_OVERRIDE={unit}",
+        "install() {", fail if step == "install" else ":",
+        '  local a=(); while (( $# )); do case "$1" in -o|-g) shift 2 ;; *) a+=("$1"); shift ;; esac; done',
+        '  command install "${a[@]}"; }',
+        f'mv() {{ {fail if step == "mv" else ":"}; command mv "$@"; }}'])
+    r = _run(tmp_path, "", pre, "if _apply_sudoers_and_wrapper 2>/dev/null; then echo RC=0; fi")
+    return "RC=0" in r.stdout, {f.name: f.read_text() for d in folders for f in d.iterdir()}
+
+
+@pytest.mark.parametrize("step,suffix", [("install", ".new"), ("mv", "")])
+@pytest.mark.parametrize("rule", ["", "old.service", "mine.service"])
+def test_no_vllm_rule_when_its_helper_cannot_be_installed(tmp_path, step, suffix, rule):
+    ok, got = _apply_with_failure(tmp_path, step, f"{SBIN}llm-vllm-svcconfig-apply{suffix}", rule)
+    assert ok and set(got) == {"llm-systems-agent", "llm-svcconfig-apply"}
+    assert "LSA_VLLM" not in got["llm-systems-agent"] and "LSA_LLAMA" in got["llm-systems-agent"]
+
+
+@pytest.mark.parametrize("step,suffix", [("install", ".new"), ("mv", "")])
+@pytest.mark.parametrize("rule", ["", "old.service"])
+def test_nothing_changes_when_the_llama_helper_cannot_be_installed(tmp_path, step, suffix, rule):
+    ok, got = _apply_with_failure(tmp_path, step, f"{SBIN}llm-svcconfig-apply{suffix}", rule)
+    assert not ok and set(got.values()) == ({_old(rule)} if rule else set())
+
+
+@pytest.mark.parametrize("step,suffix", [("install", ".new"), ("mv", "")])
+@pytest.mark.parametrize("rule", ["", "old.service", "mine.service"])
+def test_old_rule_and_helpers_stay_when_the_rules_cannot_be_installed(tmp_path, step, suffix, rule):
+    ok, got = _apply_with_failure(tmp_path, step, RULES + suffix, rule)
+    assert not ok and set(got.values()) == ({_old(rule)} if rule else set()) and len(got) == (3 if rule else 0)
+
+
+def test_a_run_without_a_failure_leaves_only_the_new_files(tmp_path):
+    ok, got = _apply_with_failure(tmp_path, "mv", "/none", "old.service")
+    assert ok and set(got) == {"llm-systems-agent", "llm-svcconfig-apply", "llm-vllm-svcconfig-apply"}
+    assert "stop mine.service" in got["llm-systems-agent"] and "/mine.service'" in got["llm-vllm-svcconfig-apply"]
+
+
+@pytest.mark.parametrize("step,suffix", [("install", ".new"), ("mv", "")])
+def test_old_rule_keeps_its_helper_when_the_vllm_helper_and_the_rules_fail(tmp_path, step, suffix):
+    ok, got = _apply_with_failure(tmp_path, step, (f"{SBIN}llm-vllm-svcconfig-apply{suffix}", RULES + suffix), "old.service")
+    assert not ok
+    assert got["llm-systems-agent"] == got["llm-vllm-svcconfig-apply"] == _old("old.service")
+
+
+def test_failed_llama_helper_names_the_way_out():
+    fn = _func("_apply_sudoers_and_wrapper")
+    assert fn.index("could not install $sbin/llm-svcconfig-apply") < fn.index("add --no-sudoers") \
+        < fn.index("svcconfig helper installed")
+    assert re.search(r"^    --no-sudoers\)", INSTALL_SH.read_text(), re.M)
+
+
+def test_uninstall_removes_only_our_root_helpers(tmp_path):
+    text = INSTALL_SH.read_text()
+    m = re.search(r"^    for _helper in .*?^    done\n", text, re.S | re.M)
+    assert m and text.index("\nif $DO_UNINSTALL; then") < text.index("removed /etc/sudoers.d/llm-systems-agent") < m.start()
+    assert text.index("\n_root_helper_ours() {") < text.index("\nif $DO_UNINSTALL; then")
+    names = ("llm-svcconfig-apply", "llm-vllm-svcconfig-apply")
+    for ours in (names, names[:1], names[1:], ()):
+        for n in names:
+            (tmp_path / n).write_text("# Managed by llm-systems-agent installer. x\n" if n in ours else "#!/bin/sh\n")
+        script = "set -euo pipefail\nSUDO=''\n" + _func("_root_helper_ours") + m.group(0).replace("/usr/local/sbin", str(tmp_path))
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and r.stdout.count("✓ removed") == len(ours), r.stderr
+        assert [n for n in names if (tmp_path / n).exists()] == [n for n in names if n not in ours]
+
+
+def test_vllm_service_needs_no_check(tmp_path):
+    unit, calls = _rights(tmp_path, "no", HAS_UNIT, saved="VLLM_ENABLED: true\n")
+    assert unit == "vllm.service" and "asked" not in calls
+
+
+def test_a_found_service_needs_no_check(tmp_path):
+    got = _privileges(tmp_path, _lines(**dict(RUNNING, unit_user="")), "_runs_vllm() { printf no; }\n_detect_vllm")
+    assert "stop my-vllm.service" in got["llm-systems-agent"]
+
+
+@pytest.mark.parametrize("steps", ["_write_vllm_off\n_find_vllm_for_update", "_write_vllm_off"])
+def test_no_vllm_drops_the_rule_and_the_helper(tmp_path, steps):
+    unit, calls = _rights(tmp_path, "yes", 'VLLM_FLAG_EXPLICIT=true\n_run_as() { shift; "$@"; }', "ssh.service", steps)
+    assert unit == "" and "asked" not in calls and GROUP not in calls
+
+
+@pytest.mark.parametrize("fake,want", [
+    ("print('yes')", "yes"), ("print('no')", "no"), ("print('unknown')", "unknown"), ("print('yes no')", "unknown"),
+    ("import nope", "unknown"), ("print('yes'); raise SystemExit(3)", "unknown"), ("import time; time.sleep(60)", "unknown")])
+def test_runs_vllm_answer(tmp_path, fake, want):
+    r = _run(tmp_path, "", 'timeout() { command timeout -k 1 2 "${@:4}"; }\n'
+             f'cat > "$INSTALLER_DIR/detect_vllm.py" <<< "{fake}"', 'echo "SAID=$(_runs_vllm x.service)"')
+    assert f"SAID={want}\n" in r.stdout
+
+
+def test_runs_vllm_asks_the_running_installers_detector_as_root(tmp_path):
+    _run(tmp_path, "", "SUDO=asroot INSTALLER_DIR=/mine TMPL_DIR=/theirs\nasroot() { echo \"$*\" > \"$CALLS\"; }",
+         "_runs_vllm x.service")
+    assert _calls(tmp_path) == "timeout -k 5 30 python3 -I -B /mine/detect_vllm.py --runs-vllm x.service\n"
+    text = INSTALL_SH.read_text()
+    assert text.count("INSTALLER_DIR=") == 1
+    assert text.index('\nINSTALLER_DIR="$TMPL_DIR"\n') < text.index('\n  TMPL_DIR="$SRC_DIR/install"\n')
+
+
+def test_the_real_detector_answers_no_for_the_agents_own_service(tmp_path):
+    r = _run(tmp_path, "", f"INSTALLER_DIR={AGENT_DIR / 'install'}", 'echo "SAID=$(_runs_vllm llm-systems-agent.service)"')
+    assert "SAID=no\n" in r.stdout
+
+
+def test_granted_unit_and_helper_check_read_the_installed_files(tmp_path):
+    rules, helper = tmp_path / "rules", tmp_path / "helper"
+    funcs = (_func("_vllm_rule_installed") + _func("_granted_vllm_unit") + _func("_root_helper_ours")).replace(
+        "/etc/sudoers.d/llm-systems-agent", str(rules))
+    script = f"set -euo pipefail\nSUDO=''\n{funcs}echo \"U=$(_granted_vllm_unit)\"\nif _root_helper_ours {helper}; then echo OURS; fi"
+
+    def out():
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=30, check=True).stdout
+
+    assert out() == "U=\n"
+    tmpl = (AGENT_DIR / "install/llm-systems-agent.sudoers.tmpl").read_text()
+    rules.write_text(tmpl.replace("${VLLM_UNIT}", "mine@1.service"))
+    helper.write_text("#!/bin/sh\n")
+    assert out() == "U=mine@1.service\n"
+    shutil.copy(AGENT_DIR / "install/llm-svcconfig-apply.sh.tmpl", helper)
+    assert out() == "U=mine@1.service\nOURS\n"
+    rules.write_text(tmpl.replace("${VLLM_UNIT}", "*"))
+    helper.rename(tmp_path / "real")
+    helper.symlink_to(tmp_path / "real")
+    assert out() == "U=\n"
 
 
 def test_install_adds_journal_group_only_with_vllm(tmp_path):

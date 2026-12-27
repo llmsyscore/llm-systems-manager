@@ -31,7 +31,8 @@ def test_apply_installs_both_files_with_resolved_unit(tmp_path):
     fn = _extract_func("_apply_sudoers_and_wrapper")
     rl = _extract_func("_resolved_llama_unit")
     ys = _extract_func("_yaml_scalar")
-    st = _extract_func("_subst_tokens")
+    st = "\n".join(_extract_func(n) for n in ("_subst_tokens", "_install_root_file", "_install_svcconfig_helper",
+                                              "_render_sudoers", "_root_helper_ours"))
 
     binroot = tmp_path / "bin"; binroot.mkdir()
     log = tmp_path / "install.log"
@@ -45,7 +46,9 @@ def test_apply_installs_both_files_with_resolved_unit(tmp_path):
         '  -d) exit 0;;\n'
         f'  *) if [ -z "$src" ]; then src="$1"; else dst="$1"; fi; shift;; esac; done\n'
         f'{{ echo "DEST=$dst"; cat "$src"; echo "---END---"; }} >> "{log}"\n')
-    for f in ("visudo", "install"):
+    # mv stub: log the rename that puts a staged file in place.
+    (binroot / "mv").write_text(f'#!/bin/sh\necho "MOVE $*" >> "{log}"\n')
+    for f in ("visudo", "install", "mv"):
         os.chmod(binroot / f, 0o755)
 
     tmpl = tmp_path / "tmpl"; tmpl.mkdir()
@@ -54,7 +57,7 @@ def test_apply_installs_both_files_with_resolved_unit(tmp_path):
     (tmpl / "llm-svcconfig-apply.sh.tmpl").write_text("UNIT_PATH='__UNIT_PATH__'\n")
 
     script = (
-        "_ok(){ :; }\n"
+        "_ok(){ :; }\n_root_helpers_copy(){ :; }\n"
         'SUDO=""\n'
         'USER_ARG="llmagent"\n'
         f'TMPL_DIR="{tmpl}"\n'
@@ -67,6 +70,8 @@ def test_apply_installs_both_files_with_resolved_unit(tmp_path):
     assert r.returncode == 0, r.stderr
     out = log.read_text()
     assert "DEST=/etc/sudoers.d/llm-systems-agent" in out
+    for dest in ("/etc/sudoers.d/llm-systems-agent", "/usr/local/sbin/llm-svcconfig-apply"):
+        assert f"MOVE -f {dest}.new {dest}\n" in out
     assert "systemctl restart my-llama.service" in out          # sudoers uses resolved unit
     assert "DEST=/usr/local/sbin/llm-svcconfig-apply" in out
     assert "UNIT_PATH='/etc/systemd/system/my-llama.service'" in out  # wrapper baked unit

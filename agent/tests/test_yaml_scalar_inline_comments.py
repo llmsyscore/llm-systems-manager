@@ -18,6 +18,12 @@ LLAMA_ENABLED: false   # inline note
 VLLM_ENABLED: true
 LLAMA_SYSTEMD_UNIT: llama_server.service
 FRAG: "http://x/#frag"  # a hash inside the quotes is part of the value
+SPACED: "a # b"  # note
+SINGLE: 'a # b'
+JOINED: a#b
+EMPTY:   # only a comment
+BLANK:
+QUOTED_HASH: "#x"
 """
 
 
@@ -40,3 +46,12 @@ def test_unquoted_values_end_at_the_comment(tmp_path):
     assert _scalar(tmp_path, "VLLM_ENABLED") == "true"
     assert _scalar(tmp_path, "LLAMA_SYSTEMD_UNIT") == "llama_server.service"
     assert _scalar(tmp_path, "MISSING") == ""
+
+
+def test_a_comment_alone_is_an_empty_value(tmp_path):
+    assert _scalar(tmp_path, "EMPTY") == "" and _scalar(tmp_path, "BLANK") == ""
+
+
+def test_a_hash_that_starts_no_comment_is_kept(tmp_path):
+    assert _scalar(tmp_path, "SPACED") == "a # b" and _scalar(tmp_path, "SINGLE") == "a # b"
+    assert _scalar(tmp_path, "JOINED") == "a#b" and _scalar(tmp_path, "QUOTED_HASH") == "#x"

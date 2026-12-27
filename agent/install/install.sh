@@ -549,6 +549,8 @@ _section() { echo; echo "── $* ───────────────
 
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TMPL_DIR="$SRC_DIR/install"
+# The folder of the installer that is running; it stays the same when --update moves TMPL_DIR.
+INSTALLER_DIR="$TMPL_DIR"
 
 if $INSTALL_DIR_EXPLICIT; then
   INSTALL_DIR="${INSTALL_DIR%/}"
@@ -697,7 +699,7 @@ _yaml_scalar() {
   local file="$1" key="$2"
   grep -E "^${key}:" "$file" 2>/dev/null \
     | head -1 \
-    | sed -E "s/^${key}:[[:space:]]*//; s/^\"([^\"]*)\".*\$/\\1/; s/^'([^']*)'.*\$/\\1/; s/[[:space:]]+#.*\$//; s/[[:space:]]*\$//"
+    | sed -E "s/^${key}:[[:space:]]*//; /^[\"']/!s/(^|[[:space:]]+)#.*\$//; s/^\"([^\"]*)\".*\$/\\1/; s/^'([^']*)'.*\$/\\1/; s/[[:space:]]*\$//"
 }
 
 # _resolved_llama_unit
@@ -794,13 +796,62 @@ _run_detect_vllm_py() {
   VLLM_DETECTED_UNIT_USER="" VLLM_DETECTED_NEEDS_KEY="" VLLM_DETECTED_IDENTIFIED=""
   command -v python3 >/dev/null 2>&1 || return 0
   _url="$(_saved_vllm VLLM_API_URL)"
-  if [[ "$_url" =~ :([0-9]+)/*$ ]]; then _port="${BASH_REMATCH[1]}"; fi
+  if [[ "$_url" =~ ^([A-Za-z]+://)?[^/]*:([0-9]+)(/.*)?$ ]]; then _port="${BASH_REMATCH[2]}"; fi
   if _out="$(timeout -k 5 30 python3 -I -B "$TMPL_DIR/detect_vllm.py" --port "$_port" \
              --unit "$(_resolved_vllm_unit)" --sh 2>/dev/null </dev/null)" \
      && [[ "$_out" == *VLLM_DETECTED_FOUND=* ]]; then
     eval "$_out"
     VLLM_DETECT_FAILED=""
   fi
+}
+
+# _runs_vllm UNIT — prints yes, no or unknown: whether this service runs vLLM.
+# Asked as root, with the detector next to the running installer.
+_runs_vllm() {
+  local _said=""
+  _said="$($SUDO timeout -k 5 30 python3 -I -B "$INSTALLER_DIR/detect_vllm.py" --runs-vllm "$1" \
+           2>/dev/null </dev/null)" || _said=""
+  case "$_said" in yes|no) printf '%s' "$_said" ;; *) printf unknown ;; esac
+}
+
+# _granted_vllm_unit — prints the vLLM service the installed sudoers file allows, if any.
+_granted_vllm_unit() {
+  local u
+  _vllm_rule_installed || return 0
+  u="$($SUDO sed -n 's|^Cmnd_Alias LSA_VLLM .*/systemctl start \([^, ]*\),.*|\1|p' /etc/sudoers.d/llm-systems-agent 2>/dev/null | head -1)"
+  [[ "$u" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service$ ]] && printf '%s' "$u"
+  return 0
+}
+
+# _choose_vllm_rights — sets VLLM_RIGHTS_UNIT to the vLLM service the agent may control as root, or empty.
+# A service only the config or an earlier rule names must run vLLM; --vllm-unit, detection and vllm.service are taken as is.
+_choose_vllm_rights() {
+  local name kept u last="" unknown=""
+  VLLM_RIGHTS_UNIT=""
+  _vllm_grant_wanted || return 0
+  name="$(_resolved_vllm_unit)"
+  if [[ -n "${VLLM_SYSTEMD_UNIT_OVERRIDE:-}" ]]; then
+    VLLM_RIGHTS_UNIT="$name"
+    return 0
+  fi
+  kept="$(_granted_vllm_unit)"
+  for u in "$name" "$kept"; do
+    if [[ -z "$u" || "$u" == "$last" ]]; then continue; fi
+    last="$u"
+    if [[ "$u" == vllm.service ]]; then VLLM_RIGHTS_UNIT="$u"; break; fi
+    case "$(_runs_vllm "$u")" in
+      yes) VLLM_RIGHTS_UNIT="$u"; break ;;
+      no) _warn "service $u does not run vLLM; the agent can't start or stop it" ;;
+      *) unknown=1
+         if [[ "$u" == "$kept" ]]; then VLLM_RIGHTS_UNIT="$u"; break; fi ;;
+    esac
+  done
+  if [[ -n "$unknown" ]]; then _warn "vLLM could not be checked; what the agent may start and stop stays as it was"; fi
+}
+
+# _root_helper_ours FILE — 0 iff this installed root helper is a file this installer wrote.
+_root_helper_ours() {
+  [[ -f "$1" && ! -L "$1" ]] && grep -q '^# Managed by llm-systems-agent installer' "$1" 2>/dev/null
 }
 
 # _write_vllm_off — turns vLLM and its detection off in the live agent_config.yaml,
@@ -926,49 +977,99 @@ _xml_escape() {
   printf '%s' "$out"
 }
 
-# _apply_sudoers_and_wrapper
-#   Render + visudo-validate + install the sudoers file and the root-owned
-#   svcconfig helper (Linux, privileged). Called from both fresh install and
-#   root --update. Returns non-zero on a visudo failure without installing.
-_apply_sudoers_and_wrapper() {
-  local unit vunit tmp_sudoers tmp_wrap tmp_vwrap _vout
-  unit="$(_resolved_llama_unit)"
-  vunit="$(_resolved_vllm_unit)"
-  tmp_sudoers="$(mktemp)"
+# _install_root_file SRC MODE DEST — puts SRC at DEST, root-owned, in one step; on a failure DEST stays as it was.
+_install_root_file() {
+  if $SUDO install -m "$2" -o root -g root "$1" "$3.new" && $SUDO mv -f "$3.new" "$3"; then return 0; fi
+  $SUDO rm -f "$3.new"
+  return 1
+}
+
+# _install_svcconfig_helper UNIT DEST — renders the root helper for this service and installs it as DEST.
+_install_svcconfig_helper() {
+  local tmp rc=1
+  tmp="$(mktemp)" || return 1
+  if _subst_tokens "$TMPL_DIR/llm-svcconfig-apply.sh.tmpl" \
+         '__UNIT_PATH__' "/etc/systemd/system/$1" \
+         '__SYSTEMCTL__' /usr/bin/systemctl '__ETC__' /etc/systemd/system > "$tmp" \
+     && _install_root_file "$tmp" 0755 "$2"; then rc=0; fi
+  rm -f "$tmp"
+  return "$rc"
+}
+
+# _render_sudoers LLAMA_UNIT VLLM_UNIT FILE — writes the sudo rules to FILE and validates them;
+# without a VLLM_UNIT they have no vLLM root grants at all.
+_render_sudoers() {
+  local _vout
   _subst_tokens "$TMPL_DIR/llm-systems-agent.sudoers.tmpl" \
-      '${AGENT_USER}' "$USER_ARG" '${LLAMA_UNIT}' "$unit" \
-      '${VLLM_UNIT}' "$vunit" > "$tmp_sudoers"
-  # Hosts that don't manage vLLM get no vLLM root grants at all.
-  if ! _vllm_grant_wanted; then
+      '${AGENT_USER}' "$USER_ARG" '${LLAMA_UNIT}' "$1" \
+      '${VLLM_UNIT}' "${2:-vllm.service}" > "$3" || return 1
+  if [[ -z "$2" ]]; then
     sed -i -e '/^Cmnd_Alias LSA_VLLM/,/llm-vllm-svcconfig-apply ""$/d' \
-           -e 's/, LSA_VLLM$//' "$tmp_sudoers"
+           -e 's/, LSA_VLLM$//' "$3" || return 1
   fi
-  chmod 0440 "$tmp_sudoers"
-  if ! _vout="$($SUDO visudo -c -f "$tmp_sudoers" 2>&1)"; then
-    echo "ERROR: visudo validation failed for $tmp_sudoers — NOT installing sudoers." >&2
+  if ! _vout="$($SUDO visudo -c -f "$3" 2>&1)"; then
+    echo "ERROR: visudo validation failed for $3 — NOT installing sudoers." >&2
     printf '%s\n' "$_vout" | sed 's/^/    visudo: /' >&2
+    return 1
+  fi
+}
+
+# _root_helpers_copy save|restore|drop — copies both root helpers aside, puts them back as they
+# were (a helper that wasn't there is removed), or deletes the copies.
+_root_helpers_copy() {
+  local f old
+  for f in /usr/local/sbin/llm-svcconfig-apply /usr/local/sbin/llm-vllm-svcconfig-apply; do
+    old="$f.llmsys-old"
+    if [[ "$1" == restore ]] && ! $SUDO cmp -s "$old" "$f"; then
+      if $SUDO test -e "$old"; then $SUDO mv -f "$old" "$f"; else $SUDO rm -f "$f"; fi
+    fi
+    $SUDO rm -f "$old"
+    if [[ "$1" == save ]] && $SUDO test -e "$f"; then
+      $SUDO cp -a "$f" "$old" || return 1
+    fi
+  done
+}
+
+# _apply_sudoers_and_wrapper — installs the root helpers and then the validated sudo rules (Linux).
+# Returns 1 with the old rules and helpers in place when a step fails; a failed vLLM helper only leaves out the vLLM rule.
+_apply_sudoers_and_wrapper() {
+  local unit vunit="" tmp_sudoers sbin=/usr/local/sbin
+  unit="$(_resolved_llama_unit)"
+  if _choose_vllm_rights; then vunit="$VLLM_RIGHTS_UNIT"; fi
+  tmp_sudoers="$(mktemp)" || return 1
+  if ! _render_sudoers "$unit" "$vunit" "$tmp_sudoers"; then rm -f "$tmp_sudoers"; return 1; fi
+  if ! $SUDO install -d -m 0755 "$sbin" || ! _root_helpers_copy save \
+     || ! _install_svcconfig_helper "$unit" "$sbin/llm-svcconfig-apply"; then
+    echo "ERROR: could not install $sbin/llm-svcconfig-apply — NOT installing sudoers." >&2
+    echo "       To install the agent without start/stop control of the servers, add --no-sudoers." >&2
+    _root_helpers_copy drop
     rm -f "$tmp_sudoers"; return 1
   fi
-  $SUDO install -m 0440 -o root -g root "$tmp_sudoers" /etc/sudoers.d/llm-systems-agent
-  _ok "sudoers rules installed: /etc/sudoers.d/llm-systems-agent"
-  rm -f "$tmp_sudoers"
-  tmp_wrap="$(mktemp)"
-  _subst_tokens "$TMPL_DIR/llm-svcconfig-apply.sh.tmpl" \
-      '__UNIT_PATH__' "/etc/systemd/system/$unit" \
-        '__SYSTEMCTL__' /usr/bin/systemctl '__ETC__' /etc/systemd/system > "$tmp_wrap"
-  $SUDO install -d -m 0755 /usr/local/sbin
-  $SUDO install -m 0755 -o root -g root "$tmp_wrap" /usr/local/sbin/llm-svcconfig-apply
   _ok "svcconfig helper installed: /usr/local/sbin/llm-svcconfig-apply"
-  rm -f "$tmp_wrap"
-  # Second wrapper baked for the vLLM unit — only on hosts that manage vLLM.
-  if _vllm_grant_wanted; then
-    tmp_vwrap="$(mktemp)"
-    _subst_tokens "$TMPL_DIR/llm-svcconfig-apply.sh.tmpl" \
-        '__UNIT_PATH__' "/etc/systemd/system/$vunit" \
-        '__SYSTEMCTL__' /usr/bin/systemctl '__ETC__' /etc/systemd/system > "$tmp_vwrap"
-    $SUDO install -m 0755 -o root -g root "$tmp_vwrap" /usr/local/sbin/llm-vllm-svcconfig-apply
-    _ok "vllm svcconfig helper installed: /usr/local/sbin/llm-vllm-svcconfig-apply"
-    rm -f "$tmp_vwrap"
+  # Second wrapper baked for the vLLM unit; no vLLM rule without it.
+  if [[ -n "$vunit" ]]; then
+    if _install_svcconfig_helper "$vunit" "$sbin/llm-vllm-svcconfig-apply"; then
+      _ok "vllm svcconfig helper installed: /usr/local/sbin/llm-vllm-svcconfig-apply"
+    else
+      _warn "could not install $sbin/llm-vllm-svcconfig-apply; the agent can't start or stop vLLM"
+      vunit=""
+      if ! _render_sudoers "$unit" "" "$tmp_sudoers"; then
+        _root_helpers_copy restore
+        rm -f "$tmp_sudoers"; return 1
+      fi
+    fi
+  fi
+  if ! _install_root_file "$tmp_sudoers" 0440 /etc/sudoers.d/llm-systems-agent; then
+    echo "ERROR: could not install /etc/sudoers.d/llm-systems-agent." >&2
+    _root_helpers_copy restore
+    rm -f "$tmp_sudoers"; return 1
+  fi
+  _ok "sudoers rules installed: /etc/sudoers.d/llm-systems-agent"
+  _root_helpers_copy drop
+  rm -f "$tmp_sudoers"
+  if [[ -z "$vunit" ]] && _root_helper_ours "$sbin/llm-vllm-svcconfig-apply"; then
+    $SUDO rm -f "$sbin/llm-vllm-svcconfig-apply"
+    _ok "vllm svcconfig helper removed: /usr/local/sbin/llm-vllm-svcconfig-apply"
   fi
 }
 
@@ -1314,7 +1415,7 @@ if $DO_UNINSTALL; then
   if [[ "$AGENT_OS" == "linux" ]]; then
     echo "    • systemctl disable --now llm-systems-agent.service"
     echo "    • remove /etc/systemd/system/llm-systems-agent.service"
-    echo "    • remove /etc/sudoers.d/llm-systems-agent"
+    echo "    • remove /etc/sudoers.d/llm-systems-agent and the agent's root helpers in /usr/local/sbin"
   else
     echo "    • launchctl unload ~/Library/LaunchAgents/com.llm-systems-agent.plist"
     echo "    • remove ~/Library/LaunchAgents/com.llm-systems-agent.plist"
@@ -1352,6 +1453,12 @@ if $DO_UNINSTALL; then
       $SUDO rm -f /etc/sudoers.d/llm-systems-agent
       echo "    ✓ removed /etc/sudoers.d/llm-systems-agent"
     fi
+    for _helper in /usr/local/sbin/llm-{,vllm-}svcconfig-apply{,.llmsys-old}; do
+      if _root_helper_ours "$_helper"; then
+        $SUDO rm -f "$_helper"
+        echo "    ✓ removed $_helper"
+      fi
+    done
   else
     PLIST="$HOME/Library/LaunchAgents/com.llm-systems-agent.plist"
     if [[ -f "$PLIST" ]]; then

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import contextlib
 import importlib.util
 import json
 import logging
@@ -324,23 +325,28 @@ def test_a_lost_connection_drops_the_key(vllm, host, samples, how, before):
     samples(how)
     assert vllm.auth_headers() == {} and vllm._early_due is True
     vllm.vllm_redetect_tick()
-    for _ in range(3):
-        samples(how)
     assert vllm.auth_headers() == BEARER
+    samples(how)
+    assert vllm.auth_headers() == {}
 
 
-def test_a_server_that_is_still_loading_keeps_the_key(vllm, host, keyed, monkeypatch):
+def test_a_server_that_is_still_loading_gets_the_key_once_it_answers(vllm, host, keyed, monkeypatch):
     monkeypatch.setattr(vllm, "_get_session", lambda: SimpleNamespace(get=host.get))
     for _ in range(3):
         vllm.collect_vllm_for_metrics()
+        assert vllm.auth_headers() == {}
+    monkeypatch.setattr(vllm, "_get_session", keyed.session)
+    _ticks(vllm, host, 1)
     assert vllm.auth_headers() == BEARER
 
 
-def test_a_configured_key_stays_when_the_server_goes_silent(vllm, host, keyed, monkeypatch):
+def test_a_configured_key_waits_for_a_pass_when_the_server_goes_silent(vllm, host, keyed, monkeypatch):
     host.cfg.VLLM_API_KEY = KEY
     vllm.collect_vllm_for_metrics()
     monkeypatch.setattr(vllm, "_get_session", lambda: SimpleNamespace(get=host.get))
     vllm.collect_vllm_for_metrics()
+    assert vllm.auth_headers() == {}
+    vllm.vllm_redetect_tick()
     assert vllm.auth_headers() == BEARER
 
 
@@ -647,9 +653,9 @@ def test_a_lost_connection_asks_who_is_there_now(vllm, host, own_key, monkeypatc
     assert vllm._early_due is True
     host.det = det(**now)
     vllm.vllm_redetect_tick()
-    for _ in range(3):
-        vllm.collect_vllm_for_metrics()
     assert vllm.auth_headers() == (OWN_BEARER if kept else {})
+    vllm.collect_vllm_for_metrics()
+    assert vllm.auth_headers() == {}
 
 
 def test_a_server_started_again_by_hand_gets_the_key_back(vllm, host, own_key, monkeypatch):
@@ -664,6 +670,221 @@ def test_a_server_started_again_by_hand_gets_the_key_back(vllm, host, own_key, m
     host.det = det(**MINE)
     _ticks(vllm, host, 2)
     assert vllm.collect_vllm_for_metrics()["models"] == ["org/m"]
+
+
+# ── a restart, a key that is found late, and who holds the port ──
+
+def _down(vllm, host, monkeypatch, api, down=True):
+    monkeypatch.setattr(vllm, "_get_session", (lambda: SimpleNamespace(get=host.get)) if down else api.session)
+
+
+def _passes(host, monkeypatch, vllm):
+    """The times of the detection passes from now on."""
+    at, real = [], host.detect
+    monkeypatch.setattr(vllm, "_detect_module", lambda: SimpleNamespace(
+        detect=lambda **kw: at.append(host.clock[0]) or real(**kw), read_key=host.read_key))
+    return at
+
+
+LOADING = dict(pid=5000, trusted=False, holds_port=False)
+
+
+def test_a_restarted_server_gets_its_new_key_at_the_first_refusal(vllm, host, keyed, monkeypatch):
+    _ticks(vllm, host, 1)
+    _down(vllm, host, monkeypatch, keyed)
+    host.det, host.key, keyed.key = det(**LOADING), K2, K2
+    _ticks(vllm, host, 2)
+    assert vllm._found_key is None and len(host.detect_calls) == 2
+    host.det = det(pid=5000)
+    _down(vllm, host, monkeypatch, keyed, False)
+    _ticks(vllm, host, 1)
+    assert vllm.collect_vllm_for_metrics()["models"] == ["org/m"] and len(host.detect_calls) == 3
+
+
+def test_a_wrong_key_after_a_restart_skips_the_wait_once(vllm, host, keyed, monkeypatch):
+    _ticks(vllm, host, 1)
+    _down(vllm, host, monkeypatch, keyed)
+    _ticks(vllm, host, 1)
+    keyed.key, host.det = "test-other-key", det(pid=5000)
+    keyed.seen.clear()
+    _down(vllm, host, monkeypatch, keyed, False)
+    at = _passes(host, monkeypatch, vllm)
+    _ticks(vllm, host, 30)
+    # Once as the key of the old process and once as the one of the new process.
+    assert keyed.keys().count(BEARER["Authorization"]) == 2 and at[0] == 1015.0
+    assert all(b - a >= 30 for a, b in zip(at, at[1:]))
+
+
+def test_a_configured_key_is_not_held_after_loading(vllm, host, own_key, monkeypatch):
+    host.det = det(**{**MINE, **LOADING})
+    _down(vllm, host, monkeypatch, own_key)
+    vllm.vllm_startup_detect()
+    _ticks(vllm, host, 2)
+    assert host.cfg.VLLM_API_URL == EVE_URL and vllm.auth_headers() == {}
+    host.det = det(**{**MINE, "pid": 5000})
+    _down(vllm, host, monkeypatch, own_key, False)
+    _ticks(vllm, host, 1)
+    assert vllm.auth_headers() == OWN_BEARER and vllm.collect_vllm_for_metrics()["models"] == ["org/m"]
+
+
+def test_a_server_that_answers_after_loading_is_read_again_once(vllm, host, api, monkeypatch):
+    api.key, host.det = None, det(**LOADING)
+    _down(vllm, host, monkeypatch, api)
+    vllm.vllm_startup_detect()
+    _ticks(vllm, host, 2)
+    _down(vllm, host, monkeypatch, api, False)
+    n = len(host.detect_calls)
+    _ticks(vllm, host, 20)
+    assert len(host.detect_calls) == n + 1
+
+
+@pytest.mark.parametrize("key", ["", OWN], ids=["no key", "held key"])
+def test_a_refusing_server_is_read_again_every_30_s_for_10_minutes(vllm, host, api, monkeypatch, key):
+    host.cfg.VLLM_API_KEY, host.det = key, det(**{**CONTAINER, "trusted": False})
+    vllm.vllm_startup_detect()
+    at = _passes(host, monkeypatch, vllm)
+    _ticks(vllm, host, 260)
+    gaps = [b - a for a, b in zip(at, at[1:])]
+    assert set(gaps[:19]) == {30.0} and set(gaps[20:]) == {300.0} and len(at) >= 21
+    host.key = KEY
+    if not key:
+        _ticks(vllm, host, 61)
+        assert vllm.collect_vllm_for_metrics()["models"] == ["org/m"]
+
+
+def test_a_container_key_that_becomes_readable_is_used_within_30_s(vllm, host, api):
+    host.det = det(**CONTAINER)
+    vllm.vllm_startup_detect()
+    _ticks(vllm, host, 5)
+    host.key = KEY
+    _ticks(vllm, host, 7)
+    assert vllm.collect_vllm_for_metrics()["models"] == ["org/m"]
+
+
+def test_a_key_for_a_saved_network_address_needs_a_server_on_every_address(vllm, host, api, monkeypatch):
+    import ipaddress
+    host.key, host.cfg.VLLM_API_URL, host.cfg._explicit_keys = KEY, "http://192.0.2.5:8001", {"VLLM_API_URL"}
+    monkeypatch.setattr(vllm, "_detect_module", lambda: SimpleNamespace(
+        detect=host.detect, read_key=host.read_key, _own_ips=lambda _net: {ipaddress.ip_address("192.0.2.5")}))
+    for listen, sent in (("0.0.0.0", BEARER), ("127.0.0.1", {}), ("", {})):
+        host.det = det(listen=listen)
+        vllm.vllm_startup_detect()
+        assert vllm.auth_headers() == sent
+
+
+@pytest.mark.parametrize("key", ["configured", "detected"])
+def test_a_server_that_does_not_hold_its_port_gets_no_key(vllm, host, own_key, key):
+    if key == "detected":
+        host.cfg.VLLM_API_KEY, host.key = "", OWN
+    host.det = det(**{**MINE, "holds_port": False})
+    vllm.vllm_startup_detect()
+    vllm.collect_vllm_for_metrics()
+    assert host.cfg.VLLM_API_URL == EVE_URL and set(own_key.keys()) == {None} and host.key_reads == []
+    error = vllm.vllm_models_endpoint()["error"]
+    assert error == (vllm.NEEDS_KEY if key == "detected" else vllm.key_note()) and error
+
+
+@pytest.mark.parametrize("key", ["configured", "detected"])
+@pytest.mark.parametrize("refuses", [True, False], ids=["other process wants a key", "other process answers all"])
+def test_the_key_through_a_loss_another_process_and_the_real_server(vllm, host, own_key, monkeypatch, key, refuses):
+    if key == "detected":
+        host.cfg.VLLM_API_KEY, host.key = "", OWN
+    host.det = det(**MINE)
+    vllm.vllm_startup_detect()
+    _ticks(vllm, host, 2)
+    assert vllm.auth_headers() == OWN_BEARER and vllm._api_ok is True
+    _down(vllm, host, monkeypatch, own_key)
+    vllm.collect_vllm_for_metrics()
+    assert vllm.auth_headers() == {}
+    # Another process has the port before the pass ran, and for a while after it.
+    _down(vllm, host, monkeypatch, own_key, False)
+    own_key.key = "test-other-key" if refuses else None
+    own_key.seen.clear()
+    host.det = det(**{**EVE, "holds_port": False})
+    vllm.collect_vllm_for_metrics()
+    _ticks(vllm, host, 20)
+    assert own_key.seen and set(own_key.keys()) == {None}
+    _down(vllm, host, monkeypatch, own_key)
+    _ticks(vllm, host, 2)
+    _down(vllm, host, monkeypatch, own_key, False)
+    own_key.key, host.det = OWN, det(**{**MINE, "pid": 7001})
+    _ticks(vllm, host, 2)
+    assert vllm.auth_headers() == OWN_BEARER and vllm.collect_vllm_for_metrics()["models"] == ["org/m"]
+
+
+def test_a_held_key_gets_its_pass_while_the_server_answers_all(vllm, host, own_key, monkeypatch):
+    own_key.key, host.det = None, det(**MINE)
+    vllm.vllm_startup_detect()
+    _ticks(vllm, host, 2)
+    _down(vllm, host, monkeypatch, own_key)
+    vllm.collect_vllm_for_metrics()
+    _down(vllm, host, monkeypatch, own_key, False)
+    vllm.collect_vllm_for_metrics()
+    assert vllm._api_ok is True and vllm.auth_headers() == {}
+    vllm.vllm_redetect_tick()
+    assert vllm.auth_headers() == OWN_BEARER
+    # Without a loss a held key is looked at every 300 s.
+    vllm._adopted = vllm._adopted._replace(trusted=False)
+    n = len(host.detect_calls)
+    _ticks(vllm, host, 65)
+    assert len(host.detect_calls) > n and vllm.auth_headers() == OWN_BEARER
+
+
+@pytest.mark.parametrize("key", ["configured", "detected"])
+def test_a_loss_before_the_first_answer_takes_the_key_too(vllm, host, own_key, monkeypatch, key):
+    if key == "detected":
+        host.cfg.VLLM_API_KEY, host.key = "", OWN
+    host.det = det(**MINE)
+    vllm.vllm_startup_detect()
+    assert vllm.auth_headers() == OWN_BEARER
+    _down(vllm, host, monkeypatch, own_key)
+    vllm.collect_vllm_for_metrics()
+    assert vllm.auth_headers() == {}
+
+
+@pytest.mark.parametrize("key", ["configured", "detected"])
+def test_a_server_that_dies_in_its_first_pass_leaves_no_key(vllm, host, own_key, monkeypatch, key):
+    if key == "detected":
+        host.cfg.VLLM_API_KEY, host.key = "", OWN
+    host.det = det(**MINE)
+    real = host.detect
+
+    def detect(**kw):
+        found = real(**kw)
+        vllm.collect_vllm_for_metrics()
+        return found
+    monkeypatch.setattr(vllm, "_detect_module", lambda: SimpleNamespace(detect=detect, read_key=host.read_key))
+    _down(vllm, host, monkeypatch, own_key)
+    vllm.vllm_startup_detect()
+    assert host.cfg.VLLM_API_URL == EVE_URL and vllm.auth_headers() == {}
+
+
+class _Refused(OSError):
+    """requests.exceptions.ConnectionError for the request handlers."""
+
+
+@pytest.mark.parametrize("key", ["configured", "detected"])
+@pytest.mark.parametrize("site", [s for s in SITES if s != "sample"])
+def test_a_request_that_finds_the_server_gone_ends_the_permission(vllm, host, tools, own_key, monkeypatch, site, key):
+    if key == "detected":
+        host.cfg.VLLM_API_KEY, host.key = "", OWN
+    host.det, host.cfg.VLLM_LORA_ENABLED = det(**MINE), True
+    vllm.vllm_startup_detect()
+    monkeypatch.setattr(vllm.requests, "exceptions", SimpleNamespace(ConnectionError=_Refused), raising=False)
+    monkeypatch.setattr(tools._shim.requests, "RequestException", OSError, raising=False)
+    real, sent = own_key.reply, []
+
+    def gone(method, url, **kw):
+        sent.append((kw.get("headers") or {}).get("Authorization"))
+        raise _Refused("refused")
+    own_key.reply = gone
+    _wire_forward(vllm, monkeypatch, lambda url, **kw: own_key.reply("POST", url, **kw))
+    for _ in range(2):
+        with contextlib.suppress(Exception):
+            SITES[site](vllm, tools, own_key)
+    assert sent[0] == OWN_BEARER["Authorization"] and set(sent[1:]) == {None}
+    assert vllm.auth_headers() == {}
+    own_key.reply = real
 
 
 # ── redirects, with the real HTTP library ──
@@ -845,6 +1066,59 @@ def test_peer_uid(tools, tmp_path, monkeypatch, tables, uid):
     for name, text in tables.items():
         (tmp_path / name).write_text("  sl  local_address rem_address   st\n" + text)
     assert tools._shim.peer_uid(("127.0.0.1", 0x1F41), ("127.0.0.1", 0x1F40), str(tmp_path)) == uid
+
+
+class _PsError(Exception):
+    pass
+
+
+def _psutil(monkeypatch, *procs, old=False):
+    """A fake psutil; each process is (uid, connections or an exception)."""
+    import sys
+
+    def make(uid, rows):
+        def connections(kind):
+            assert kind == "tcp"
+            if isinstance(rows, Exception):
+                raise rows
+            return [SimpleNamespace(laddr=a, raddr=b) for a, b in rows]
+        info = {"uids": None if uid is None else SimpleNamespace(real=uid, effective=uid)}
+        return SimpleNamespace(info=info, **{"connections" if old else "net_connections": connections})
+    monkeypatch.setitem(sys.modules, "psutil", SimpleNamespace(
+        Error=_PsError, process_iter=lambda _attrs: [make(*p) for p in procs],
+        net_connections=lambda *_a, **_k: pytest.fail("needs root on macOS")))
+
+
+@pytest.mark.parametrize("old", [False, True])
+@pytest.mark.parametrize("rows,found", [
+    ([(("127.0.0.1", 9), ()), (("127.0.0.1", 1), ("127.0.0.1", 2))], True),
+    ([(("::ffff:127.0.0.1", 1), ("::ffff:127.0.0.1", 2))], True),
+    ([(("127.0.0.1", 2), ("127.0.0.1", 1))], False), ([(("127.0.0.1", 1), ("127.0.0.1", 3))], False), ([], False)])
+def test_the_peer_is_found_among_the_agents_processes_without_proc(tools, monkeypatch, tmp_path, old, rows, found):
+    me = tools.os.geteuid()
+    _psutil(monkeypatch, (None, []), (me, _PsError()), (me, PermissionError()), (me, rows), old=old)
+    uid = tools._shim.peer_uid(("127.0.0.1", 1), ("127.0.0.1", 2), str(tmp_path / "no-proc"))
+    assert uid == (me if found else -1)
+
+
+def test_another_users_peer_is_refused_without_proc(tools, monkeypatch, tmp_path):
+    _psutil(monkeypatch, (tools.os.geteuid() + 1, [(("127.0.0.1", 1), ("127.0.0.1", 2))]))
+    assert tools._shim.peer_uid(("127.0.0.1", 1), ("127.0.0.1", 2), str(tmp_path / "no-proc")) == -1
+
+
+def test_without_proc_and_psutil_the_peer_is_unknown(tools, monkeypatch, tmp_path):
+    import sys
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    assert tools._shim.peer_uid(("127.0.0.1", 1), ("127.0.0.1", 2), str(tmp_path / "no-proc")) is None
+
+
+def test_a_real_connection_is_found_without_proc(tools, monkeypatch, tmp_path):
+    """The real psutil, when it is installed, on a connection of this process."""
+    pytest.importorskip("psutil")
+    monkeypatch.setattr(socket, "getaddrinfo", _getaddrinfo)
+    with socket.create_server(("127.0.0.1", 0)) as srv, socket.create_connection(srv.getsockname(), timeout=5) as c:
+        with srv.accept()[0] as conn:
+            assert tools._shim.peer_uid(c.getsockname(), conn.getsockname(), str(tmp_path / "x")) == tools.os.geteuid()
 
 
 @pytest.mark.parametrize("uid,keyed_shim,ok", [

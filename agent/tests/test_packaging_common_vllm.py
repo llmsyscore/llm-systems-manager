@@ -27,7 +27,7 @@ def test_both_post_install_scripts_detect_vllm_last(name):
 def test_configure_gives_log_access_after_the_config_and_before_the_service_step():
     text = (PACKAGING / "agent/scripts/common.sh").read_text()
     body = text[text.index("llmsys_agent_configure() {"):]
-    assert body.index("  llmsys_agent_write_config\n") < body.index('  llmsys_agent_journal_access "$upgrade"\n') \
+    assert body.index("  llmsys_agent_write_config\n") < body.index('  llmsys_agent_journal_access\n') \
         < body.index("  llmsys_systemd_ready || return 0\n")
 
 

@@ -92,21 +92,26 @@ def _listen_ports(proc_root: str) -> dict:
 
 
 def _socket_inodes(base: str) -> Optional[set]:
-    """Socket inodes held by a process, or None when its fd directory cannot be read."""
+    """Socket inodes held by a process, or None when its fd directory or the links in it cannot be read."""
     fd_dir = os.path.join(base, "fd")
     try:
         names = os.listdir(fd_dir)
     except OSError:
         return None
     inodes = set()
+    read = denied = False
     for name in names:
         try:
             m = _SOCK_RE.match(os.readlink(os.path.join(fd_dir, name)))
+            read = True
+        except PermissionError:
+            denied = True
+            continue
         except OSError:
             continue
         if m:
             inodes.add(m.group(1))
-    return inodes
+    return None if denied and not read else inodes
 
 
 def _scan_proc(proc_root: str) -> list:

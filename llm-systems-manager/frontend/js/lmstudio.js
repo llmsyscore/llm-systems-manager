@@ -475,7 +475,7 @@ async function lmsServerAction(action) {
   }
   const statusEl = document.getElementById('lmsCtrlStatus');
   statusEl.style.color = 'var(--warn-text)';
-  statusEl.textContent = action === 'status' ? 'Checking...' : `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
+  statusEl.textContent = action === 'status' ? 'Checking...' : `${action.charAt(0).toUpperCase() + action.slice(1).replace(/op$/, 'opp')}ing...`;
   try {
     const r = await fetch(`/api/lmstudio/server/${action}`, {
       method: action === 'status' ? 'GET' : 'POST'

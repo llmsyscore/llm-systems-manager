@@ -75,7 +75,7 @@ function _agentDetail(prov, row) {
   }
   const req = _num(row.requests_running);
   if (!row.server_on && row.state === 'starting' && row.start_failing === true) return 'keeps restarting';
-  if (!row.server_on) return ['starting', 'stopped'].includes(row.state) ? row.state : 'server off';
+  if (!row.server_on) return ['starting', 'stopping', 'stopped'].includes(row.state) ? row.state : 'server off';
   const base = `${req != null ? req : 0} req`;
   return row.model ? `${base} · ${row.model}${_modelExtras(row)}` : base;
 }
@@ -635,18 +635,21 @@ function _lmsPanel(metrics, agg) {
 }
 
 // Hint under a vLLM server panel that shows no live numbers.
-function vllmOffHint(starting, controllable, container, failing) {
+function vllmOffHint(starting, controllable, container, failing, stopping) {
   if (starting && failing) return container ? 'vLLM has restarted by itself more than once without answering. Its log in Docker shows why.' : 'vLLM has restarted by itself more than once without answering. The server log on LLM Control shows why.';
   if (starting) return 'Loading a model can take several minutes.';
+  if (stopping) return 'This can take up to 3 minutes.';
   const how = controllable !== false ? 'from LLM Control' : container ? 'with Docker' : 'on its own computer';
   return `Start the server ${how} to see its requests and cache here.`;
 }
 function _vllmPanel(agg) {
   const a = _obj(agg), on = (_num(a.server_on_count) || 0) > 0, up = _agentsOf(a).filter(r => r && r.online);
   const starting = !on && up.some(r => r.state === 'starting');
+  const stopping = !on && !starting && up.some(r => r.state === 'stopping');
   const failed = starting ? up.filter(r => r.state === 'starting' && r.start_failing === true) : [], failing = failed.length > 0;
   const state = on ? { label: 'Server on', tone: 'ok', detail: '' }
-    : starting ? { label: failing ? 'Keeps restarting' : 'Server starting', tone: 'warn', detail: '' } : { label: 'Server off', tone: 'off', detail: '' };
+    : starting ? { label: failing ? 'Keeps restarting' : 'Server starting', tone: 'warn', detail: '' }
+    : stopping ? { label: 'Server stopping', tone: 'warn', detail: '' } : { label: 'Server off', tone: 'off', detail: '' };
   const names = _arr(a.active_models).map(x => (x && typeof x === 'object' ? (x.model || x.id) : x))
     .filter(x => typeof x === 'string' && x);
   const kv = [['Model', names.length ? names.map(_tail).join(', ') : 'none served'],
@@ -658,7 +661,7 @@ function _vllmPanel(agg) {
   kv.push(['Loaded models', String(_num(a.active_model_count) || 0)]);
   const locked = up.length > 0 && up.every(r => r.controllable === false);
   return { state, note: _hostsLine(a), kv, pills: [], models: [],
-           hint: on ? null : vllmOffHint(starting, !locked, (failing ? failed : up).every(r => r.container === true), failing),
+           hint: on ? null : vllmOffHint(starting, !locked, (failing ? failed : up).every(r => r.container === true), failing, stopping),
            table: { cols: ['Field', 'Value'], rows: [['State', state.label]].concat(kv) } };
 }
 

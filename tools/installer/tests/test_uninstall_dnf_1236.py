@@ -38,3 +38,16 @@ def test_both_scripts_parse():
 
 def test_residual_rpm_state_text_agrees():
     assert "residual rpm state" in UNINSTALL and "residual rpm state" in SMOKE
+
+
+def test_uninstall_lists_only_our_root_helpers(tmp_path):
+    start = UNINSTALL.index("  for f in /usr/local/sbin/llm-{")
+    block = UNINSTALL[start:UNINSTALL.index("  done\n", start) + len("  done\n")]
+    ours, theirs = tmp_path / "llm-svcconfig-apply", tmp_path / "llm-vllm-svcconfig-apply"
+    ours.write_text("#!/usr/bin/env bash\n# Managed by llm-systems-agent installer. Installed root-owned to\n")
+    theirs.write_text("#!/usr/bin/env bash\necho mine\n")
+    left = tmp_path / "llm-vllm-svcconfig-apply.llmsys-old"
+    left.write_text(ours.read_text())
+    script = "set -euo pipefail\nFOUND_FILES=()\n" + block.replace("/usr/local/sbin", str(tmp_path)) + '\nprintf "%s\\n" "${FOUND_FILES[@]}"\n'
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=20)
+    assert (r.returncode, r.stdout.split()) == (0, [str(ours), str(left)])
