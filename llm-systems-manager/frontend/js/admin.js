@@ -101,7 +101,7 @@ function _adminLog(msg, level = 'ok') {
   const el = document.getElementById('adminAgentsResult');
   if (!el) return;
   const ts = (new Date()).toLocaleTimeString();
-  const color = level === 'err' ? 'var(--crit)' : level === 'warn' ? 'var(--warn)' : 'var(--ok)';
+  const color = level === 'err' ? 'var(--bad-text)' : level === 'warn' ? 'var(--warn-text)' : 'var(--good-text)';
   el.style.color = color;
   el.textContent = `${ts}  ${msg}`;
   if (typeof _themedToast === 'function') {
@@ -1069,7 +1069,7 @@ function _adminBackupLog(msg, cls) {
   const el = document.getElementById('adminBackupResult');
   if (!el) return;
   const ts = new Date().toTimeString().slice(0, 8);
-  const color = cls === 'err' ? 'var(--crit)' : (cls === 'ok' ? 'var(--ok)' : 'var(--fg-muted)');
+  const color = cls === 'err' ? 'var(--bad-text)' : (cls === 'ok' ? 'var(--good-text)' : 'var(--fg-muted)');
   el.innerHTML = `<span style="color:${color};">[${ts}] ${adminEsc(msg)}</span>`;
 }
 
@@ -1282,7 +1282,7 @@ function _adminBackupConfirmImport({label, ep, payload}) {
       const rows2 = avail.map(c => {
         const checked = apply.has(c) ? 'checked' : '';
         const isIdentity = (c === 'identity');
-        const accent = isIdentity ? 'var(--warn)' : 'var(--fg)';
+        const accent = isIdentity ? 'var(--warn-text)' : 'var(--fg)';
         return `
           <label class="mc-toggle mc-ckt" style="display:flex;height:auto;gap:10px;padding:8px 10px;border:1px solid var(--border);
             border-radius:5px;margin-bottom:8px;cursor:pointer;align-items:flex-start;">
@@ -1316,7 +1316,7 @@ function _adminBackupConfirmImport({label, ep, payload}) {
     let topologyHtml = '';
     if (payload.topology_error) {
       topologyHtml = `<div style="margin-top:12px;padding:10px 12px;border:1px solid var(--warn);` +
-        `border-radius:5px;font-size:0.82em;color:var(--warn);">` +
+        `border-radius:5px;font-size:0.82em;color:var(--warn-text);">` +
         `Could not parse the captured llm-systems.toml: <code>${adminEsc(payload.topology_error)}</code>. ` +
         `Topology overrides are unavailable for this archive — edit the file by hand after restoring.</div>`;
     } else if (schema.length) {
@@ -1415,14 +1415,14 @@ function _adminBackupConfirmImport({label, ep, payload}) {
       ${categoriesHtml}
       ${topologyHtml}
       ${hostRemapHtml}
-      <div style="margin-top:12px;font-size:0.82em;color:var(--warn);">
+      <div style="margin-top:12px;font-size:0.82em;color:var(--warn-text);">
         Each file will be backed up to <code>&lt;path&gt;.preimport.&lt;ts&gt;.bak</code> before being overwritten.
         Restart required afterwards: <code>${adminEsc(ep.restartHint)}</code>
       </div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
         <button id="aecCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">Cancel</button>
-        <button id="aecApply" style="background:var(--crit);color:#fff;border:1px solid var(--border);
+        <button id="aecApply" style="background:var(--crit-fill);color:#fff;border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">Apply restore</button>
       </div>`;
     overlay.appendChild(box);
@@ -1480,7 +1480,7 @@ function _adminBackupPasswordPrompt({title, intro, minLen, confirm, allowBlank})
       <label class="mc-toggle mc-ckt" style="margin-top:8px;font-size:0.82em;color:var(--fg-muted);">
         <input type="checkbox" role="switch" id="bpwShow"><span class="track"></span><span class="tlbl">show password</span>
       </label>
-      <div id="bpwHint" style="font-size:0.80em;color:var(--warn);min-height:1.2em;margin-top:6px;"></div>
+      <div id="bpwHint" style="font-size:0.80em;color:var(--warn-text);min-height:1.2em;margin-top:6px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
         <button id="bpwCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">Cancel</button>
@@ -1496,10 +1496,10 @@ function _adminBackupPasswordPrompt({title, intro, minLen, confirm, allowBlank})
     pw.addEventListener('input', () => {
       if (!pw.value) {
         hint.textContent = allowBlank ? 'Leaving blank saves the archive WITHOUT encryption.' : '';
-        hint.style.color = allowBlank ? 'var(--warn)' : 'var(--fg-muted)';
+        hint.style.color = allowBlank ? 'var(--warn-text)' : 'var(--fg-muted)';
       } else if (pw.value.length < minLen) {
         hint.textContent = `${minLen - pw.value.length} more characters required.`;
-        hint.style.color = 'var(--warn)';
+        hint.style.color = 'var(--warn-text)';
       } else {
         hint.textContent = '';
       }
@@ -1698,7 +1698,7 @@ function _themedConfirm({ title, bodyHtml, confirmLabel = 'OK', cancelLabel = 'C
     box.style.cssText = 'background:var(--bg-card);border:1px solid var(--border);border-radius:8px;'
       + 'padding:20px 22px;min-width:380px;max-width:520px;color:var(--fg);'
       + 'font-family:system-ui,-apple-system,sans-serif;box-shadow:0 8px 32px rgba(0,0,0,0.5);';
-    const confirmBg = danger ? 'var(--crit)' : 'var(--accent)';
+    const confirmBg = danger ? 'var(--crit-fill)' : 'var(--accent)';
     box.innerHTML = `
       <div style="font-size:1.05em;font-weight:600;margin-bottom:10px;color:var(--fg);">${title}</div>
       <div style="font-size:0.88em;color:var(--fg);margin-bottom:18px;line-height:1.5;">${bodyHtml}</div>
@@ -1744,7 +1744,7 @@ function _themedAlert({ title, bodyHtml, okLabel = 'OK', danger = false, dismiss
     box.style.cssText = 'background:var(--bg-card);border:1px solid var(--border);border-radius:8px;'
       + 'padding:20px 22px;min-width:380px;max-width:520px;color:var(--fg);'
       + 'font-family:system-ui,-apple-system,sans-serif;box-shadow:0 8px 32px rgba(0,0,0,0.5);';
-    const okBg = danger ? 'var(--crit)' : 'var(--accent)';
+    const okBg = danger ? 'var(--crit-fill)' : 'var(--accent)';
     box.innerHTML = `
       <div style="font-size:1.05em;font-weight:600;margin-bottom:10px;color:var(--fg);">${title}</div>
       <div style="font-size:0.88em;color:var(--fg);margin-bottom:18px;line-height:1.5;white-space:pre-wrap;">${bodyHtml}</div>

@@ -515,8 +515,8 @@
         if (s.gen_tps != null) bits.push('<b>' + TC.esc(_tNum(s.gen_tps)) + ' t/s</b> gen');
         if (s.ppt_tps != null) bits.push(TC.esc(_tNum(s.ppt_tps, 0)) + ' pp/s');
         if (s.bench_tool) bits.push(TC.esc(s.bench_tool));
-        if (!r.ok) bits.push('<span style="color:var(--crit)">failed</span>');
-        else if (s.failed_samples) bits.push('<span style="color:var(--warn)">' + TC.esc(String(s.failed_samples)) + ' sample' + (s.failed_samples === 1 ? '' : 's') + ' failed</span>');
+        if (!r.ok) bits.push('<span style="color:var(--bad-text)">failed</span>');
+        else if (s.failed_samples) bits.push('<span style="color:var(--warn-text)">' + TC.esc(String(s.failed_samples)) + ' sample' + (s.failed_samples === 1 ? '' : 's') + ' failed</span>');
         // A stored live run opens with its own results (#1162).
         const openRun = clickable && s.bench_tool === 'speed-bench' && r.run_id ? r.run_id : null;
         rows.push({ icon: '◷', tool: 'Benchmark', run: r, openRun,
@@ -530,7 +530,7 @@
         if (r.ok && s.free_mb != null) bits.push(TC.esc(_tNum(s.free_mb, 0)) + ' MB free');
         if (r.ok && s.objective) bits.push(TC.esc(String(s.objective)));
         if (r.ok && s.gain_pct != null) bits.push('<b>' + (s.gain_pct >= 0 ? '+' : '') + TC.esc(String(Math.round(s.gain_pct))) + ' %</b>');
-        if (!r.ok) bits.push('<span style="color:var(--crit)">failed</span>');
+        if (!r.ok) bits.push('<span style="color:var(--bad-text)">failed</span>');
         else if (s.verify_ok === false) bits.push('verify failed');
         rows.push({ icon: '⌖', tool: 'Autotune', run: r,
           toolId: clickable ? 'autotune' : null, target,
@@ -541,7 +541,7 @@
         const bits = [];
         if (s.kl != null) bits.push('<b>KL ' + TC.esc(Number(s.kl).toFixed(4)) + '</b>');
         if (s.changed) bits.push(TC.esc(String(s.changed)));
-        bits.push(!r.ok ? '<span style="color:var(--crit)">failed</span>' : s.kl_pass ? 'pass' : '<span style="color:var(--warn)">fail</span>');
+        bits.push(!r.ok ? '<span style="color:var(--bad-text)">failed</span>' : s.kl_pass ? 'pass' : '<span style="color:var(--warn-text)">fail</span>');
         rows.push({ icon: '⚖', tool: 'Quality', toolId: clickable ? 'quality' : null, title: clickable ? 'Open Quality guard' : null,
           model: r.model_id || '', host: _tHost(r.agent_id), result: bits.join(' · '), tps: null, ts: r.ts });
       } else if (r.tool === 'tower_eval') {

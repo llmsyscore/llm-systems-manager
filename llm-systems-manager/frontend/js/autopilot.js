@@ -516,7 +516,7 @@ function _visible() {
 function _setStatus(msg, isErr) {
   const s = document.getElementById('apSaveStatus');
   if (!s) return;
-  s.style.color = isErr ? 'var(--crit)' : 'var(--fg-muted)';
+  s.style.color = isErr ? 'var(--bad-text)' : 'var(--fg-muted)';
   s.textContent = msg;
 }
 

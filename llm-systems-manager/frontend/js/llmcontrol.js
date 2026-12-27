@@ -149,7 +149,7 @@ async function openServerConfig(provider) {
     if (!_svcRows.current(turn)) return;
     console.error('openServerConfig failed:', e);
     document.getElementById('svcConfigBinary').textContent = '';
-    _stEl.style.color = 'var(--crit)';
+    _stEl.style.color = 'var(--bad-text)';
     _stEl.textContent = 'Error: ' + e.message;
   }
 }
@@ -254,8 +254,8 @@ async function saveSvcConfig(doRestart) {
   const statusEl = document.getElementById('svcConfigStatus');
   if (_svcLocked) return;
   const problem = _svcRows.problem();
-  if (problem) { statusEl.style.color = 'var(--crit)'; statusEl.textContent = problem; return; }
-  statusEl.style.color = 'var(--warn)';
+  if (problem) { statusEl.style.color = 'var(--bad-text)'; statusEl.textContent = problem; return; }
+  statusEl.style.color = 'var(--warn-text)';
   statusEl.textContent = doRestart ? 'Saving and restarting…' : 'Saving…';
   const turn = _svcRows.now(), provider = _svcProvider;
   try {
@@ -271,7 +271,7 @@ async function saveSvcConfig(doRestart) {
     if (!resp.ok || !r.ok) throw new Error(String(r.error || r.detail || `HTTP ${resp.status}`));
     if (_svcRows.current(turn)) {
       _svcRows.saved();
-      statusEl.style.color = 'var(--ok)';
+      statusEl.style.color = 'var(--good-text)';
       statusEl.textContent = doRestart ? '✓ Saved and restarted.' : '✓ Saved. daemon-reload complete.';
     }
     if (doRestart) setTimeout(() => {
@@ -281,7 +281,7 @@ async function saveSvcConfig(doRestart) {
   } catch(e) {
     console.error('saveSvcConfig failed:', e);
     if (_svcRows.current(turn)) {
-      statusEl.style.color = 'var(--crit)';
+      statusEl.style.color = 'var(--bad-text)';
       statusEl.textContent = 'Error: ' + e.message;
     }
     _toastErr(e.message);
@@ -311,13 +311,13 @@ async function serverAction(action) {
   });
   if (!ok) return;
   const statusEl = document.getElementById('serverCtrlStatus');
-  statusEl.style.color = 'var(--warn)';
+  statusEl.style.color = 'var(--warn-text)';
   statusEl.textContent = `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
 
   try {
     const r = await fetch(`/api/llm/server/${action}`, {method: 'POST'}).then(r => r.json());
     if (r.ok) {
-      statusEl.style.color = 'var(--ok)';
+      statusEl.style.color = 'var(--good-text)';
       statusEl.textContent = `✓ ${action.charAt(0).toUpperCase() + action.slice(1)} successful`;
       // Refresh model cards after a moment for restart/start
       if (action !== 'stop') {
@@ -326,11 +326,11 @@ async function serverAction(action) {
         setTimeout(() => refreshLLMTab(), 1000);
       }
     } else {
-      statusEl.style.color = 'var(--crit)';
+      statusEl.style.color = 'var(--bad-text)';
       statusEl.textContent = `✗ ${r.error || 'failed'}`;
     }
   } catch(e) {
-    statusEl.style.color = 'var(--crit)';
+    statusEl.style.color = 'var(--bad-text)';
     statusEl.textContent = `✗ ${e}`;
   }
 
@@ -361,7 +361,7 @@ async function serverStatus() {
     box.scrollTop = 0;
     statusEl.textContent = '';
   } catch(e) {
-    statusEl.style.color = 'var(--crit)';
+    statusEl.style.color = 'var(--bad-text)';
     statusEl.textContent = `✗ ${e}`;
   }
 }
@@ -375,14 +375,14 @@ async function serverWake() {
   try {
     const r = await fetch('/api/llm/server/wake', {method:'POST'}).then(r => r.json());
     if (r.ok) {
-      statusEl.style.color = 'var(--ok)';
+      statusEl.style.color = 'var(--good-text)';
       statusEl.textContent = `✓ wake request acknowledged (HTTP ${r.status ?? 200})`;
     } else {
-      statusEl.style.color = 'var(--crit)';
+      statusEl.style.color = 'var(--bad-text)';
       statusEl.textContent = `✗ wake failed: ${r.error || `HTTP ${r.status}`}`;
     }
   } catch(e) {
-    statusEl.style.color = 'var(--crit)';
+    statusEl.style.color = 'var(--bad-text)';
     statusEl.textContent = `✗ ${e}`;
   } finally {
     if (btn) btn.disabled = false;
@@ -404,7 +404,7 @@ function _perfNotify(statusEl, severity, text) {
     return;
   }
   if (!statusEl) return;
-  statusEl.style.color = severity === 'error' ? 'var(--crit)' : (severity === 'warning' ? 'var(--note)' : 'var(--ok)');
+  statusEl.style.color = severity === 'error' ? 'var(--bad-text)' : (severity === 'warning' ? 'var(--warn-text)' : 'var(--good-text)');
   statusEl.textContent = text;
 }
 

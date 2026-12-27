@@ -328,7 +328,7 @@ function renderVllmModelCards(models, activeId) {
   MC.syncSeg('vllm');
   if (view === 'list') {
     host.className = '';
-    host.innerHTML = `<div class="mc-listwrap"><div class="mc-list">${MC.rowHeader('Offline bench (t/s)', '', 'Benchmark results — not live throughput')}${models.map(id => MC.row(descriptor(id))).join('')}</div></div>`;
+    host.innerHTML = `<div class="mc-listwrap"><div class="mc-list">${MC.rowHeader(MC.BENCH_LABELS.offline, '', 'Benchmark results — not live throughput')}${models.map(id => MC.row(descriptor(id))).join('')}</div></div>`;
   } else {
     const compactView = view === 'compact';
     host.className = 'mc-grid' + (compactView ? ' mc-compactgrid' : '');
@@ -368,13 +368,13 @@ async function vllmServerAction(action) {
     if (!ok) return;
   }
   const statusEl = document.getElementById('vllmCtrlStatus');
-  statusEl.style.color = 'var(--warn)';
+  statusEl.style.color = 'var(--warn-text)';
   statusEl.textContent = action === 'status' ? 'Checking...' : `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
   try {
     const r = await fetch(`/api/vllm/server/${action}`, {
       method: action === 'status' ? 'GET' : 'POST'
     }).then(r => r.json());
-    statusEl.style.color = r.ok ? 'var(--ok)' : 'var(--crit)';
+    statusEl.style.color = r.ok ? 'var(--good-text)' : 'var(--bad-text)';
     statusEl.textContent = r.output?.trim().split('\n')[0] || (r.ok ? 'OK' : 'failed');
     if (!r.ok) _toastErr(String(r.error || r.detail || r.output || `The vLLM server ${action} failed.`));
     if (_vllmLogOpen && r.output) {
@@ -383,7 +383,7 @@ async function vllmServerAction(action) {
     }
     if (action !== 'status') setTimeout(fetchVllmMetrics, 2000);
   } catch (e) {
-    statusEl.style.color = 'var(--crit)';
+    statusEl.style.color = 'var(--bad-text)';
     statusEl.textContent = 'failed';
     _toastErr(String(e));
   }
@@ -442,8 +442,8 @@ function popOutVllmLog() {
   if (!win) { _toastErr('Pop-out blocked — allow pop-ups for this page.'); return; }
   win.document.write(`<!DOCTYPE html><html><head><title>vLLM Server Log</title>
   <style>*{box-sizing:border-box;margin:0;padding:0;}body{background:#0a0a0a;color:#8a8;font-family:monospace;font-size:0.88em;display:flex;flex-direction:column;height:100vh;}
-  #toolbar{background:var(--bg);border-bottom:1px solid var(--bg-card-alt);display:flex;align-items:center;gap:10px;padding:8px 12px;flex-shrink:0;}
-  #toolbar span{color:var(--fg-dim);font-size:0.85em;}#log{flex:1;overflow-y:auto;padding:12px;white-space:pre-wrap;word-break:break-all;}</style>
+  #toolbar{background:#0a0a0b;border-bottom:1px solid #232327;display:flex;align-items:center;gap:10px;padding:8px 12px;flex-shrink:0;}
+  #toolbar span{color:#b4b4b9;font-size:0.85em;}#log{flex:1;overflow-y:auto;padding:12px;white-space:pre-wrap;word-break:break-all;}</style>
   </head><body><div id="toolbar"><span>vLLM Server Log</span></div>
   <div id="log">${content.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</div>
   <script>document.getElementById('log').scrollTop=document.getElementById('log').scrollHeight;<\/script>
@@ -462,19 +462,19 @@ function fullscreenVllmLog() {
 // ---------------------------------------------------------------------------
 async function _vllmLoraCall(path, body) {
   const statusEl = document.getElementById('vllmCtrlStatus');
-  statusEl.style.color = 'var(--warn)';
+  statusEl.style.color = 'var(--warn-text)';
   statusEl.textContent = 'Working…';
   try {
     const r = await fetch(path, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
     }).then(r => r.json());
-    statusEl.style.color = r.ok ? 'var(--ok)' : 'var(--crit)';
+    statusEl.style.color = r.ok ? 'var(--good-text)' : 'var(--bad-text)';
     statusEl.textContent = r.ok ? '✓ done' : 'failed';
     if (!r.ok) _toastErr(String(r.error || r.detail || r.output || `HTTP ${r.status || '?'}`));
     if (r.ok) setTimeout(fetchVllmMetrics, 2000);
   } catch (e) {
-    statusEl.style.color = 'var(--crit)';
+    statusEl.style.color = 'var(--bad-text)';
     statusEl.textContent = 'failed';
     _toastErr(String(e));
   }
@@ -486,7 +486,7 @@ function vllmLoraLoad() {
   const path = document.getElementById('vllmLoraPath')?.value.trim();
   if (!name || !path) {
     const statusEl = document.getElementById('vllmCtrlStatus');
-    if (statusEl) { statusEl.style.color = 'var(--crit)'; statusEl.textContent = 'adapter name and path required'; }
+    if (statusEl) { statusEl.style.color = 'var(--bad-text)'; statusEl.textContent = 'adapter name and path required'; }
     return;
   }
   _vllmLoraCall('/api/vllm/lora/load', { lora_name: name, lora_path: path });
@@ -496,7 +496,7 @@ function vllmLoraUnload() {
   const name = document.getElementById('vllmLoraName')?.value.trim();
   if (!name) {
     const statusEl = document.getElementById('vllmCtrlStatus');
-    if (statusEl) { statusEl.style.color = 'var(--crit)'; statusEl.textContent = 'adapter name required'; }
+    if (statusEl) { statusEl.style.color = 'var(--bad-text)'; statusEl.textContent = 'adapter name required'; }
     return;
   }
   _vllmLoraCall('/api/vllm/lora/unload', { lora_name: name });

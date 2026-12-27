@@ -19,7 +19,7 @@
 /* Status dot and count badge at the end of an item */
 .side .nav { position: relative; }
 .side .nav .tab-dot, .side .nav .n { margin-left: auto; flex: none; }
-.side .nav .n { min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: var(--warn); color: var(--bg); font: 600 9.5px var(--font-mono); display: inline-flex; align-items: center; justify-content: center; }
+.side .nav .n { min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: var(--warn); color: var(--on-warn); font: 600 9.5px var(--font-mono); display: inline-flex; align-items: center; justify-content: center; }
 
 @media (min-width: 900px) {
   .side.collapsed:not(.open) .side-sub { display: none; }
@@ -34,7 +34,7 @@
 .tb-tower svg { width: 16px; height: 16px; display: block; flex: none; }
 .tb-tower:hover { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--card)); }
 .tb-tower:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-.tb-tower .n { position: absolute; top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: var(--warn); color: var(--bg); font: 600 9.5px var(--font-mono); display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); }
+.tb-tower .n { position: absolute; top: -4px; right: -4px; min-width: 15px; height: 15px; padding: 0 4px; border-radius: 8px; background: var(--warn); color: var(--on-warn); font: 600 9.5px var(--font-mono); display: inline-flex; align-items: center; justify-content: center; border: 2px solid var(--bg); }
 .tb-tower.off { border: 1px dashed var(--accent); box-shadow: none; padding: 0 12px 0 10px; }
 .tb-tower.off .n { top: -5px; right: -5px; }
 @media (max-width: 600px) {

@@ -44,7 +44,7 @@
 @media (prefers-reduced-motion: reduce) {
   .rc-status::before { animation: none; }
 }
-.rc-note.rc-warn { color: var(--warn); }
+.rc-note.rc-warn { color: var(--warn-text); }
 
 /* ── the card ───────────────────────────────────────────────────── */
 

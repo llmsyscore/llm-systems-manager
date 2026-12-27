@@ -56,7 +56,7 @@
       _data = await r.json();
       if (!_data.ok) throw new Error(_data.error || 'request failed');
     } catch (e) {
-      root.innerHTML = `<div class="card"><div class="card-b" style="color:var(--crit);">`
+      root.innerHTML = `<div class="card"><div class="card-b" style="color:var(--bad-text);">`
         + `Failed to load settings — ${esc(e && e.message || e)}</div></div>`;
       return;
     }
@@ -1389,7 +1389,7 @@
     const el = $('adminSettingsRestartMsg');
     if (!el) return;
     el.textContent = text;
-    el.style.color = isErr ? 'var(--crit)' : 'var(--fg-dim)';
+    el.style.color = isErr ? 'var(--bad-text)' : 'var(--fg-dim)';
   }
 
   // Re-read settings every 4 s until the restarted alarm engine answers again (90 s cap).

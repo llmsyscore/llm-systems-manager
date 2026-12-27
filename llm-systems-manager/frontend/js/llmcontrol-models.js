@@ -469,7 +469,7 @@ function renderModelCards() {
       if (g.header && MC.isCollapsed('llama', g.header)) return head;
       return head + g.ids.map(id => MC.row(_llamaDescriptor(id, statusLookup))).join('');
     }).join('');
-    container.innerHTML = `<div class="mc-listwrap"><div class="mc-list">${MC.rowHeader('Offline bench (t/s)', 'Profile', 'llama-bench results — not live throughput', 'Live bench (t/s)', 'Newest live benchmark against the running server — not live throughput')}${rows}</div></div>`;
+    container.innerHTML = `<div class="mc-listwrap"><div class="mc-list">${MC.rowHeader(MC.BENCH_LABELS.offline, 'Profile', 'llama-bench results — not live throughput', MC.BENCH_LABELS.live, 'Newest live benchmark against the running server — not live throughput')}${rows}</div></div>`;
   } else {
     const compactView = view === 'compact';
     container.className = 'mc-grid' + (compactView ? ' mc-compactgrid' : '');
@@ -1068,7 +1068,7 @@ function openDeleteModelModal(modelId) {
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button id="delModalCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">Cancel</button>
-        <button id="delModalConfirm" style="background:var(--crit);color:#fff;border:1px solid var(--border);
+        <button id="delModalConfirm" style="background:var(--crit-fill);color:#fff;border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">Delete</button>
       </div>`;
 
@@ -1852,7 +1852,7 @@ async function switchLlamaBuild(i) {
   document.querySelectorAll('.lbi-switch, #llamaBuildsRescan').forEach(el => { el.disabled = true; });
   const res = document.getElementById('llamaBuildsResult');
   if (res) res.style.display = 'none';
-  if (stat) { stat.textContent = 'switching… checking the build, restarting, waiting for the server (up to a few minutes)'; stat.style.color = 'var(--warn)'; }
+  if (stat) { stat.textContent = 'switching… checking the build, restarting, waiting for the server (up to a few minutes)'; stat.style.color = 'var(--warn-text)'; }
   let r;
   try {
     const resp = await fetch('/api/llm/builds/activate', {
@@ -1890,7 +1890,7 @@ async function loadLlamaBuilds(rescan) {
       ? `scanned ${new Date(d.scanned_at * 1000).toLocaleTimeString()}` : '';
   } catch (e) {
     if (box) box.innerHTML = '';
-    if (stat) { stat.textContent = 'Error: ' + e.message; stat.style.color = 'var(--crit)'; }
+    if (stat) { stat.textContent = 'Error: ' + e.message; stat.style.color = 'var(--bad-text)'; }
   } finally {
     if (btn) btn.disabled = false;
   }
@@ -1999,14 +1999,14 @@ async function startLlamaBuild(force) {
     }).then(r => r.json().then(j => ({ status: r.status, body: j })));
   } catch (e) {
     if (log) log.textContent = 'Error: ' + e + '\n';
-    if (stat) { stat.textContent = 'failed'; stat.style.color = 'var(--crit)'; }
+    if (stat) { stat.textContent = 'failed'; stat.style.color = 'var(--bad-text)'; }
     if (btn) btn.disabled = false;
     return;
   }
   if (!r.body || !r.body.ok) {
     const err = (r.body && (r.body.error || r.body.detail)) || ('HTTP ' + r.status);
     if (log) log.textContent = 'Error: ' + err + '\n';
-    if (stat) { stat.textContent = 'failed'; stat.style.color = 'var(--crit)'; }
+    if (stat) { stat.textContent = 'failed'; stat.style.color = 'var(--bad-text)'; }
     if (btn) btn.disabled = false;
     if (r.status === 409) _toastErr(r.body && r.body.reason === 'binary-not-ours' ? err : 'A build is already running.');
     return;
@@ -2039,7 +2039,7 @@ async function startLlamaBuild(force) {
       _renderBuildBanner(msg, ok, rc);
       if (stat) {
         stat.textContent = ok ? `done (exit ${rc})` : `failed (exit ${rc})`;
-        stat.style.color = ok ? 'var(--ok)' : 'var(--crit)';
+        stat.style.color = ok ? 'var(--good-text)' : 'var(--bad-text)';
       }
       try { src.close(); } catch(_){}
       if (_llamaBuildEventSrc === src) _llamaBuildEventSrc = null;
@@ -2050,7 +2050,7 @@ async function startLlamaBuild(force) {
   src.onerror = () => {
     if (_llamaBuildEventSrc !== src) { try { src.close(); } catch(_){} return; }
     if (log) log.textContent += '\n[stream disconnected]\n';
-    if (stat) { stat.textContent = 'disconnected'; stat.style.color = 'var(--crit)'; }
+    if (stat) { stat.textContent = 'disconnected'; stat.style.color = 'var(--bad-text)'; }
     try { src.close(); } catch(_){}
     _llamaBuildEventSrc = null;
     if (btn) btn.disabled = false;
@@ -2178,7 +2178,7 @@ async function loadCacheList() {
   host.innerHTML = '<div style="color:var(--fg-dim);font-size:0.85em;">Loading…</div>';
   try {
     const r = await fetch('/api/llm/cache').then(r => r.json());
-    if (!r.ok) { host.innerHTML = `<div style="color:var(--crit);font-size:0.85em;">Error: ${_esc(r.error || 'unknown')}</div>`; return; }
+    if (!r.ok) { host.innerHTML = `<div style="color:var(--bad-text);font-size:0.85em;">Error: ${_esc(r.error || 'unknown')}</div>`; return; }
     const entries = r.data || [];
     if (!entries.length) {
       host.innerHTML = '<div style="color:var(--fg-dim);font-size:0.85em;">Cache is empty.</div>';
@@ -2208,7 +2208,7 @@ async function loadCacheList() {
         + entries.length + ' repo' + (entries.length === 1 ? '' : 's');
     }
   } catch(e) {
-    host.innerHTML = `<div style="color:var(--crit);font-size:0.85em;">Error: ${_esc(String(e))}</div>`;
+    host.innerHTML = `<div style="color:var(--bad-text);font-size:0.85em;">Error: ${_esc(String(e))}</div>`;
   }
 }
 
@@ -2294,7 +2294,7 @@ const _escHtml = _esc;   // legacy alias — see shared helpers block at top
 function _showTrendingError(msg) {
   const container = document.getElementById('hfTrendingTable');
   const div = document.createElement('div');
-  div.style.cssText = 'color:var(--crit);font-size:0.85em;padding:8px;';
+  div.style.cssText = 'color:var(--bad-text);font-size:0.85em;padding:8px;';
   div.textContent = 'Error: ' + msg;
   container.replaceChildren(div);
 }

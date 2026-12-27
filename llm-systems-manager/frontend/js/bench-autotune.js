@@ -1230,7 +1230,7 @@ function _benchOpenStream(tool) {
       document.getElementById('benchCancelBtn').style.display = 'none';
       _benchStatus(msg.ok ? 'done' : (msg.error ? 'error' : 'done'));
       _benchSetState(msg.ok ? 'ok' : 'err');
-      if (msg.error) _benchLogAppend(`<span class="bench-log-text" style="color:var(--crit)">✗ Error: ${_hEsc(String(msg.error))}</span>`);
+      if (msg.error) _benchLogAppend(`<span class="bench-log-text" style="color:var(--bad-text)">✗ Error: ${_hEsc(String(msg.error))}</span>`);
       _benchPerfNote(null);
     }
     },
