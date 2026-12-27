@@ -1719,6 +1719,7 @@ def test_https_server(tmp_path):
     subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=x", "-days", "1",
                     "-out", str(cert), "-keyout", str(key)], check=True, capture_output=True, timeout=60)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(cert, key)
     pages = {"/version": (200, '{"version": "0.9"}'), "/v1/models": (403, "")}
     with _serve(pages, ctx=ctx) as port:

@@ -725,7 +725,7 @@ def test_a_redirect_elsewhere_loses_the_key(vllm, host, tools, monkeypatch, serv
 @pytest.fixture
 def proxied(monkeypatch, tmp_path, servers):
     """Proxy variables that point at the second server, and a netrc entry for every host."""
-    (_port, other), _state, _seen = servers
+    other = servers[0][1]
     rc = tmp_path / "netrc"
     rc.write_text("default login a password b\n")
     rc.chmod(0o600)

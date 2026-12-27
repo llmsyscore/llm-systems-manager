@@ -673,6 +673,7 @@ def _get(address: str, port: int, path: str, tls: bool, end: float, limit: int) 
         if tls:
             import ssl
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             sock = ctx.wrap_socket(sock)

@@ -225,7 +225,7 @@ def file_identity(path: "str | Path | None") -> "dict | None":
         size = p.stat().st_size
         digest = _ht_hash(p, size)
     except OSError as e:
-        log.debug("file identity %s: %s", p, e)
+        log.debug("file identity: %s", e.strerror)
         return None
     return {"file": p.name, "size_bytes": size, "hash": digest, "shards": _shard_count(p)}
 
@@ -257,7 +257,7 @@ def dir_identity(path: "str | Path | None") -> "dict | None":
         size = sum(w.stat().st_size for w in weights)
         digest = _ht_hash(cfg, cfg.stat().st_size)
     except OSError as e:
-        log.debug("dir identity %s: %s", p, e)
+        log.debug("dir identity: %s", e.strerror)
         return None
     return {"file": p.name, "size_bytes": size, "hash": digest, "shards": len(weights)}
 

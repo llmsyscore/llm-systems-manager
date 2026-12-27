@@ -228,7 +228,7 @@
     setup.textContent = 'Install bench runtime';
   }
   // Preflight, plus what the agent last reported about a vLLM server (starting, stopped, can it be started).
-  let _vllmStatus = null, _preRead = null, _started = { host: '', at: 0 }, _starting = false, _statusHost = '', _wasNoRun = false;
+  let _vllmStatus = null, _preRead = null, _preSeq = 0, _started = { host: '', at: 0 }, _starting = false, _statusHost = '', _wasNoRun = false;
   const hostKey = () => prov() + '|' + (tagent() || '');
   async function fetchPreflight() {
     const isVllm = prov() === 'vllm' && typeof vllmServerStatus === 'function';
@@ -241,12 +241,12 @@
   // Reads the preflight; a read overtaken by a newer one returns the newer answer.
   async function readPreflight() {
     if (_statusHost !== hostKey()) _vllmStatus = null;
-    _preRead = fetchPreflight();
-    let mine, got;
+    _preRead = fetchPreflight(); _preSeq++;
+    let seq, got;
     do {
-      mine = _preRead;
-      try { got = await mine; } catch (e) { if (mine === _preRead) { _vllmStatus = null; throw e; } }
-    } while (mine !== _preRead);
+      seq = _preSeq;
+      try { got = await _preRead; } catch (e) { if (seq === _preSeq) { _vllmStatus = null; throw e; } }
+    } while (seq !== _preSeq);
     _vllmStatus = got.status; _statusHost = hostKey();
     if (_started.host === _statusHost && (((got.pre || {}).server || {}).up || (_vllmStatus && !_vllmStatus.off))) _started.at = 0;
     return got.pre;

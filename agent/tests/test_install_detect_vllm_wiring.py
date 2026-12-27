@@ -434,7 +434,7 @@ def test_unreadable_config_is_read_through_sudo(tmp_path):
     cfg.parent.mkdir()
     cfg.write_text("VLLM_AUTODETECT: false\n")
     cfg.chmod(0)
-    r = _run(tmp_path, _lines(**RUNNING), f"SUDO=asroot\nasroot() {{ [[ \"$1\" == cat ]] && echo 'VLLM_AUTODETECT: false'; }}")
+    r = _run(tmp_path, _lines(**RUNNING), "SUDO=asroot\nasroot() { [[ \"$1\" == cat ]] && echo 'VLLM_AUTODETECT: false'; }")
     assert "turned off in agent_config.yaml" in r.stdout
 
 
