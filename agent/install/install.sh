@@ -98,6 +98,7 @@ LLAMA_API_URL_OVERRIDE=""
 LLAMA_LOG_FILE_OVERRIDE=""
 LLAMA_SYSTEMD_UNIT_OVERRIDE=""
 VLLM_SYSTEMD_UNIT_OVERRIDE=""
+VLLM_API_URL_OVERRIDE=""
 LLAMA_BIN_OVERRIDE=""
 LLAMA_CONFIG_INI_OVERRIDE=""
 LLAMA_BUILD_METHOD_OVERRIDE=""
@@ -204,6 +205,8 @@ INSTALL — agent identity
                       on the systemd unit.
         - LM Studio:  pgrep lmstudio/lm-studio, then HTTP at 127.0.0.1:1234,
                       then 'lms status' if the binary is on PATH, then prompt.
+        - vLLM:       a running server or its service, on any port and under
+                      any service name, also in Docker; else offer to install.
         - OpenClaw:   ~/.openclaw, then gateway process on :18789, then
                       'which openclaw', then prompt. Optionally writes the
                       8 'openclaw config set' commands to enable OTEL push
@@ -240,12 +243,14 @@ INSTALL — provider toggles (default OFF for all)
   --enable-vllm  /  --no-vllm    (--vllm-unit UNIT)
       Set VLLM_ENABLED. The agent probes the vLLM OpenAI server and proxies
       its lifecycle via the systemd unit (default vllm.service).
+      --no-vllm also stops the agent from turning vLLM on by itself later;
+      on a host that already has a config, it turns vLLM off there.
 
   --install-vllm[=VENV_DIR]
       pip-install vLLM into a dedicated venv (default /opt/vllm) as the agent
       user and offer a starter systemd unit. Linux + NVIDIA only (pre-built
       wheels need driver CUDA >= 12.8). With --role auto, a TTY, and no vllm
-      flag, the installer prompts to install when no vLLM unit is found.
+      flag, the installer prompts to install when no vLLM is found.
 
   --enable-lms   /  --no-lms
       Set (LM Studio) LMS_ENABLED. The agent collects 'lms ps' / 'lms server status'
@@ -477,6 +482,11 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# Adds .service to a --vllm-unit name that has no suffix.
+if [[ -n "$VLLM_SYSTEMD_UNIT_OVERRIDE" && "$VLLM_SYSTEMD_UNIT_OVERRIDE" != *.service ]]; then
+  VLLM_SYSTEMD_UNIT_OVERRIDE+=".service"
+fi
+
 # Validate --role against the set the rest of the system understands.
 # `auto` is included because the auto-detect path resolves it to one of
 # the explicit roles before registration.
@@ -589,6 +599,7 @@ _compute_required_install_files() {
     "$SRC_DIR/bench/requirements-bench.txt"
     "$TMPL_DIR/detect_llama.py"
     "$TMPL_DIR/detect_lms.py"
+    "$TMPL_DIR/detect_vllm.py"
   )
   case "$(uname -s)" in
     Linux)
@@ -704,26 +715,153 @@ _resolved_llama_unit() {
   printf '%s' "$u"
 }
 
+# _saved_vllm KEY — a value from the live agent_config.yaml, read through sudo when needed.
+_saved_vllm() {
+  local cfg="$INSTALL_DIR/agent_config.yaml"
+  [[ -f "$cfg" ]] || return 0
+  if [[ -r "$cfg" ]]; then
+    _yaml_scalar "$cfg" "$1" || true
+  else
+    _yaml_scalar <($SUDO cat "$cfg" 2>/dev/null) "$1" || true
+  fi
+}
+
+# _vllm_saved_off — 0 iff the live config has VLLM_AUTODETECT off and no
+# --vllm-unit was given.
+_vllm_saved_off() {
+  [[ -z "${VLLM_SYSTEMD_UNIT_OVERRIDE:-}" ]] || return 1
+  case "$(_saved_vllm VLLM_AUTODETECT | tr '[:upper:]' '[:lower:]')" in false|no|off) return 0 ;; esac
+  return 1
+}
+
 # _resolved_vllm_unit — same resolution chain for the vLLM unit name.
 _resolved_vllm_unit() {
   local u="${VLLM_SYSTEMD_UNIT_OVERRIDE:-}"
-  if [[ -z "$u" && -f "$INSTALL_DIR/agent_config.yaml" ]]; then
-    u="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" VLLM_SYSTEMD_UNIT)"
-  fi
-  [[ -n "$u" && "$u" =~ ^[A-Za-z0-9_.@-]+\.service$ ]] || u="vllm.service"
+  [[ -n "$u" ]] || u="$(_saved_vllm VLLM_SYSTEMD_UNIT)"
+  [[ -z "$u" || "$u" == *.service ]] || u+=".service"
+  [[ "$u" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service$ ]] || u="vllm.service"
   printf '%s' "$u"
 }
 
-# _vllm_grant_wanted — 0 iff this host manages vLLM (CLI flags now, or the
-# live agent_config.yaml already has VLLM_ENABLED: true, e.g. on --update).
+# _vllm_unit_exists UNIT — 0 iff systemd has this service.
+_vllm_unit_exists() {
+  command -v systemctl >/dev/null 2>&1 || return 1
+  [[ -f "/etc/systemd/system/$1" ]] || systemctl cat "$1" >/dev/null 2>&1
+}
+
+# _vllm_rule_installed — 0 iff the installed sudoers file already has the vLLM rule.
+_vllm_rule_installed() {
+  $SUDO grep -q '^Cmnd_Alias LSA_VLLM' /etc/sudoers.d/llm-systems-agent 2>/dev/null
+}
+
+# _vllm_detected — 0 iff the detector found a vLLM service, a container, or a
+# process that answered as vLLM.
+_vllm_detected() {
+  [[ "${VLLM_DETECTED_FOUND:-}" == true ]] || return 1
+  [[ -n "${VLLM_DETECTED_UNIT:-}" || "${VLLM_DETECTED_CONTAINER:-}" == true \
+     || "${VLLM_DETECTED_IDENTIFIED:-}" == true ]]
+}
+
+# _vllm_has_service — 0 iff a vLLM service is named by --vllm-unit or the config,
+# was detected outside a container, exists, or already has its sudo rule.
+_vllm_has_service() {
+  [[ -n "${VLLM_SYSTEMD_UNIT_OVERRIDE:-}" || -n "$(_saved_vllm VLLM_SYSTEMD_UNIT)" ]] && return 0
+  [[ -n "${VLLM_DETECTED_UNIT:-}" && "${VLLM_DETECTED_CONTAINER:-}" != true ]] && return 0
+  _vllm_unit_exists "$(_resolved_vllm_unit)" || _vllm_rule_installed
+}
+
+# _vllm_grant_wanted — 0 iff --enable-vllm or --install-vllm was given, or vLLM
+# is on (this run or the live config) and has a service.
 _vllm_grant_wanted() {
-  [[ "$ENABLE_VLLM" == "true" || "$INSTALL_VLLM" == "true" ]] && return 0
-  if [[ -f "$INSTALL_DIR/agent_config.yaml" ]]; then
-    local v
-    v="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" VLLM_ENABLED | tr '[:upper:]' '[:lower:]')"
-    [[ "$v" == "true" ]] && return 0
+  [[ "$INSTALL_VLLM" == "true" ]] && return 0
+  if [[ "$ENABLE_VLLM" == "true" ]]; then
+    $VLLM_FLAG_EXPLICIT && return 0
+  elif [[ "$(_saved_vllm VLLM_ENABLED | tr '[:upper:]' '[:lower:]')" != "true" ]]; then
+    return 1
   fi
-  return 1
+  _vllm_has_service
+}
+
+# Runs detect_vllm.py once, for at most 30 s, and evals its VLLM_DETECTED_* lines.
+# Hints are the saved address and service, else the agent's defaults. Skipped when the config has detection off.
+_run_detect_vllm_py() {
+  local _out="" _url="" _port=8000
+  [[ -z "${VLLM_DETECT_RAN:-}" && "$AGENT_OS" == "linux" ]] || return 0
+  if _vllm_saved_off; then return 0; fi
+  VLLM_DETECT_RAN=1 VLLM_DETECT_FAILED=1
+  VLLM_DETECTED_FOUND="" VLLM_DETECTED_RUNNING="" VLLM_DETECTED_CONTAINER="" VLLM_DETECTED_PORT=""
+  VLLM_DETECTED_API_URL="" VLLM_DETECTED_STABLE_URL="" VLLM_DETECTED_MODEL="" VLLM_DETECTED_UNIT=""
+  VLLM_DETECTED_UNIT_USER="" VLLM_DETECTED_NEEDS_KEY="" VLLM_DETECTED_IDENTIFIED=""
+  command -v python3 >/dev/null 2>&1 || return 0
+  _url="$(_saved_vllm VLLM_API_URL)"
+  if [[ "$_url" =~ :([0-9]+)/*$ ]]; then _port="${BASH_REMATCH[1]}"; fi
+  if _out="$(timeout -k 5 30 python3 -I -B "$TMPL_DIR/detect_vllm.py" --port "$_port" \
+             --unit "$(_resolved_vllm_unit)" --sh 2>/dev/null </dev/null)" \
+     && [[ "$_out" == *VLLM_DETECTED_FOUND=* ]]; then
+    eval "$_out"
+    VLLM_DETECT_FAILED=""
+  fi
+}
+
+# _write_vllm_off — turns vLLM and its detection off in the live agent_config.yaml,
+# after a backup; every other line stays. Does nothing when both are off already.
+_write_vllm_off() {
+  local cfg="$INSTALL_DIR/agent_config.yaml" bak
+  if [[ "$(_saved_vllm VLLM_ENABLED)" == "false" && "$(_saved_vllm VLLM_AUTODETECT)" == "false" ]]; then return 0; fi
+  bak="$cfg.bak-vllm-$(date +%Y%m%d-%H%M%S)"
+  _run_as "$USER_ARG" cp -p "$cfg" "$bak" || return 1
+  _run_as "$USER_ARG" "${PYTHON3:-python3}" -I - "$cfg" <<'PYEOF' || return 1
+import os, re, sys, tempfile
+
+path = sys.argv[1]
+with open(path, newline='') as fh:
+    text = fh.read()
+for key in ('VLLM_AUTODETECT', 'VLLM_ENABLED'):
+    live = rf'^{key}:[ \t]*[^\s#]*'
+    pattern = live if re.search(live, text, flags=re.M) else rf'^#[ \t]*{key}:[ \t]*[^\s#]*'
+    if re.search(pattern, text, flags=re.M):
+        text = re.sub(pattern, f'{key}: false', text, count=1, flags=re.M)
+    else:
+        text += ('' if not text or text.endswith('\n') else '\n') + f'{key}: false\n'
+mode = os.stat(path).st_mode & 0o777
+fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.', dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, 'w', newline='') as fh:
+        os.fchmod(fd, mode)
+        fh.write(text)
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
+PYEOF
+  _ok "agent_config.yaml: vLLM turned off (previous copy: $bak)"
+}
+
+# _find_vllm_for_update — on --update, a vLLM that is found counts as managed for
+# this run: its service gets the sudo rule and log access. Never with --no-vllm; the config stays.
+_find_vllm_for_update() {
+  if $VLLM_FLAG_EXPLICIT && [[ "$ENABLE_VLLM" != true ]]; then return 0; fi
+  if _vllm_grant_wanted; then return 0; fi
+  _run_detect_vllm_py
+  _vllm_detected || return 0
+  ENABLE_VLLM=true
+  if [[ -z "$VLLM_SYSTEMD_UNIT_OVERRIDE" && "${VLLM_DETECTED_CONTAINER:-}" != true \
+        && -z "$(_saved_vllm VLLM_SYSTEMD_UNIT)" ]]; then
+    VLLM_SYSTEMD_UNIT_OVERRIDE="${VLLM_DETECTED_UNIT:-}"
+  fi
+  if _vllm_grant_wanted; then _ok "vLLM found on this computer"; fi
+}
+
+# _grant_vllm_journal_access — on hosts that manage vLLM, lets the agent read
+# its log; vLLM logs to journald only (applies on the agent's next start).
+_grant_vllm_journal_access() {
+  [[ "$AGENT_OS" == "linux" ]] || return 0
+  _vllm_grant_wanted || return 0
+  if $SUDO usermod -aG systemd-journal "$USER_ARG" 2>/dev/null; then
+    _ok "$USER_ARG added to systemd-journal (vllm journal log access)"
+  else
+    _warn "could not add $USER_ARG to systemd-journal — vllm log tail will fail"
+  fi
 }
 
 # _svcconfig_wrapper_version FILE
@@ -1561,6 +1699,15 @@ if $DO_UPDATE; then
     echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update"
   fi
 
+  if $VLLM_FLAG_EXPLICIT && [[ "$ENABLE_VLLM" != "true" && "$INSTALL_VLLM" != "true" ]]; then
+    _write_vllm_off || { echo "ERROR: could not turn vLLM off in agent_config.yaml" >&2; exit 1; }
+  fi
+
+  # Root --update: a vLLM that runs or is installed here gets the sudo rule and log access.
+  if ! $FROM_SELF_UPDATE; then
+    _find_vllm_for_update
+  fi
+
   # Root --update: install the sudoers file + root-owned svcconfig helper BEFORE
   # deploying new agent code, so if this privileged step fails the update aborts
   # without ever leaving wrapper-dependent code on disk. Only touch hosts already
@@ -1570,6 +1717,11 @@ if $DO_UPDATE; then
     echo
     echo "── Refreshing sudoers + svcconfig helper ───────────────────────────────"
     _apply_sudoers_and_wrapper || exit 1
+  fi
+
+  # Root --update: log access on hosts with vLLM on in the config or found here.
+  if ! $FROM_SELF_UPDATE; then
+    _grant_vllm_journal_access
   fi
 
   # 1. Refresh agent code. Packages copied BEFORE top-level .py files so
@@ -1591,13 +1743,15 @@ if $DO_UPDATE; then
     $SUDO rm -rf "$INSTALL_DIR/$_pkg"
     $SUDO mv "$INSTALL_DIR/$_pkg.new" "$INSTALL_DIR/$_pkg"
   done
-  # detect_llama.py and detect_lms.py are imported by the agent from <install>/install.
+  # detect_llama.py, detect_lms.py and detect_vllm.py are imported by the agent from <install>/install.
   $SUDO mkdir -p "$INSTALL_DIR/install"
   $SUDO cp "$TMPL_DIR/detect_llama.py" "$INSTALL_DIR/install/detect_llama.py"
   $SUDO cp "$TMPL_DIR/detect_lms.py" "$INSTALL_DIR/install/detect_lms.py"
+  $SUDO cp "$TMPL_DIR/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"
   $SUDO chmod 0755 "$INSTALL_DIR/install"
   $SUDO chmod 0644 "$INSTALL_DIR/install/detect_llama.py"
   $SUDO chmod 0644 "$INSTALL_DIR/install/detect_lms.py"
+  $SUDO chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"
   $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/install"
   # Same stage-then-rename swap for the top-level .py files.
   for _f in llm-systems-agent.py buffered_metric_client.py _utils.py \
@@ -2458,7 +2612,12 @@ _run_detect_llama_py() {
     echo "      ⓘ python3 not found; unit name not detected"
     return 0
   fi
-  eval "$(python3 "$TMPL_DIR/detect_llama.py" --port "${1:-}" --sh 2>/dev/null || true)"
+  # At most 30 s; python3 holds the limit where there is no timeout command.
+  local _out="" _limit=(timeout -k 5 30)
+  command -v timeout >/dev/null 2>&1 || _limit=(python3 -I -c \
+    'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)' 30)
+  _out="$("${_limit[@]}" python3 "$TMPL_DIR/detect_llama.py" --port "${1:-}" --sh 2>/dev/null)" || _out=""
+  eval "$_out"
 }
 
 # Runs detect_lms.py and evals its LMS_DETECTED_* lines.
@@ -2469,12 +2628,19 @@ _run_detect_lms_py() {
     echo "      ⓘ python3 not found; LM Studio not detected"
     return 0
   fi
-  eval "$(python3 "$TMPL_DIR/detect_lms.py" --sh 2>/dev/null || true)"
+  # At most 30 s; python3 holds the limit where there is no timeout command.
+  local _out="" _limit=(timeout -k 5 30)
+  command -v timeout >/dev/null 2>&1 || _limit=(python3 -I -c \
+    'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)' 30)
+  _out="$("${_limit[@]}" python3 "$TMPL_DIR/detect_lms.py" --sh 2>/dev/null)" || _out=""
+  eval "$_out"
 }
 
 # Fresh installs: proposes the llama-server's (else LM Studio's) non-root user as the agent user (prompts on a TTY).
+# With $1 = vllm, the user of vLLM's service comes after those two.
 _propose_agent_user() {
   local _srv="${LLAMA_DETECTED_UNIT_USER:-${LLAMA_DETECTED_PROCESS_USER:-}}" _v="" _name="llama-server" _home=""
+  [[ "$_srv" == *[!0-9]* ]] || _srv=""
   if [[ -z "$_srv" || "$_srv" == "root" ]] || ! _user_exists "$_srv"; then
     _srv="${LMS_DETECTED_PROCESS_USER:-}" _name="LM Studio"
     # No running server: the lms file's owner, only when lms sits inside that user's own home.
@@ -2484,12 +2650,19 @@ _propose_agent_user() {
       if [[ -n "$_home" && "${LMS_DETECTED_LMS_CMD:-}" == "$_home"/* ]]; then _srv="$LMS_DETECTED_LMS_USER"; fi
     fi
   fi
+  if [[ "${1:-}" == vllm && "${VLLM_DETECTED_CONTAINER:-}" != true ]] \
+     && { [[ -z "$_srv" || "$_srv" == "root" ]] || ! _user_exists "$_srv"; }; then
+    _srv="${VLLM_DETECTED_UNIT_USER:-}" _name="vLLM"
+    [[ "$_srv" == *[!0-9]* ]] || _srv=""
+  fi
   [[ -z "${EXISTING_USER:-}" && "${USER_ARG_EXPLICIT:-false}" != true ]] || return 0
   [[ -n "$_srv" && "$_srv" != "root" && "$_srv" != "$USER_ARG" && -z "${LLAMA_USER_PROPOSED:-}" ]] || return 0
   _user_exists "$_srv" || return 0
   LLAMA_USER_PROPOSED=1
   if [[ "$_name" == "LM Studio" ]]; then
     echo "      LM Studio runs as $_srv; running the agent as the same user lets it see the server's models."
+  elif [[ "$_name" == "vLLM" ]]; then
+    echo "      vLLM runs as $_srv; running the agent as the same user lets it read and change the server's settings."
   else
     echo "      llama-server runs as $_srv; running the agent as the same user lets it see the server's models and presets."
   fi
@@ -2562,6 +2735,13 @@ if [[ "$ROLE" == "auto" ]] && ! _user_exists "$USER_ARG"; then
   $LMS_FLAG_EXPLICIT || _run_detect_lms_py
   if [[ "${LLAMA_DETECTED_FOUND:-}" == true || "${LMS_DETECTED_FOUND:-}" == true ]]; then
     _propose_agent_user
+  fi
+fi
+# Fresh auto installs: else vLLM's user, when neither of those gave one.
+if [[ "$ROLE" == "auto" ]] && ! _user_exists "$USER_ARG" && ! $VLLM_FLAG_EXPLICIT && ! $INSTALL_VLLM; then
+  _run_detect_vllm_py
+  if _vllm_detected; then
+    _propose_agent_user vllm
   fi
 fi
 while ! _user_exists "$USER_ARG"; do
@@ -2827,19 +3007,101 @@ _offer_vllm_unit() {
   _ok "wrote $target (disabled). Edit the model in ExecStart, then: sudo systemctl enable --now $unit"
 }
 
-# _detect_vllm — enable vLLM when its systemd unit exists on this host.
+# _printable VALUE — the value's printable ASCII characters, at most 120.
+_printable() {
+  local LC_ALL=C s="$1"
+  s="${s//[^[:print:]]/}"
+  printf '%s' "${s:0:120}"
+}
+
+# _vllm_owns_port PORT — 0 iff the running vLLM that was found answers on 127.0.0.1:PORT.
+_vllm_owns_port() {
+  _vllm_detected && [[ "${VLLM_DETECTED_RUNNING:-}" == true && "${VLLM_DETECTED_API_URL:-}" =~ ^https?://127\.0\.0\.1:$1$ ]]
+}
+
+# _port_lists_only_vllm PORT — 0 iff every model listed on 127.0.0.1:PORT says vLLM owns it.
+_port_lists_only_vllm() {
+  [[ "$AGENT_OS" == "linux" ]] || return 1
+  timeout -k 1 5 python3 -I -c '
+import json, sys, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open(sys.argv[1], timeout=3) as resp:
+    models = json.loads(resp.read(1 << 20))["data"]
+sys.exit(not (models and all(m["owned_by"] == "vllm" for m in models)))
+' "http://127.0.0.1:$1/v1/models" >/dev/null 2>&1
+}
+
+# _llama_port_answers PORT — 0 iff a server that is not vLLM lists its models there.
+_llama_port_answers() {
+  [[ "$(_probe_http_code "http://127.0.0.1:$1/v1/models")" == "200" ]] && ! _port_lists_only_vllm "$1"
+}
+
+# Prints what was found, and a line about the API key when the server wants one.
+_vllm_summary_line() {
+  local _model _unit _state="stopped" _note=""
+  _model="$(_printable "${VLLM_DETECTED_MODEL:-}")"
+  _unit="$(_printable "${VLLM_DETECTED_UNIT:-}")"
+  if [[ "${VLLM_DETECTED_RUNNING:-}" == true ]]; then
+    _state="running"
+    if [[ "${VLLM_DETECTED_CONTAINER:-}" == true ]]; then _state="in a container"; fi
+  fi
+  if [[ -n "${VLLM_DETECTED_API_URL:-}" && "${VLLM_DETECTED_STABLE_URL:-}" != true ]]; then
+    _note=" (address not saved, it can change when the container restarts)"
+  fi
+  echo "      Found vLLM: port ${VLLM_DETECTED_PORT:-unknown}, model ${_model:-unknown}," \
+       "service ${_unit:-none}, ${_state}${_note}"
+  if [[ "${VLLM_DETECTED_NEEDS_KEY:-}" == true ]]; then
+    echo "      This server needs an API key. The agent uses the key it finds when it can read it; otherwise set VLLM_API_KEY in agent_config.yaml."
+  fi
+}
+
+# Takes the address and service from detection; a --vllm-unit or saved service is kept.
+_vllm_set_overrides() {
+  local _unit=""
+  [[ "${VLLM_DETECTED_CONTAINER:-}" == true ]] || _unit="${VLLM_DETECTED_UNIT:-}"
+  [[ "$_unit" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service$ ]] || _unit=""
+  if [[ -n "$VLLM_SYSTEMD_UNIT_OVERRIDE" ]]; then
+    if [[ "$VLLM_SYSTEMD_UNIT_OVERRIDE" != "${VLLM_DETECTED_UNIT:-}" ]]; then
+      echo "      Using $VLLM_SYSTEMD_UNIT_OVERRIDE from --vllm-unit; the address above is not saved."
+      return 0
+    fi
+  elif [[ -z "$(_saved_vllm VLLM_SYSTEMD_UNIT)" ]]; then
+    VLLM_SYSTEMD_UNIT_OVERRIDE="$_unit"
+  fi
+  if [[ "${VLLM_DETECTED_STABLE_URL:-}" == true ]]; then
+    VLLM_API_URL_OVERRIDE="${VLLM_DETECTED_API_URL:-}"
+  fi
+}
+
+# _detect_vllm — enable vLLM when a server or its systemd unit exists on this host.
 # When absent on a Linux TTY, offers a pip install (runs later in the script).
 _detect_vllm() {
   echo
   echo "  • vLLM"
   local unit
+  if _vllm_saved_off; then
+    echo "      skipping probe (turned off in agent_config.yaml)"
+    if [[ "$(_saved_vllm VLLM_ENABLED | tr '[:upper:]' '[:lower:]')" == true ]]; then ENABLE_VLLM=true; fi
+    return 0
+  fi
   unit="$(_resolved_vllm_unit)"
-  if command -v systemctl >/dev/null 2>&1 \
-     && { [[ -f "/etc/systemd/system/$unit" ]] || systemctl cat "$unit" >/dev/null 2>&1; }; then
+  _run_detect_vllm_py
+  if [[ -n "${VLLM_DETECT_FAILED:-}" ]]; then
+    echo "      ⓘ vLLM could not be checked; the agent looks for it again once it runs"
+  fi
+  if _vllm_detected; then
+    ENABLE_VLLM=true
+    _vllm_summary_line
+    _vllm_set_overrides
+    _propose_agent_user vllm
+  elif _vllm_unit_exists "$unit"; then
     ENABLE_VLLM=true
     echo "  ✓ vLLM detected (unit $unit present)"
   else
     echo "  ✗ vLLM not detected (no $unit unit)"
+    if [[ "${VLLM_DETECTED_FOUND:-}" == true ]]; then
+      echo "      ⓘ a vLLM process runs here but doesn't answer yet; the agent looks for it again once it runs"
+    fi
     if [[ "$AGENT_OS" == "linux" && -t 0 ]]; then
       local REPLY _v
       read -rp "      Install vLLM now with pip into a dedicated venv? [y/N] " REPLY
@@ -3000,10 +3262,14 @@ _detect_llama() {
 
   # Last-resort port discovery: HTTP probe of common ports + lsof.
   # Done after the cmdline parse so an explicit --port wins.
-  local _llama_probe_ports="8080 9931 8081"
+  # The port of a vLLM that was found is left out.
+  local _llama_probe_ports="" _try_port
+  for _try_port in 8080 9931 8081; do
+    _vllm_owns_port "$_try_port" || _llama_probe_ports+=" $_try_port"
+  done
   if [[ -n "$pid" && -z "$detected_port" ]]; then
     for _try_port in $_llama_probe_ports; do
-      if [[ "$(_probe_http_code "http://127.0.0.1:$_try_port/v1/models")" == "200" ]]; then
+      if _llama_port_answers "$_try_port"; then
         detected_port="$_try_port"
         echo "      ✓ port $_try_port discovered via HTTP probe"
         break
@@ -3034,7 +3300,7 @@ _detect_llama() {
     found=true
   else
     for _try_port in $_llama_probe_ports; do
-      if [[ "$(_probe_http_code "http://127.0.0.1:$_try_port/v1/models")" == "200" ]]; then
+      if _llama_port_answers "$_try_port"; then
         echo "      ✓ HTTP API responding at http://127.0.0.1:$_try_port"
         detected_port="$_try_port"
         found=true
@@ -3188,7 +3454,7 @@ _detect_llama() {
         ;;
       *) [[ -n "${detected_bin}" ]] && LLAMA_BUILD_DIR_OVERRIDE="$(dirname "$detected_bin")" ;;
     esac
-    return
+    return 0
   fi
 
   local _v _default_dir _default_bin _default_log _default_ini _bin_dir
@@ -3502,10 +3768,11 @@ _detect_imggen() {
   # a) running sd-server process
   if _proc_running 'sd-server'; then
     detected="sd-server process running"
-  # b) HTTP probe on the well-known sd.cpp port, but only when LM Studio
-  #    (which also owns :1234 on lms_host/mixed roles) isn't enabled.
-  elif [[ "$ENABLE_LMS" != "true" ]] \
-       && [[ "$(_probe_http_code http://127.0.0.1:1234/)" =~ ^(200|404)$ ]]; then
+  # b) HTTP probe on the well-known sd.cpp port, only when LM Studio is off
+  #    and vLLM isn't on that port.
+  elif [[ "$ENABLE_LMS" != "true" ]] && ! _vllm_owns_port 1234 \
+       && [[ "$(_probe_http_code http://127.0.0.1:1234/)" =~ ^(200|404)$ ]] \
+       && ! _port_lists_only_vllm 1234; then
     detected="HTTP responder on 127.0.0.1:1234"
   fi
 
@@ -3570,6 +3837,8 @@ fi
 if [[ "$ROLE" == "auto" ]]; then
   echo
   echo "── Auto-detecting providers (role=auto) ────────────────────────────────"
+  # vLLM is looked for first, so the probes below can leave out its port.
+  _run_detect_vllm_py
   if $LLAMA_FLAG_EXPLICIT && ! $INSTALL_LLAMA; then
     echo
     echo "  • llama.cpp — skipping probe (--$([ "$ENABLE_LLAMA" = "true" ] && echo "enable" || echo "no")-llama set on CLI)"
@@ -4367,13 +4636,15 @@ for _pkg in collectors providers bench; do
   $SUDO cp -r "$SRC_DIR/$_pkg" "$INSTALL_DIR/$_pkg"
   $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/$_pkg"
 done
-# detect_llama.py and detect_lms.py are imported by the agent from <install>/install.
+# detect_llama.py, detect_lms.py and detect_vllm.py are imported by the agent from <install>/install.
 $SUDO mkdir -p "$INSTALL_DIR/install"
 $SUDO cp "$TMPL_DIR/detect_llama.py" "$INSTALL_DIR/install/detect_llama.py"
 $SUDO cp "$TMPL_DIR/detect_lms.py" "$INSTALL_DIR/install/detect_lms.py"
+$SUDO cp "$TMPL_DIR/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"
 $SUDO chmod 0755 "$INSTALL_DIR/install"
 $SUDO chmod 0644 "$INSTALL_DIR/install/detect_llama.py"
 $SUDO chmod 0644 "$INSTALL_DIR/install/detect_lms.py"
+$SUDO chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"
 $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/install"
 $SUDO cp "$SRC_DIR/llm-systems-agent.py"      "$INSTALL_DIR/"
 $SUDO cp "$SRC_DIR/buffered_metric_client.py" "$INSTALL_DIR/"
@@ -4409,6 +4680,7 @@ if $INSTALL_VLLM && [[ "$AGENT_OS" == "linux" ]]; then
 fi
 
 # 3. Drop config from example if missing
+_cfg_is_new=false
 _tele_stage=config
 if [[ ! -f "$INSTALL_DIR/agent_config.yaml" ]]; then
   $SUDO cp "$SRC_DIR/agent_config.yaml.example" "$INSTALL_DIR/agent_config.yaml"
@@ -4417,14 +4689,19 @@ if [[ ! -f "$INSTALL_DIR/agent_config.yaml" ]]; then
   # Substitute identity + provider toggles + any per-provider overrides
   # collected during the auto-detect prompts.
   ALARM_ENGINE_URL="$(_alarm_engine_url_from_manager)"
-  # Hardware-collector detection results passed via env so the python
-  # writer doesn't need yet another positional arg per flag.
+  _vllm_autodetect=""
+  _cfg_is_new=true
+  if $VLLM_FLAG_EXPLICIT && [[ "$ENABLE_VLLM" != "true" ]]; then _vllm_autodetect=false; fi
+  # The hardware-collector results, the vLLM address and its autodetect switch
+  # go to the python writer through the environment.
   $SUDO env \
     COLLECT_GPU_DET="$COLLECT_GPU" \
     COLLECT_SENSORS_DET="$COLLECT_SENSORS" \
     COLLECT_LIQUIDCTL_DET="$COLLECT_LIQUIDCTL" \
     COLLECT_UPS_DET="$COLLECT_UPS" \
     COLLECT_ISCSI_DET="$COLLECT_ISCSI" \
+    VLLM_API_URL_DET="$VLLM_API_URL_OVERRIDE" \
+    VLLM_AUTODETECT_DET="$_vllm_autodetect" \
     python3 - "$INSTALL_DIR/agent_config.yaml" \
     "$AGENT_OS" "${ROLE_WRITTEN:-$ROLE}" "$MANAGER_URL" "$ALARM_ENGINE_URL" \
     "$USER_ARG" "$INSTALL_DIR" "$HOSTNAME_OVERRIDE" "$DESCRIPTION_OVERRIDE" \
@@ -4677,6 +4954,10 @@ if llama_log:   _set_quoted('LLAMA_LOG_FILE',     llama_log)
 if llama_api:   _set_quoted('LLAMA_API_URL',      llama_api)
 if llama_unit:  _set_quoted('LLAMA_SYSTEMD_UNIT', llama_unit)
 if vllm_unit:   _set_quoted('VLLM_SYSTEMD_UNIT',  vllm_unit)
+vllm_api = os.environ.get('VLLM_API_URL_DET', '')
+if vllm_api:    _set_quoted('VLLM_API_URL',       vllm_api)
+if os.environ.get('VLLM_AUTODETECT_DET') == 'false':
+    _set('VLLM_AUTODETECT', 'false')
 if lms_api:     _set_quoted('LMS_API_URL', lms_api)
 if lms_cmd:     _set_quoted('LMS_CMD',     lms_cmd)
 if oc_dir:      _set_quoted('OPENCLAW_AGENTS_DIR', oc_dir)
@@ -4692,7 +4973,7 @@ elif [[ "$LLAMA_INSTALLED_THIS_RUN" == true ]]; then
     "$LLAMA_BUILD_DIR_OVERRIDE" "$LLAMA_BUILD_BACKEND_OVERRIDE" \
     "$LLAMA_API_URL_OVERRIDE" "$LLAMA_SYSTEMD_UNIT_OVERRIDE" \
     "$LLAMA_LOG_FILE_OVERRIDE" "$LLAMA_BUILD_SCRIPT_OVERRIDE" <<'PYEOF'
-import os, re, sys
+import os, re, sys, tempfile
 
 path, bin_, ini, method, build_dir, backend, api, unit, log, script = sys.argv[1:]
 text = open(path).read()
@@ -4743,17 +5024,27 @@ if backend:
     _set_build_opt('backend', backend)
 if script:
     _set_build_opt('script_path', _quoted(script))
-st = os.stat(path)
-fd = os.open(path + '.tmp', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, st.st_mode & 0o777)
-with os.fdopen(fd, 'w') as fh:
-    fh.write(text)
-os.replace(path + '.tmp', path)
+mode = os.stat(path).st_mode & 0o777
+fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + '.', dir=os.path.dirname(path))
+try:
+    with os.fdopen(fd, 'w') as fh:
+        os.fchmod(fd, mode)
+        fh.write(text)
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
 PYEOF
   _ok "agent_config.yaml: llama.cpp settings written (previous copy: $_cfg_bak)"
 else
   _warn "existing $INSTALL_DIR/agent_config.yaml — leaving untouched"
   echo "    Prompts from this install were NOT applied. Pass --update to merge new keys,"
   echo "    or edit the file then: systemctl restart llm-systems-agent"
+fi
+
+# A re-run with --no-vllm changes only the two vLLM switches of the existing config.
+if ! $_cfg_is_new && $VLLM_FLAG_EXPLICIT && [[ "$ENABLE_VLLM" != "true" ]]; then
+  _write_vllm_off || { echo "ERROR: could not turn vLLM off in agent_config.yaml" >&2; exit 1; }
 fi
 
 $SUDO mkdir -p "$INSTALL_DIR/src"
@@ -4777,15 +5068,7 @@ if [[ "$AGENT_OS" == "linux" && "$SKIP_SUDOERS" == "false" ]]; then
   _apply_sudoers_and_wrapper || exit 1
 fi
 
-# vLLM logs to journald only — the agent needs journal read access for
-# the log tail/stream endpoints (group applies on the agent's next start).
-if [[ "$AGENT_OS" == "linux" && "$ENABLE_VLLM" == "true" ]]; then
-  if $SUDO usermod -aG systemd-journal "$USER_ARG" 2>/dev/null; then
-    _ok "$USER_ARG added to systemd-journal (vllm journal log access)"
-  else
-    _warn "could not add $USER_ARG to systemd-journal — vllm log tail will fail"
-  fi
-fi
+_grant_vllm_journal_access
 
 # 5. systemd unit (Linux) / launchd plist (macOS)
 _tele_stage=service
@@ -5039,7 +5322,7 @@ fi
 if [[ "$AGENT_OS" == "linux" ]] \
    && [[ "$ROLE" != "system_only" || "$ROLE_WRITTEN" == "auto" ]] \
    && [[ "$_gpu_vendor" == "AMD" || "$_gpu_vendor" == "NVIDIA" ]] \
-   && [[ "$ENABLE_LLAMA" != "true" && "$ENABLE_LMS" != "true" ]]; then
+   && [[ "$ENABLE_LLAMA" != "true" && "$ENABLE_LMS" != "true" && "$ENABLE_VLLM" != "true" ]]; then
   _llama_found=""
   _llama_found="$(_first_existing \
       "/usr/local/llama-server/llama-server" \
@@ -5052,6 +5335,7 @@ if [[ "$AGENT_OS" == "linux" ]] \
   [[ -z "$_lms_found" && -x "$HOME/.lmstudio/bin/lms" ]] && _lms_found="$HOME/.lmstudio/bin/lms"
   _vllm_found=""
   python3 -c "import vllm" >/dev/null 2>&1 && _vllm_found="python3 -c 'import vllm'"
+  _vllm_detected && _vllm_found="detected"
   _ollama_found="$(command -v ollama 2>/dev/null || true)"
 
   if [[ -z "$_llama_found" && -z "$_lms_found" && -z "$_vllm_found" ]]; then
@@ -5094,11 +5378,10 @@ if [[ "$AGENT_OS" == "linux" ]] \
       echo "      before committing to it on this host."
     fi
     echo
-    echo "  After installing LM Studio or vLLM yourself, re-run the installer with"
-    echo "  --update so the agent re-detects the runtime:"
+    echo "  After installing LM Studio or vLLM yourself, first set LMS_ENABLED: true"
+    echo "  (or VLLM_ENABLED: true) in $INSTALL_DIR/agent_config.yaml,"
+    echo "  then re-run the installer with --update:"
     echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update"
-    echo "  …then edit $INSTALL_DIR/agent_config.yaml to set LMS_ENABLED: true"
-    echo "  (or VLLM_ENABLED: true), and restart the agent."
     echo "─────────────────────────────────────────────────────────────────────────"
   fi
   unset _llama_found _lms_found _vllm_found _ollama_found

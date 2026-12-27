@@ -568,17 +568,37 @@ Starts a model download within LM Studio.
 These endpoints control the vLLM inference server, mirroring the llama.cpp control surface above.
 
 ### `GET /api/vllm/metrics`
-Returns the latest vLLM sample for the default (or `?agent=`) vLLM agent.
+Returns the latest vLLM sample for the default (or `?agent=`) vLLM agent. The `vllm` block has `state` (`running`, `starting`, `stopped` or `down`), `port` and a `settings` block:
+
+| Field | Meaning |
+|---|---|
+| `settings_source` | `detected` (there is something to save), `saved` or `default` |
+| `api_url` | Address the agent uses for vLLM |
+| `unit` | Service name; blank when that service is not loaded |
+| `unit_state` | `active`, `inactive`, `failed` or `none` |
+| `start_failing` | The service has not answered yet and systemd has restarted it at least twice |
+| `model` | Model the server lists, else the one found in its start command |
+| `container` | vLLM runs in a container |
+| `controllable` | The agent can start and stop the server |
+| `control_reason` | Why it cannot; blank when it can |
+| `needs_key` | The server asks for an API key |
+| `key_set` | The agent has a key to send (the key itself is never returned) |
+| `key_note` | What to do when `VLLM_API_KEY` is set but not sent to this server; blank otherwise |
+| `config_file` | File named by vLLM's `--config`, if any |
+| `unit_user` / `agent_user` | User the service runs as, and the agent's user |
+| `helper_update` | The root helper needs an update to control this service |
+| `root_update_cmd` | The one-time update command, or a sentence for a binary tarball install |
+| `install_type` | `script`, `package` or `binary` |
 
 ---
 
 ### `GET /api/vllm/models`
-Lists all model files available on the vLLM host's model storage path.
+Returns the models the running vLLM server lists (`{data: [...]}`, with `error` when it cannot be asked or needs an API key).
 
 ---
 
 ### `GET /api/vllm/server/status`
-Returns whether the vLLM server process is currently running.
+Returns the `systemctl status` text of the vLLM service (`{ok, output}`).
 
 ---
 
@@ -610,9 +630,27 @@ Opens an SSE stream that tails the vLLM server log in real time.
 ### `GET/POST /api/vllm/server/svcconfig`
 Reads (GET) or writes (POST) the vLLM systemd unit's `ExecStart` arguments — the vLLM equivalent of `/api/llm/server/svcconfig`.
 
+**GET reply:** `{ok, binary, args, editable, reason}`. `binary` is the program with its positional arguments; `args` is a list of `{flag, value, bool}` (`positional: true` marks a value that has no flag). Secret values read `********`. When `editable` is false, `reason` says why and a POST is refused. When the command cannot be read, the reply is `{ok: false, error}`.
+
 **Access:** POST requires the admin role and a JSON body (`Content-Type: application/json`).
 
-**Body (POST):** A JSON object of `ExecStart` argument overrides.
+**Body (POST):** `{"binary": "...", "args": [...], "restart": <bool>}`. A value left as `********` keeps the stored one. A refused write returns `{ok: false, error}`.
+
+---
+
+### `POST /api/vllm/settings/save`
+Writes the settings the agent detected for vLLM into its `agent_config.yaml`, for the default (or `?agent=`) vLLM agent. The API key is never written.
+
+**Access:** admin role. **Body:** none needed; any body is ignored.
+
+| Status | Reply |
+|---|---|
+| 200 | `{ok: true, saved: {...}, settings_source}`; `saved` holds the keys written, out of `VLLM_API_URL`, `VLLM_SYSTEMD_UNIT` and `VLLM_ENABLED` |
+| 403 | `{ok: false, error: "admin role required", role_denied: true}` |
+| 409 | `{reason: "not-detected", detail}`: there is nothing detected to save |
+| 500 | `{error}`: no agent config is loaded, or it cannot be written |
+| 502 | The agent could not be reached |
+| 503 | vLLM is not enabled on the agent, or no vLLM agent is set |
 
 ---
 
@@ -1039,7 +1077,7 @@ Returns per-agent communication statistics: request counts, error rates, and lat
 ---
 
 ### `GET /api/fleet/<provider>/aggregate`
-Returns aggregated metrics across all agents for the specified provider (`llama`, `lms`, or `vllm`). Used by the Overall tab to show GPU utilisation, throughput, and power aggregated across every agent of that provider type.
+Returns aggregated metrics across all agents for the specified provider (`llama`, `lms`, or `vllm`). Used by the Overall tab to show GPU utilisation, throughput, and power aggregated across every agent of that provider type. For `vllm`, each row in `agents` also has `state` (`running`, `starting`, `stopped`, `down`), `controllable` and `container`; all three are null for an offline agent, and the last two for an agent without the `settings` block.
 
 ---
 

@@ -27,6 +27,11 @@ FLAGS = {"max_model_len": "--max-model-len", "max_num_seqs": "--max-num-seqs", "
          "speculative_config": "--speculative-config", "enable_prefix_caching": "--enable-prefix-caching",
          "gpu_memory_utilization": "--gpu-memory-utilization"}
 _ALIASES = {"speculative_config": ("-sc",), "enable_prefix_caching": ("--no-enable-prefix-caching",)}
+LIST_FLAGS = frozenset((
+    "--api-key", "--served-model-name", "--lora-modules", "--logits-processors", "--ignore-patterns",
+    "--collect-detailed-traces", "--cudagraph-capture-sizes", "--allowed-media-domains", "--masked-token-ids",
+    "--numa-bind-nodes", "--numa-bind-cpus", "--device-ids", "--cpu-offload-params", "--offload-params",
+    "--lora-target-modules", "--kv-cache-dtype-skip-layers"))
 DIM_KEYS = {"seqs": ("max_num_seqs",), "kvdtype": ("kv_cache_dtype",), "spec": ("speculative_config",),
             "prefix": ("enable_prefix_caching",)}
 BASELINE_KEYS = ("decode_tps", "prefill_tps", "agg_tps", "ctx", "concurrency")
@@ -172,8 +177,9 @@ def spec_type(cfg: Any) -> str:
 
 def _split_flag(a: dict) -> tuple[str, Any]:
     flag, value = str(a.get("flag") or ""), a.get("value")
-    if flag.startswith("--") and "=" in flag:
-        flag, value = flag.split("=", 1)
+    if flag.startswith("-"):
+        flag, sep, tail = flag.partition("=")
+        flag, value = flag.replace("_", "-"), tail if sep else value
     return flag, value
 
 
@@ -222,28 +228,65 @@ def config_from_args(args: list) -> dict:
     return out
 
 
+def _list_owner(rows: list) -> Optional[str]:
+    """The flag at the end of rows that would take one more bare value, or None."""
+    bare = 0
+    for a in reversed(rows):
+        raw = str(a.get("flag") or "")
+        if "=" in raw and raw.startswith("-"):
+            return None
+        if raw.startswith("-"):
+            return raw if bare or raw.replace("_", "-") in LIST_FLAGS else None
+        bare += 1
+    return None
+
+
+def _overrides(name: str, key: str) -> bool:
+    """True when name is an abbreviation or a dotted form of the key's flag or one of its aliases."""
+    base, dot, _rest = name.partition(".")
+    names = (FLAGS[key],) + _ALIASES.get(key, ())
+    short = len(base) > 2 and base.startswith("--") and any(n.startswith(base) and n != base for n in names)
+    return short or bool(dot and base in names)
+
+
 def args_with_config(args: list, config: dict) -> list:
-    """Arg rows with every key in config rewritten (both flag forms and aliases); a None value drops the flag."""
-    drop: set = set()
-    for k in config:
-        f = FLAGS.get(k)
-        if f:
-            drop.update((f,) + _ALIASES.get(k, ()))
-    out = []
+    """Arg rows with every key in config set: existing flags change in place, new ones go first, None drops the flag.
+    Raises ValueError when a dropped flag would leave a bare row to a list flag, or another spelling would win."""
+    keys = {f: k for k in config if k in FLAGS for f in (FLAGS[k],) + _ALIASES.get(k, ())}
+
     for a in args or []:
-        flag, _v = _split_flag(a)
-        if flag in drop:
-            continue
-        out.append(dict(a))
-    for k in CONFIG_KEYS + INPUT_KEYS:
-        if k not in config or config[k] is None or config[k] == "" or config[k] == {}:
-            continue
+        name = _split_flag(a)[0]
+        k = next((k for k in config if k in FLAGS and _overrides(name, k)), None)
+        if k:
+            raise ValueError(f"The start command also has {str(a['flag']).split('=', 1)[0]}, which vLLM uses instead of "
+                             f"{FLAGS[k]}. Edit the service file by hand.")
+
+    def row(k: str) -> dict:
         v = config[k]
         if k == "enable_prefix_caching":
-            out.append({"flag": "--enable-prefix-caching" if v else "--no-enable-prefix-caching", "value": None, "bool": True})
+            return {"flag": "--enable-prefix-caching" if v else "--no-enable-prefix-caching", "value": None, "bool": True}
+        return {"flag": FLAGS[k], "value": cfg_str(v), "bool": False}
+
+    def is_set(k: str) -> bool:
+        return config[k] is not None and config[k] != "" and config[k] != {}
+
+    out, seen, dropped = [], set(), None
+    for a in args or []:
+        k = keys.get(_split_flag(a)[0])
+        if k is not None and not is_set(k):
+            dropped = a["flag"]
+            continue
+        if k is not None:
+            seen.add(k)
+            same = cfg_str(config_from_args([a]).get(k)) == cfg_str(config[k])
+            out.append(dict(a) if same else row(k))
         else:
-            out.append({"flag": FLAGS[k], "value": cfg_str(v), "bool": False})
-    return out
+            owner = _list_owner(out) if dropped and not str(a.get("flag") or "").startswith("-") else None
+            if owner:
+                raise ValueError(f"Removing {dropped} would make {a['flag']} a value of {owner}. Edit the service file by hand.")
+            out.append(dict(a))
+        dropped = None
+    return [row(k) for k in CONFIG_KEYS + INPUT_KEYS if k in config and k not in seen and is_set(k)] + out
 
 
 def compute_recommended_max_len(kv_tokens: int, concurrency: float = 1.0,

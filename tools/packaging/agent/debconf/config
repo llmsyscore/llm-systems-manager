@@ -62,7 +62,7 @@ detect_llama() {
   detector=/opt/llm-systems-agent/install/detect_llama.py
   command -v python3 >/dev/null 2>&1 || return 1
   if [ -f "$detector" ]; then
-    python3 -I "$detector" --sh 2>/dev/null
+    timeout -k 5 30 python3 -I "$detector" --sh 2>/dev/null || return 1
     return 0
   fi
   # LLMSYS_EMBED_DETECT

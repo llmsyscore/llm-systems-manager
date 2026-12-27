@@ -10,7 +10,7 @@
 
 # -- Agent identity ---------------------------------------------------------
 AGENT_OS:          linux             # "linux" or "macos"
-AGENT_ROLE:        auto              # auto | llama_host | lms_host | mixed | system_only
+AGENT_ROLE:        auto              # auto | llama_host | lms_host | vllm_host | mixed | system_only
 AGENT_HOSTNAME:    ""                # blank => socket.gethostname() at runtime
 AGENT_BIND_HOST:   "0.0.0.0"
 AGENT_BIND_PORT:   8082
@@ -83,6 +83,8 @@ LLAMA_ENABLED: false
 VLLM_ENABLED: false
 # VLLM_API_URL:      "http://localhost:8000"
 # VLLM_SYSTEMD_UNIT: "vllm.service"
+# VLLM_AUTODETECT:   true    # false = never turn vLLM on by itself
+# VLLM_API_KEY:      ""      # key for a vLLM server started with --api-key
 # VLLM_LORA_ENABLED: false   # expose /vllm/lora/{load,unload} (trusted env only)
 # VLLM_BENCH_BIN: ""          # vllm CLI for `vllm bench serve`; blank = auto
 #   (unit ExecStart binary if named vllm, else PATH lookup)

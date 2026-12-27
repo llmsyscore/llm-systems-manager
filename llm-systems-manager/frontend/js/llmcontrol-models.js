@@ -665,12 +665,10 @@ const _llamaMode = (function () {
       bodyHtml: 'The dashboard will remember the llama-server settings it found so they survive a restart.',
       confirmLabel: 'Save', cancelLabel: 'Cancel',
     });
-    if (!ok) return;
-    try {
-      const r = await _post('/api/llm/settings/save', {});
-      if (!r.ok) { _fail(r, 'Save'); return; }
-      await refreshLLMTab();
-    } catch (e) { _toastErr('Save error: ' + e); }
+    if (!ok) return false;
+    const r = await _post('/api/llm/settings/save', {});
+    if (!r.ok) _fail(r, 'Save');
+    return r.ok;
   }
   // Upper-cases the part after the last colon, matching the agent's quant_upper.
   function _quantUpper(id) {
@@ -730,7 +728,7 @@ const _llamaMode = (function () {
       const b = ev.target.closest('[data-act]');
       if (!b) return;
       if (b.dataset.act === 'mode-switch') switchMode();
-      else if (b.dataset.act === 'settings-save') saveSettings();
+      else if (b.dataset.act === 'settings-save') _settingsSave.run(el, 'settings-save', saveSettings, refreshLLMTab);
       else if (b.dataset.act === 'cached-deploy') deployCached(Number(b.dataset.i));
       else if (b.dataset.act === 'cached-hide') hideCached(Number(b.dataset.i));
       else if (b.dataset.act === 'cached-unhide') unhideCached();
@@ -756,6 +754,7 @@ const _llamaMode = (function () {
     }
     bind(ban); bind(cac);
     renderBanner(_extra.mode, ban);
+    _settingsSave.sync(ban, 'settings-save', JSON.stringify([typeof _selectedAgent === 'function' ? _selectedAgent('llama') : null, _extra.mode]));
     const html = cachedHtml(_extra);
     cac.className = html ? 'mc-grid mc-cached-grid' : '';
     cac.innerHTML = html;

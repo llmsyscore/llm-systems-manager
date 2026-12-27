@@ -234,3 +234,37 @@ describe('OV agent-row model extras (#593)', () => {
     expect(row.provs[0].detail).toBe('idle · big · 32.8k ctx · 300 prompt · 900 gen');
   });
 });
+
+describe('vLLM starting and stopped on Overall (#1421)', () => {
+  const agg = (...rows) => ({ agent_count_total: rows.length, agent_count_online: rows.length, server_on_count: 0, active_models: [],
+    agents: rows.map((r, i) => ({ agent_id: 'v' + i, online: true, server_on: false, ...r })) });
+  const panel = (a) => OV.serverPanels({ aggs: { vllm: a }, caps: { vllm_present: true } }).vllm;
+  it('host rows name the state', () => {
+    const detail = (r) => OV.agentRows([null, null, agg(r)], {})[0].provs[0].detail;
+    expect(detail({ state: 'starting' })).toBe('starting');
+    expect(detail({ state: 'stopped' })).toBe('stopped');
+    expect(detail({ state: 'down' })).toBe('server off');
+    expect(detail({})).toBe('server off');
+  });
+  it('the server panel shows a loading server and hints only what works', () => {
+    expect(panel(agg({ state: 'starting' })).state).toMatchObject({ label: 'Server starting', tone: 'warn' });
+    expect(panel(agg({ state: 'starting' })).hint).toBe('Loading a model can take several minutes.');
+    expect(panel(agg({ state: 'stopped', controllable: true })).state.label).toBe('Server off');
+    expect(panel(agg({ state: 'stopped', controllable: true })).hint).toContain('from LLM Control');
+    expect(panel(agg({ state: 'down', controllable: false })).hint).toBe('Start the server on its own computer to see its requests and cache here.');
+    expect(panel({ ...agg({ state: 'starting' }), server_on_count: 1 }).state.label).toBe('Server on');
+  });
+  it('a server that keeps restarting points to the log', () => {
+    const p = panel(agg({ state: 'starting', start_failing: true }, { state: 'starting' }));
+    expect(p.state).toMatchObject({ label: 'Keeps restarting', tone: 'warn' });
+    expect(p.hint).toBe('vLLM has restarted by itself more than once without answering. The server log on LLM Control shows why.');
+    expect(panel(agg({ state: 'starting', start_failing: true, container: true }, { state: 'starting' })).hint).toContain('log in Docker');
+    expect(panel(agg({ state: 'stopped', start_failing: true })).state.label).toBe('Server off');
+    expect(panel(agg({ state: 'stopped', start_failing: true }, { state: 'starting' })).state.label).toBe('Server starting');
+  });
+  it('a server in a container is started with Docker', () => {
+    const box = { state: 'down', controllable: false, container: true };
+    expect(panel(agg(box)).hint).toBe('Start the server with Docker to see its requests and cache here.');
+    expect(panel(agg(box, { state: 'down', controllable: false, container: false })).hint).toContain('on its own computer');
+  });
+});

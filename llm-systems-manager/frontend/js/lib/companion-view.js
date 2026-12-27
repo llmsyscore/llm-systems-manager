@@ -659,13 +659,15 @@
     }
     const vl = (d.vllm || {}).vllm;
     const vllmRunning = !!vl && String(vl.state || '') === 'running';
+    const vllmLocked = ((vl || {}).settings || {}).controllable === false;
     if (vl && Object.keys(vl).length) {
       services.push({
         key: 'vllm', name: 'vLLM',
         status: (d.vllm || {}).agent_online === false ? 'down'
           : (vllmRunning ? 'ok' : 'idle'),
-        detail: vllmRunning ? (vl.model || 'running') : (vl.state || 'unit stopped'),
-        canRestart: (d.vllm || {}).agent_online === true });
+        detail: (d.vllm || {}).agent_online === false ? 'agent offline'
+          : (vllmRunning ? (vl.model || 'running') : (vl.state || 'unit stopped')),
+        canRestart: (d.vllm || {}).agent_online === true && !vllmLocked, noControl: vllmLocked });
     }
 
     // agent_id -> hostname, so pin targets read as hosts not UUID prefixes.

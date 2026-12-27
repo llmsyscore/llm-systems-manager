@@ -74,7 +74,8 @@ function _agentDetail(prov, row) {
       + _modelExtras(row);
   }
   const req = _num(row.requests_running);
-  if (!row.server_on) return 'server off';
+  if (!row.server_on && row.state === 'starting' && row.start_failing === true) return 'keeps restarting';
+  if (!row.server_on) return ['starting', 'stopped'].includes(row.state) ? row.state : 'server off';
   const base = `${req != null ? req : 0} req`;
   return row.model ? `${base} · ${row.model}${_modelExtras(row)}` : base;
 }
@@ -633,9 +634,19 @@ function _lmsPanel(metrics, agg) {
            power, swapHigh: sw != null && sw > 90, hint, table: { cols: ['Field', 'Value'], rows } };
 }
 
+// Hint under a vLLM server panel that shows no live numbers.
+function vllmOffHint(starting, controllable, container, failing) {
+  if (starting && failing) return container ? 'vLLM has restarted by itself more than once without answering. Its log in Docker shows why.' : 'vLLM has restarted by itself more than once without answering. The server log on LLM Control shows why.';
+  if (starting) return 'Loading a model can take several minutes.';
+  const how = controllable !== false ? 'from LLM Control' : container ? 'with Docker' : 'on its own computer';
+  return `Start the server ${how} to see its requests and cache here.`;
+}
 function _vllmPanel(agg) {
-  const a = _obj(agg), on = (_num(a.server_on_count) || 0) > 0;
-  const state = on ? { label: 'Server on', tone: 'ok', detail: '' } : { label: 'Server off', tone: 'off', detail: '' };
+  const a = _obj(agg), on = (_num(a.server_on_count) || 0) > 0, up = _agentsOf(a).filter(r => r && r.online);
+  const starting = !on && up.some(r => r.state === 'starting');
+  const failed = starting ? up.filter(r => r.state === 'starting' && r.start_failing === true) : [], failing = failed.length > 0;
+  const state = on ? { label: 'Server on', tone: 'ok', detail: '' }
+    : starting ? { label: failing ? 'Keeps restarting' : 'Server starting', tone: 'warn', detail: '' } : { label: 'Server off', tone: 'off', detail: '' };
   const names = _arr(a.active_models).map(x => (x && typeof x === 'object' ? (x.model || x.id) : x))
     .filter(x => typeof x === 'string' && x);
   const kv = [['Model', names.length ? names.map(_tail).join(', ') : 'none served'],
@@ -645,8 +656,9 @@ function _vllmPanel(agg) {
   const ages = _agentsOf(a).map(r => _num(r && r.age_s)).filter(v => v != null);
   if (ages.length) kv.push(['Last report', `${Math.min(...ages).toFixed(1)} s ago`]);
   kv.push(['Loaded models', String(_num(a.active_model_count) || 0)]);
+  const locked = up.length > 0 && up.every(r => r.controllable === false);
   return { state, note: _hostsLine(a), kv, pills: [], models: [],
-           hint: on ? null : 'Start the server from LLM Control to see its requests and cache here.',
+           hint: on ? null : vllmOffHint(starting, !locked, (failing ? failed : up).every(r => r.container === true), failing),
            table: { cols: ['Field', 'Value'], rows: [['State', state.label]].concat(kv) } };
 }
 
@@ -902,5 +914,5 @@ return { agentRows, alertsSummary, fleetWatts, fmtShort, PROVIDER_LABEL,
          rangeBucketMs, tpBucketMs, bucketLabel, hostIds, throughput, liveBucket, fleetKpis, serverPanels,
          energyPerHour, energyByHost, energySplit, powerNow, hostsByTokens, hostRows,
          forecastFeed, towerFeed, alertsFeed, mapLegacyBand, rangeLabel, bucketLabels, promptName, tpLegend,
-         llamaPanel: _llamaPanel, lmsPanel: _lmsPanel };
+         llamaPanel: _llamaPanel, lmsPanel: _lmsPanel, vllmOffHint };
 });

@@ -290,6 +290,16 @@ class TestMetricToPoints:
         assert ("gpu", "missing") not in names  # inf dropped
         assert not any("label" in p["metric_name"] for p in points)
 
+    def test_vllm_settings_block_adds_no_series(self):
+        # #1421: vllm.settings holds only strings and booleans.
+        base = {"vllm": {"state": "running", "requests_running": 1}}
+        full = {"vllm": {**base["vllm"], "settings": {
+            "settings_source": "detected", "api_url": "http://127.0.0.1:8001", "unit": "my-vllm.service",
+            "unit_state": "active", "model": "org/m", "container": False, "controllable": True, "control_reason": "",
+            "needs_key": False, "key_set": False, "config_file": "", "unit_user": "u", "agent_user": "u",
+            "helper_update": False, "root_update_cmd": "x", "install_type": "script"}}}
+        assert metric_to_points(full, timestamp="t") == metric_to_points(base, timestamp="t")
+
     def test_vllm_nested_sample(self):
         # #358: sample["vllm"] numeric leaves land as source="vllm" points;
         # the state/model strings are skipped.

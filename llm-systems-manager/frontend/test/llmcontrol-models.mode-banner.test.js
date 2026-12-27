@@ -1,10 +1,13 @@
 // #1419: self-managed llama-server banner and downloaded-not-served cards.
 import { describe, test, expect } from 'vitest';
-import { srcFile, runHarness } from './helpers/harness.js';
+import { srcFile, runHarness, blockSrc } from './helpers/harness.js';
 
 const src = srcFile('js/llmcontrol-models.js');
 const BLOCK = src.slice(src.indexOf('// ===== Llama mode banner (#1419) begin'),
                         src.indexOf('// ===== Llama mode banner (#1419) end'));
+const FOUND = srcFile('js/foundation.js');
+const SAVE_MARK = '// ===== Settings Save button (#1421) ';
+const SAVE_BTN = blockSrc(FOUND, SAVE_MARK + 'begin', SAVE_MARK + 'end');
 const HELP = 'https://github.com/llmsyscore/llm-systems-manager/blob/main/docs/DEPLOYMENT.md#using-a-llama-server-you-installed-yourself';
 
 function run(mode, extraBootstrap = '') {
@@ -20,7 +23,8 @@ function run(mode, extraBootstrap = '') {
       function _themedConfirm() { return Promise.resolve(__confirm); }
       function _themedAlert(o) { __alerts.push(o); return Promise.resolve(); }
       async function refreshLLMTab() { window.__refreshed = true; }
-      ` + BLOCK],
+      var __oks = []; function _themedToast(m) { __oks.push(m); }
+      ` + SAVE_BTN + BLOCK],
     bodyHtml: '<div id="c"></div>',
     bootstrap: `renderModeBanner(${JSON.stringify(mode)}, document.getElementById('c'));` + extraBootstrap,
   });
@@ -287,7 +291,7 @@ describe('_afterDownload', () => {
         function addDownloadedModel(q) { __added.push(q); }
         window.fetch = (u, o) => { __posts.push(u); return Promise.resolve({ ok: true, status: 200,
           json: () => Promise.resolve(u === '/api/llm/cache/gguf' ? { data: ${JSON.stringify(rows)} } : { data: [{ id: 'a/b:Q8_0' }] }) }); };
-        ` + BLOCK + QF + Q + AD],
+        ` + SAVE_BTN + BLOCK + QF + Q + AD],
       bodyHtml: '<div id="llmModelCards"></div>', bootstrap: '_llamaMode.opts.pollMs = 1; _llamaMode.opts.maxMs = 5; _afterDownload();',
     });
   };
@@ -318,5 +322,25 @@ describe('_afterDownload', () => {
     expect(w.__asked[0].confirmLabel).toBe('Custom config');
     expect(w.__asked[0].altLabel).toBe('');
     expect(w.__added).toEqual(['Q8_0']);
+  });
+});
+
+describe('Save of found settings (#1421)', () => {
+  test('works once, says it is done and leaves until the settings change', async () => {
+    const w = run({}, `document.body.innerHTML = '<div><div id="cards"></div></div>';
+      window.fetch = (u, o) => { __posts.push(u); return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) }); };`);
+    const show = (port) => w.eval(`_llamaMode.setExtra({ mode: { managed: true, mode: 'router', presets_file: '/p', settings_source: 'detected', unit: 'u.service', port: ${port} } });
+      _llamaMode.render(document.getElementById('cards'));`);
+    const btn = () => w.document.querySelector('#llmModeBanner [data-act="settings-save"]');
+    show(1);
+    btn().click(); btn().click();
+    expect(btn().disabled).toBe(true);
+    await flush(); await flush(); await flush();
+    expect(w.__posts).toEqual(['/api/llm/settings/save']);
+    expect(w.__oks).toEqual(['Settings saved.']);
+    show(1);
+    expect(btn().style.display).toBe('none');
+    show(2);
+    expect(btn().style.display).toBe('');
   });
 });

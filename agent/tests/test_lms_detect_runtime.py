@@ -46,7 +46,11 @@ def _load_lms():
     return mod
 
 
+_absent = [n for n in ("requests", "fastapi") if n not in sys.modules]
 lms = _load_lms()
+# Removes the stubs added for loading, so later test files import the real packages.
+for _name in _absent:
+    sys.modules.pop(_name, None)
 
 
 def det(**kw):

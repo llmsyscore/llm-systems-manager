@@ -540,7 +540,7 @@ def collect_llama_for_metrics() -> dict[str, Any]:
     if model_api_sleeping or llama.get("is_sleeping") is True:
         llama["sleeping"] = True
         if llama["model"] is None and _llama_loaded["last"]:
-            llama["model"] = f"{_llama_loaded["last"]} (sleeping)"
+            llama["model"] = f"{_llama_loaded['last']} (sleeping)"
         # Emit 0 for rates so charts stay continuous; leave cumulative counters None.
         for k in (
             "tokens_per_second", "prompt_tokens_per_second",
@@ -1798,7 +1798,7 @@ def llama_server_status_endpoint(
         raise HTTPException(status_code=500, detail=str(e))
 
 
-_ROOT_UPDATE_CMD = "sudo bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update"
+_ROOT_UPDATE_CMD = "bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update"
 _PKG_STATE_MARKER = ".llmsys-package-state"
 _DEFAULT_INSTALL_DIR = "/opt/llm-systems-agent"
 _DPKG_LIST = "/var/lib/dpkg/info/llm-systems-agent.list"
@@ -2217,7 +2217,10 @@ def llama_auto_enable_tick() -> bool:
         return False
     cfg.LLAMA_ENABLED = True
     _auto_enabled = True
-    if getattr(cfg, "AGENT_ROLE", "") == "system_only":
+    role = getattr(cfg, "AGENT_ROLE", "")
+    if role in ("vllm_host", "lms_host"):
+        cfg.AGENT_ROLE = "mixed"
+    elif role == "system_only":
         cfg.AGENT_ROLE = "llama_host"
     log.warning("llama-server found (unit %s, port %s): llama support enabled; save the settings on the dashboard",
                 det.unit or "none", det.port or "?")

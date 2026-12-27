@@ -227,6 +227,64 @@
     setup.className = missing ? 'mcbtn mcbtn-pri' : 'mcbtn mcbtn-ghost';
     setup.textContent = 'Install bench runtime';
   }
+  // Preflight, plus what the agent last reported about a vLLM server (starting, stopped, can it be started).
+  let _vllmStatus = null, _preRead = null, _started = { host: '', at: 0 }, _starting = false, _statusHost = '', _wasNoRun = false;
+  const hostKey = () => prov() + '|' + (tagent() || '');
+  async function fetchPreflight() {
+    const isVllm = prov() === 'vllm' && typeof vllmServerStatus === 'function';
+    const [pre, live] = await Promise.all([
+      fetch(tq('/api/benchmark/live/preflight')).then(r => r.json()),
+      isVllm ? fetch(tq('/api/vllm/metrics?light=1')).then(r => r.json()).catch(() => null) : null,
+    ]);
+    return { pre, status: isVllm ? vllmServerStatus(live) : null };
+  }
+  // Reads the preflight; a read overtaken by a newer one returns the newer answer.
+  async function readPreflight() {
+    if (_statusHost !== hostKey()) _vllmStatus = null;
+    _preRead = fetchPreflight();
+    let mine, got;
+    do {
+      mine = _preRead;
+      try { got = await mine; } catch (e) { if (mine === _preRead) { _vllmStatus = null; throw e; } }
+    } while (mine !== _preRead);
+    _vllmStatus = got.status; _statusHost = hostKey();
+    if (_started.host === _statusHost && (((got.pre || {}).server || {}).up || (_vllmStatus && !_vllmStatus.off))) _started.at = 0;
+    return got.pre;
+  }
+  // True for up to a minute after an accepted Start of this vLLM server, until its reported state changes.
+  function startPending() {
+    return !!_vllmStatus && _vllmStatus.off && _started.host === hostKey() && Date.now() - _started.at < 60000;
+  }
+  // True when the agent says that its vLLM server is not running or wants an API key, so a run cannot work.
+  function noRun() { return !!_vllmStatus && _vllmStatus.noRun && !((_pre || {}).server || {}).up; }
+  // Sets both Run buttons when that starts or stops being so; hosts with a running server are left alone.
+  function syncRunBtns() {
+    const no = noRun();
+    if (!no && !_wasNoRun) return;
+    _wasNoRun = no;
+    const live = $('blRunBtn'), off = $('blVllmRunBtn');
+    if (live) live.disabled = (_busyOn && !_attached) || !!(_slot && _slot.queued()) || (no && !fleetOn());
+    if (off) off.disabled = _vllmBusyOn || !!(_vllmSlot && _vllmSlot.queued()) || no;
+  }
+  // Keeps the page in step with a vLLM server that is loading, or was started here within the last minute.
+  const _follow = typeof vllmFollow === 'function' ? vllmFollow({
+    mod: 'toolsModBench', idle: () => !running() && !_busyOn && !_vllmBusyOn,
+    want: () => { const s = _vllmStatus; return !!s && !((_pre || {}).server || {}).up
+      && (s.starting || startPending()); },
+    read: async () => {
+      _pre = await readPreflight();
+      const had = _model;
+      renderPreflight();
+      if (!had && _model) await loadRuns();
+      return !!((_pre || {}).server || {}).up || !!_vllmStatus;
+    },
+  }) : { start() {}, stop() {} };
+  // The line shown for a server that does not answer; mode is 'Live' or 'Offline'.
+  function downText(mode) {
+    const st = _vllmStatus;
+    if (st && st.text) return st.text;
+    return `<b>${esc(serverName())} is ${st && st.stopped ? 'stopped' : 'down'}.</b> ${mode} runs need the running server.${st && st.where ? ' ' + st.where : ''}`;
+  }
   function renderPreflight() {
     const el = $('blPreflight'); if (!el || !_pre) return;
     const s = _pre.server || {}, rt = _pre.runtime || {};
@@ -234,16 +292,19 @@
     if (!dot || !d) { el.innerHTML = '<span class="bl-dot"></span><span class="d"></span>';
       dot = el.querySelector('.bl-dot'); d = el.querySelector('.d'); }
     const start = $('blStartBtn');
-    if (start) start.style.display = s.up ? 'none' : '';
+    const canStart = !s.up && !(_vllmStatus && !_vllmStatus.canStart);
+    if (start) start.style.display = canStart ? '' : 'none';
+    syncRunBtns();
     const missing = !rt.python || !rt.script;
     setRunBar(missing);
-    if (!s.up) { dot.className = 'bl-dot warn'; d.innerHTML = `<b>${esc(serverName())} is down.</b> Live runs need the running server.`; el.className = 'bl-preflight warn'; }
+    if (!s.up) { dot.className = 'bl-dot warn'; d.innerHTML = downText('Live'); el.className = 'bl-preflight warn'; }
     else if (missing) { const st = rt.script_status && rt.script_status !== 'ok' ? ` (${esc(rt.script_status)})` : '';
       dot.className = 'bl-dot warn'; d.innerHTML = `<b>Bench runtime missing.</b> Install it with the button below.${st}`; el.className = 'bl-preflight warn'; }
     else { dot.className = 'bl-dot ok'; d.innerHTML = `<b>${esc(serverName())}</b> · ${esc(s.loaded_id || 'no model loaded')} · ${esc(s.slots_idle)}/${esc(s.slots_total)} slots idle`; el.className = 'bl-preflight ok'; }
-    const vsb = $('blVllmStartBtn'); if (vsb) vsb.style.display = s.up ? 'none' : '';
+    const vsb = $('blVllmStartBtn'); if (vsb) vsb.style.display = canStart ? '' : 'none';
+    [start, vsb].forEach(b => { if (b) b.disabled = _starting || startPending(); });
     const vp = $('blVllmPreflight');
-    if (vp) { vp.className = 'bl-preflight ' + (s.up ? 'ok' : 'warn'); vp.innerHTML = `<span class="bl-dot ${s.up ? 'ok' : 'warn'}"></span><span class="d">${s.up ? `<b>${esc(serverName())}</b> · ${esc(s.loaded_id || 'no model loaded')}` : `<b>${esc(serverName())} is down.</b> Offline runs need the running server.`}</span>`; }
+    if (vp) { vp.className = 'bl-preflight ' + (s.up ? 'ok' : 'warn'); vp.innerHTML = `<span class="bl-dot ${s.up ? 'ok' : 'warn'}"></span><span class="d">${s.up ? `<b>${esc(serverName())}</b> · ${esc(s.loaded_id || 'no model loaded')}` : downText('Offline')}</span>`; }
     if (!_model && s.loaded_id) _model = s.loaded_id;
     const names = ((_pre.datasets || {})[$('blBench').value] || {}).categories || [];
     if (!document.querySelectorAll('#blCats .bl-chip').length) renderCats(names, 'all');
@@ -280,7 +341,9 @@
     // Any other open drops a stored run that is still loading.
     if (opts && opts.run) showStoredRun(opts.run); else _storedReq++;
     if (!running()) loadBuilds();
-    try { _pre = await fetch(tq('/api/benchmark/live/preflight')).then(r => r.json()); } catch (_) { _pre = { server: { up: false }, runtime: {} }; }
+    _follow.stop();
+    try { _pre = await readPreflight(); } catch (_) { _pre = { server: { up: false }, runtime: {} }; }
+    _follow.start();
     // Reopened without a model: the host's loaded model replaces a stale earlier target (#1126).
     const loaded = ((_pre && _pre.server) || {}).loaded_id;
     if (!modelId && !running() && loaded && _model && loaded !== _model) { _model = loaded; _fleetJob = null; _fleetSel = null; _levels = []; _lastDoc = null; _baseline = null; renderFleet(); syncPinBtn(); }
@@ -599,6 +662,7 @@
       const hint = $('blFleetHint'); if (hint) hint.textContent = '';
     }
     syncBuildsRow();
+    syncRunBtns();
     updateEstimate();
   }
   // Builds row (#1395): llama hosts only, hidden in fleet mode; non-active builds for admins only.
@@ -776,7 +840,7 @@
     b.style.display = (drop || (_busyOn && !_attached)) ? '' : 'none';
     b.textContent = drop ? 'Drop queued run' : (b._blLabel || '');
   }
-  function busy(on) { _busyOn = on; $('blRunBtn').disabled = on; syncCancelBtn(); $('blProgress').style.display = on ? '' : 'none'; if (_slot) _slot.sync(); if (typeof toolsSyncRunDot === 'function') toolsSyncRunDot(); }
+  function busy(on) { _busyOn = on; $('blRunBtn').disabled = on || (noRun() && !fleetOn()); if (!on) { if (_statusHost === hostKey()) renderPreflight(); _follow.start(); } syncCancelBtn(); $('blProgress').style.display = on ? '' : 'none'; if (_slot) _slot.sync(); if (typeof toolsSyncRunDot === 'function') toolsSyncRunDot(); }
   // Shows "Add to Report Card" only after a successful, idle run.
   function syncAttachBtn() {
     const b = $('blAttachBtn'); if (!b) return;
@@ -850,7 +914,7 @@
     runLabel(st.queued || (b && st.canQueue !== false) ? 'Queue run' : null);
     const text = typeof toolsQueueText === 'function' ? toolsQueueText(st, 'run') : '';
     notice(!!text, text);
-    const rb = $('blRunBtn'); if (rb) rb.disabled = !!st.queued;
+    const rb = $('blRunBtn'); if (rb) rb.disabled = !!st.queued || (noRun() && !fleetOn());
     if (st.queued) setStatus(`queued${st.ahead ? ` · ${st.ahead} ahead` : ''} · starts when ${st.waitFor} finishes`, 'running');
     syncCancelBtn();
   }
@@ -1016,19 +1080,30 @@
     fetch(tq('/api/benchmark/cancel'), { method: 'POST' }).catch(() => {}); setStatus('cancelled', 'err'); busy(false); }
   async function setup() {
     if (_attached) { setStatus('a run is in progress on this host', 'err'); return; }
-    if ($('blRunBtn').disabled) return;
+    if (_busyOn || (_slot && _slot.queued()) || ($('blRunBtn').disabled && !noRun())) return;
     busy(true); $('blLog').innerHTML = ''; setStatus('installing runtime…', 'running');
     let d; try { d = await fetch(tq('/api/benchmark/live/setup'), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prefetch: [$('blBench').value] }) }).then(r => r.json()); } catch (e) { d = { ok: false, error: String(e) }; }
     if (!d || !d.ok) { setStatus(d && d.error ? d.error : 'setup failed', 'err'); busy(false); return; }
     _runId = d.run_id || null; openStream();
   }
   async function startServer() {
-    const bs = [$('blStartBtn'), $('blVllmStartBtn')].filter(Boolean); bs.forEach(b => { b.disabled = true; });
-    try { await fetch(prov() === 'llama' ? PROV.llama.start : tq(pd().start), { method: 'POST' }); } catch (_) {}
+    const bs = [$('blStartBtn'), $('blVllmStartBtn')].filter(Boolean); _starting = true; bs.forEach(b => { b.disabled = true; });
+    let err = '';
+    const host = hostKey();
+    try {
+      const resp = await fetch(prov() === 'llama' ? PROV.llama.start : tq(pd().start), { method: 'POST' });
+      const r = (await resp.json().catch(() => null)) || {};
+      if (!resp.ok || r.ok === false) err = String(r.error || r.detail || `${serverName()} did not start.`);
+    } catch (e) { err = 'Start error: ' + e; }
+    if (!err) _started = { host, at: Date.now() };
+    else if (typeof _toastErr === 'function') _toastErr(err);
     await new Promise(r => setTimeout(r, 3000));
-    try { _pre = await fetch(tq('/api/benchmark/live/preflight')).then(r => r.json()); } catch (_) {}
+    _follow.stop();
+    try { _pre = await readPreflight(); } catch (_) {}
+    _starting = false;
     bs.forEach(b => { b.disabled = false; });
     renderPreflight();
+    _follow.start();
   }
   // vLLM Offline (#894): vllm bench serve switches, moved from the retired sub-tab overlay.
   const VLLM_SWITCH_DEFAULTS = [
@@ -1044,7 +1119,7 @@
         match: (r) => /\/vllm\/bench\/run$/.test(r.path || ''),
         render: (st) => {
           if (_es || _vllmBusyOn) return;
-          const rb = $('blVllmRunBtn'); if (rb) rb.disabled = !!st.queued;
+          const rb = $('blVllmRunBtn'); if (rb) rb.disabled = !!st.queued || noRun();
           if (st.queued) vllmStatus(`queued${st.ahead ? ` · ${st.ahead} ahead` : ''} · starts when ${st.waitFor} finishes`, 'running');
         },
         attach: () => { if (!_es) { vllmStatus('starting…', 'running'); vllmBusy(true); openVllmStream(); } },
@@ -1075,7 +1150,7 @@
   function vllmSwitchList() { return vllmSwitches().map(s => ({ flag: String(s.flag || '').trim(), value: String(s.value || '').trim() })).filter(s => s.flag); }
   function vllmStatus(text, cls) { const el = $('blVllmStatus'); if (!el) return; el.textContent = text || ''; el.classList.remove('running', 'ok', 'err', 'warn'); if (cls) el.classList.add(cls); }
   function vllmLog(text) { const el = $('blVllmLog'); if (!el) return; const div = document.createElement('div'); div.textContent = text; el.appendChild(div); el.scrollTop = el.scrollHeight; }
-  function vllmBusy(on) { _vllmBusyOn = on; const r = $('blVllmRunBtn'), c = $('blVllmCancelBtn'); if (r) r.disabled = on; if (c) c.style.display = on ? '' : 'none'; if (_vllmSlot) _vllmSlot.sync(); if (typeof toolsSyncRunDot === 'function') toolsSyncRunDot(); }
+  function vllmBusy(on) { _vllmBusyOn = on; const r = $('blVllmRunBtn'), c = $('blVllmCancelBtn'); if (r) r.disabled = on || noRun(); if (c) c.style.display = on ? '' : 'none'; if (_vllmSlot) _vllmSlot.sync(); if (typeof toolsSyncRunDot === 'function') toolsSyncRunDot(); }
   const vfmt = (x, d = 1) => (typeof x === 'number' && isFinite(x)) ? x.toFixed(d) : '—';
   function renderVllmResult(msg) {
     const m = msg.extra || {};

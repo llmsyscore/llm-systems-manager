@@ -1,7 +1,7 @@
 // #1422: LM Studio settings notices under the server buttons, and their Save button.
 import { describe, test, expect } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { srcFile, runHarness } from './helpers/harness.js';
+import { srcFile, runHarness, blockSrc } from './helpers/harness.js';
 
 const src = srcFile('js/lmstudio.js');
 const foundation = srcFile('js/foundation.js');
@@ -9,6 +9,8 @@ const PICKER = foundation.slice(foundation.indexOf('// ── Multi-agent picker
 const BEGIN = '// ===== LM Studio settings notices (#1422) begin';
 const END = '// ===== LM Studio settings notices (#1422) end';
 const BLOCK = src.slice(src.indexOf(BEGIN), src.indexOf(END));
+const SAVE_MARK = '// ===== Settings Save button (#1421) ';
+const SAVE_BTN = blockSrc(foundation, SAVE_MARK + 'begin', SAVE_MARK + 'end');
 const NOTE = "LM Studio is not a system service. Start and Stop run the lms command as the agent's user.";
 
 const base = { settings_source: 'saved', api_url: 'http://127.0.0.1:1234', lms_cmd: '/home/ana/.lmstudio/bin/lms',
@@ -24,7 +26,8 @@ function run(d, extraBootstrap = '') {
       function _themedConfirm(o) { __asked.push(o); return Promise.resolve(__confirm); }
       function fetchLMStudioMetrics() { __refreshed++; }
       window.fetch = (u, o) => { __posts.push([u, o && o.method]); return Promise.resolve(__resp); };
-      ` + BLOCK],
+      var __oks = []; function _themedToast(m) { __oks.push(m); }
+      ` + SAVE_BTN + BLOCK],
     bodyHtml: '<div id="c"></div>',
     bootstrap: `renderLmsSettingsNotices(${JSON.stringify(d)}, document.getElementById('c'));` + extraBootstrap,
   });
@@ -106,6 +109,21 @@ describe('renderLmsSettingsNotices', () => {
     expect(w.__refreshed).toBe(1);
     expect(w.__toasts).toEqual([]);
   });
+  test('Save works once, says it is done and leaves until the sample changes', async () => {
+    const d = online({ ...base, settings_source: 'detected' });
+    const w = run(d);
+    const btn = () => w.document.querySelector('#c [data-act="lms-settings-save"]');
+    btn().click(); btn().click();
+    expect(btn().disabled).toBe(true);
+    await flush(); await flush(); await flush();
+    expect(w.__posts).toHaveLength(1);
+    expect(w.__oks).toEqual(['Settings saved.']);
+    const again = (x) => w.eval(`renderLmsSettingsNotices(${JSON.stringify(x)}, document.getElementById('c'))`);
+    again(d);
+    expect(btn().style.display).toBe('none');
+    again(online({ ...base, settings_source: 'detected', api_url: 'http://127.0.0.1:9' }));
+    expect(btn().style.display).toBe('');
+  });
   test('Cancel posts nothing', async () => {
     const w = run(online({ ...base, settings_source: 'detected' }), '__confirm = false;');
     w.document.querySelector('#c [data-act="lms-settings-save"]').click();
@@ -155,7 +173,7 @@ describe('placement and agent routing', () => {
           var __urls = [];
           window.fetch = (u) => { __urls.push(u); return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) }); };
           function _toastErr() {} function _themedConfirm() { return Promise.resolve(true); } function fetchLMStudioMetrics() {}
-          ` + PICKER + BLOCK],
+          ` + PICKER + SAVE_BTN + BLOCK],
         bodyHtml: '<div id="c"></div>',
         bootstrap: `window._selectedAgents.lms = ${JSON.stringify(sel)};
           renderLmsSettingsNotices(${JSON.stringify(online({ ...base, settings_source: 'detected' }))}, document.getElementById('c'));`,

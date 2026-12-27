@@ -424,14 +424,12 @@ const [lmsSettingsNotices, renderLmsSettingsNotices] = (function () {
       bodyHtml: 'The agent will keep the LM Studio settings it found so they are kept after a restart.',
       confirmLabel: 'Save', cancelLabel: 'Cancel',
     });
-    if (!ok) return;
-    try {
-      const resp = await fetch('/api/lmstudio/settings/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      let j = {};
-      try { j = await resp.json(); } catch (_) {}
-      if (!resp.ok || j.ok === false) { _toastErr(String(j.detail || j.error || 'Save failed')); return; }
-      fetchLMStudioMetrics();
-    } catch (e) { _toastErr('Save error: ' + e); }
+    if (!ok) return false;
+    const resp = await fetch('/api/lmstudio/settings/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    let j = {};
+    try { j = await resp.json(); } catch (_) {}
+    if (!resp.ok || j.ok === false) { _toastErr(String(j.detail || j.error || 'Save failed')); return false; }
+    return true;
   }
   function _paint(el, html) {
     el.style.display = html ? '' : 'none';
@@ -442,7 +440,7 @@ const [lmsSettingsNotices, renderLmsSettingsNotices] = (function () {
     if (!container) return;
     if (!container._lmsBound) {
       container._lmsBound = true;
-      container.addEventListener('click', ev => { if (ev.target.closest('[data-act="lms-settings-save"]')) save(); });
+      container.addEventListener('click', ev => { if (ev.target.closest('[data-act="lms-settings-save"]')) _settingsSave.run(container, 'lms-settings-save', save, fetchLMStudioMetrics); });
     }
     let banner = '', note = '';
     if (d && d.agent_online === true) {
@@ -453,6 +451,7 @@ const [lmsSettingsNotices, renderLmsSettingsNotices] = (function () {
       note = list.filter(n => n.small).map(n => `<div class="mc-mode-hint">${n.text}</div>`).join('');
     }
     if (noteEl) { _paint(container, banner); _paint(noteEl, note); } else _paint(container, banner + note);
+    _settingsSave.sync(container, 'lms-settings-save', JSON.stringify([d && d.agent_id, d && d.settings]));
   }
   return [notices, render];
 })();

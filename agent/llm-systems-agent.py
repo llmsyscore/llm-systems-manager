@@ -56,7 +56,7 @@ from collectors.system import collect_system_metrics  # type: ignore
 from collectors._shared import AbsenceLatch, collect_enabled  # type: ignore
 from providers.lms import lms_auto_enable_tick, lms_redetect_tick, lms_sample_block, lms_settings_block  # type: ignore
 from providers.llama import collect_llama_for_metrics, llama_api_port, llama_auto_enable_tick, llama_get_state, llama_mode_block  # type: ignore
-from providers.vllm import collect_vllm_for_metrics  # type: ignore
+from providers.vllm import collect_vllm_for_metrics, vllm_auto_enable_tick, vllm_redetect_tick, vllm_settings_block  # type: ignore
 from providers import residency, power_arbiter, power_readback, run_conditions, llama_inventory  # type: ignore
 from agent_context import AgentContext  # type: ignore
 try:
@@ -80,7 +80,7 @@ except ImportError:
             os.fsync(fh.fileno())
         tmp.replace(p)
 
-VERSION = "v2026.12.23-1"
+VERSION = "v2026.12.27-1"
 
 # LMS ps busy-status substrings, mirroring manager energy.LMS_BUSY_MARKERS;
 # transitional states (LOADING/UNLOADING/DOWNLOADING) are not busy (#619).
@@ -266,6 +266,47 @@ def _mark_lms_auto_enabled() -> None:
         print(f"      LM Studio auto-enable flag not set: {e}")
 
 
+def _probe_vllm_detector(cfg: "AgentConfig") -> Any:
+    """The vLLM server the installer's detector finds; None when there is none, or vLLM is off and detection too."""
+    if not (cfg.VLLM_AUTODETECT or cfg.VLLM_ENABLED):
+        return None
+    try:
+        from providers import vllm as _vllm
+        det = _vllm._detect_module().detect(port_hint=_vllm.api_port(cfg.VLLM_API_URL),
+                                            unit_hint=(cfg.VLLM_SYSTEMD_UNIT or "").strip())
+        return det if det.found else None
+    except Exception as e:  # noqa: BLE001 — detection is advisory
+        print(f"      detector unavailable: {e}")
+        return None
+
+
+def _vllm_answers(det: Any, url: str) -> bool:
+    """True when the detected vLLM server is what answers at this URL."""
+    if not det:
+        return False
+    from providers import vllm as _vllm
+    return _vllm.owns_url(det, url)
+
+
+def _vllm_identified(url: str) -> bool:
+    """True when what answers at this URL on this computer identifies as vLLM; False when unsure."""
+    try:
+        from providers import vllm as _vllm
+        return _vllm.identified_at(url)
+    except Exception as e:  # noqa: BLE001 — detection is advisory
+        print(f"      vLLM identity check unavailable: {e}")
+        return False
+
+
+def _mark_vllm_auto_enabled() -> None:
+    """Flags vLLM as turned on by auto-detect, so a dashboard Save also writes VLLM_ENABLED."""
+    try:
+        from providers import vllm as _vllm
+        _vllm.mark_auto_enabled()
+    except Exception as e:  # noqa: BLE001 — detection is advisory
+        print(f"      vLLM auto-enable flag not set: {e}")
+
+
 def _probe_and_autoconfigure(cfg: "AgentConfig") -> None:
     """Probe the host for known LLM subsystems and set cfg flags + AGENT_ROLE.
 
@@ -277,10 +318,14 @@ def _probe_and_autoconfigure(cfg: "AgentConfig") -> None:
     found = {"llama": False, "lms": False, "vllm": False, "openclaw": False}
 
     cfg._auto_role = True
+    vllm_det = _probe_vllm_detector(cfg)
     llama_http_ok, llama_http_msg = _probe_http(f"{cfg.LLAMA_API_URL}/v1/models")
+    llama_http_ok = llama_http_ok and not _vllm_answers(vllm_det, cfg.LLAMA_API_URL)
     llama_log_exists = os.path.isfile(cfg.LLAMA_LOG_FILE)
     llama_unit_ok, llama_unit_state = _probe_systemd_unit(cfg.LLAMA_SYSTEMD_UNIT)
     llama_det = _probe_llama_detector(cfg)
+    if llama_http_ok and not (llama_log_exists or llama_unit_ok or llama_det):
+        llama_http_ok = not _vllm_identified(cfg.LLAMA_API_URL)
     if llama_http_ok or llama_log_exists or llama_unit_ok or llama_det:
         found["llama"] = True
         cfg.LLAMA_ENABLED = True
@@ -296,8 +341,11 @@ def _probe_and_autoconfigure(cfg: "AgentConfig") -> None:
 
     # ── LM Studio ────
     lms_http_ok, lms_http_msg = _probe_http(f"{cfg.LMS_API_URL}/v1/models")
+    lms_http_ok = lms_http_ok and not _vllm_answers(vllm_det, cfg.LMS_API_URL)
     lms_cli_exists = bool(cfg.LMS_CMD) and os.path.isfile(cfg.LMS_CMD)
     lms_det = _probe_lms_detector(cfg)
+    if lms_http_ok and not (lms_cli_exists or lms_det):
+        lms_http_ok = not _vllm_identified(cfg.LMS_API_URL)
     if lms_http_ok or lms_cli_exists or lms_det:
         found["lms"] = True
         if not cfg.LMS_ENABLED:
@@ -312,18 +360,22 @@ def _probe_and_autoconfigure(cfg: "AgentConfig") -> None:
         print("  ✗ LM Studio not detected")
         print(f"      tried API={cfg.LMS_API_URL} cli={cfg.LMS_CMD or '<none>'}")
 
-    # ── vLLM (systemd unit is the authoritative signal; port 8000 alone is ambiguous) ────
-    vllm_unit_ok, vllm_unit_state = _probe_systemd_unit(cfg.VLLM_SYSTEMD_UNIT)
-    if vllm_unit_ok:
+    # ── vLLM (the detector or the configured unit's name; port 8000 alone is ambiguous) ────
+    vllm_unit_ok, vllm_unit_state = _probe_systemd_unit(cfg.VLLM_SYSTEMD_UNIT) if cfg.VLLM_AUTODETECT else (False, "")
+    if cfg.VLLM_ENABLED or (cfg.VLLM_AUTODETECT and (vllm_det or vllm_unit_ok)):
         found["vllm"] = True
+        if not cfg.VLLM_ENABLED:
+            _mark_vllm_auto_enabled()
         cfg.VLLM_ENABLED = True
-        vllm_http_ok, vllm_http_msg = _probe_http(f"{cfg.VLLM_API_URL}/v1/models")
-        print("  ✓ vLLM detected")
-        print(f"      unit  {cfg.VLLM_SYSTEMD_UNIT:<32} present — {vllm_unit_state}")
-        print(f"      API   {cfg.VLLM_API_URL:<32} {('reachable — ' + vllm_http_msg) if vllm_http_ok else 'unreachable'}")
+        print("  ✓ vLLM enabled")
+        if vllm_unit_ok:
+            print(f"      unit  {cfg.VLLM_SYSTEMD_UNIT:<32} present — {vllm_unit_state}")
+        if vllm_det:
+            where = "container" if vllm_det.container else f"unit {vllm_det.unit or 'none'}"
+            print(f"      found {where}, port {vllm_det.port or '?'}, {'running' if vllm_det.running else 'stopped'}")
     else:
         print("  ✗ vLLM not detected")
-        print(f"      tried unit={cfg.VLLM_SYSTEMD_UNIT}")
+        print(f"      tried unit={cfg.VLLM_SYSTEMD_UNIT}" if cfg.VLLM_AUTODETECT else "      VLLM_AUTODETECT is false")
 
     # Resolve the run-as user's home via getpwnam — /home vs /Users vs LDAP.
     user_home = ""
@@ -464,6 +516,8 @@ class AgentConfig:
     VLLM_ENABLED: bool = False
     VLLM_API_URL: str = "http://localhost:8000"
     VLLM_SYSTEMD_UNIT: str = "vllm.service"
+    VLLM_AUTODETECT: bool = True          # false = never turn vLLM on by detection
+    VLLM_API_KEY: str = ""                # sent to VLLM_API_URL; blank = the detected server's own key
     VLLM_LORA_ENABLED: bool = False
     VLLM_BENCH_BIN: str = ""              # optional override for vllm bench serve
 
@@ -598,6 +652,7 @@ class AgentConfig:
             Path(__file__).resolve().parent / "agent_config.yaml",
         ]
         loaded_from = None
+        explicit: "set[str]" = set()
         for p in yaml_paths:
             if not p.is_file():
                 continue
@@ -605,8 +660,10 @@ class AgentConfig:
                 data = yaml.safe_load(p.read_text()) or {}
             except Exception as e:
                 # Malformed YAML: refuse to start with defaults — operator wouldn't notice.
+                mark = getattr(e, "problem_mark", None)
+                why = f"{getattr(e, 'problem', '')} (line {mark.line + 1})" if mark else type(e).__name__
                 msg = (
-                    f"FATAL: agent_config.yaml at {p} exists but failed to parse: {e}\n"
+                    f"FATAL: agent_config.yaml at {p} exists but failed to parse: {why}\n"
                     f"       Refusing to start with default config — fix the YAML "
                     f"(see backups at {p}.*.bak) and retry."
                 )
@@ -622,6 +679,7 @@ class AgentConfig:
                 if isinstance(v, str) and v == "":
                     continue
                 setattr(cfg, k, v)
+                explicit.add(k)
             loaded_from = str(p)
             break
 
@@ -632,6 +690,7 @@ class AgentConfig:
             env_key = f"LSA_{k}"
             if env_key in os.environ:
                 raw = os.environ[env_key]
+                explicit.add(k)
                 cur = getattr(cfg, k)
                 # Tri-state keys keep "auto"; normalized to bool/"auto" below.
                 if k in _TRISTATE_COLLECT_KEYS:
@@ -663,6 +722,7 @@ class AgentConfig:
         for k in _TRISTATE_COLLECT_KEYS:
             setattr(cfg, k, _coerce_tristate(getattr(cfg, k)))
 
+        cfg._explicit_keys = explicit
         # Probe AFTER YAML/env so explicit user choices win over auto-detection.
         if (cfg.AGENT_ROLE or "").lower() == "auto":
             try:
@@ -702,6 +762,8 @@ class AgentConfig:
             if k.startswith("_") or not k.isupper():
                 continue
             out[k] = getattr(self, k)
+            if k == "VLLM_API_KEY" and out[k]:
+                out[k] = "<redacted>"
         out["_loaded_from"] = getattr(self, "_loaded_from", None)
         return out
 
@@ -3237,6 +3299,10 @@ def _probe_and_reconcile() -> dict[str, Any]:
     if CONFIG.VLLM_ENABLED:
         v = collect_vllm_for_metrics()
         if v:
+            try:
+                v["settings"] = vllm_settings_block()
+            except Exception as e:
+                logger.debug("vllm settings block failed: %s", e)
             sample["vllm"] = v
     return _reconcile_residency(sample)
 
@@ -3254,6 +3320,12 @@ def _collector_tick() -> None:
             lms_redetect_tick()
     except Exception as e:  # noqa: BLE001 — advisory probe
         logger.debug("LM Studio detection: %s", e)
+    try:
+        vllm_auto_enable_tick()
+        if CONFIG.VLLM_ENABLED:
+            vllm_redetect_tick()
+    except Exception as e:  # noqa: BLE001 — advisory probe
+        logger.debug("vLLM detection: %s", e)
     if not CONFIG.COLLECTION_ENABLED or not _is_approved():
         _probe_and_reconcile()
         return
@@ -3334,6 +3406,10 @@ async def _lifespan(_app: "FastAPI") -> AsyncIterator[None]:
         providers.lms.lms_startup_detect()
     except Exception as e:  # noqa: BLE001 — detection is advisory
         logger.warning("LM Studio start-time detection failed: %s", e)
+    try:
+        providers.vllm.vllm_startup_detect()
+    except Exception as e:  # noqa: BLE001 — detection is advisory
+        logger.warning("vLLM start-time detection failed: %s", e)
     try:
         yield
     finally:
@@ -3587,11 +3663,22 @@ def _reload_config_locked() -> dict[str, Any]:
     return {"ok": True, "loaded_from": getattr(CONFIG, "_loaded_from", None)}
 
 
+def _shows_api_key(text: str) -> bool:
+    """True when config file text holds a VLLM_API_KEY value, commented out or not."""
+    if re.search(r"""VLLM_API_KEY["']?[ \t]*:(?![ \t]*(?:""|'')?[ \t]*(?:#.*)?$)""", text, re.M):
+        return True
+    try:
+        data = yaml.safe_load(text)
+    except Exception:
+        return "VLLM_API_KEY" in text
+    return bool(isinstance(data, dict) and data.get("VLLM_API_KEY"))
+
+
 @app.get("/agent/config-file")
 async def agent_config_file_get(
     authorization: Optional[str] = Header(default=None),
 ) -> dict[str, Any]:
-    """Return loaded agent_config.yaml text + path + mtime."""
+    """Return loaded agent_config.yaml text + path + mtime; one with an API key always needs the token."""
     _check_bearer(authorization, relaxed=True)
     path = getattr(CONFIG, "_loaded_from", None)
     if not path:
@@ -3605,6 +3692,8 @@ async def agent_config_file_get(
         text = Path(path).read_text(encoding="utf-8")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"read failed: {e}")
+    if getattr(CONFIG, "VLLM_API_KEY", "") or _shows_api_key(text):
+        _check_bearer(authorization)
     return {
         "ok": True,
         "path": path,
@@ -3634,7 +3723,7 @@ async def agent_config_file_put(
 
     try:
         parsed = yaml.safe_load(text)
-    except yaml.YAMLError as e:
+    except Exception as e:
         raise HTTPException(status_code=400, detail=f"YAML parse error: {e}")
     if parsed is not None and not isinstance(parsed, dict):
         raise HTTPException(status_code=400, detail="top-level YAML must be a mapping")

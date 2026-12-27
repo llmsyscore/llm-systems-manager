@@ -27,12 +27,13 @@ function _updateVllmHeaderPill(d) {
     vBanner.className = 'state-banner state-unknown';
     vText.textContent = 'VLLM · offline';
   } else if (v.state === 'running') {
-    const modelShort = (v.model || '').split('/').pop() || 'model';
+    const what = (v.settings || {}).needs_key === true ? 'needs an API key' : (v.model || '').split('/').pop();
     vBanner.className = 'state-banner state-awake';
-    vText.textContent = `VLLM · Active · ${modelShort}`;
+    vText.textContent = 'VLLM · Active' + (what && ' · ' + what);
   } else {
     vBanner.className = 'state-banner state-sleeping';
-    vText.textContent = `VLLM · ${v.state || 'server down'}`;
+    const failing = v.state === 'starting' && (v.settings || {}).start_failing === true;
+    vText.textContent = `VLLM · ${failing ? 'keeps restarting' : v.state || 'server down'}`;
   }
 }
 
@@ -53,21 +54,33 @@ async function fetchVllmMetrics() {
     const v      = d.vllm || {};
     const online = d.agent_online === true;
     const up     = online && v.state === 'running';
+    const state  = online ? v.state : undefined;
+    const named  = state === 'stopped' || state === 'starting';
+    const failing = state === 'starting' && (v.settings || {}).start_failing === true;
 
     const srvPill = document.getElementById('vllmSrvPill');
     if (srvPill) {
-      srvPill.className = 'mc-pill ' + (up ? 'p-active' : 'p-unloaded') + ' llm-sec-pill';
-      srvPill.textContent = up ? ('Server ON' + (v.port ? ' · port ' + v.port : '')) : 'Server OFF';
+      srvPill.className = 'mc-pill ' + (up ? 'p-active' : state === 'starting' ? 'p-busy' : 'p-unloaded') + ' llm-sec-pill';
+      srvPill.textContent = up ? ('Server ON' + (v.port ? ' · port ' + v.port : '')) : state === 'starting' ? (failing ? 'Keeps restarting' : 'Server starting') : 'Server OFF';
     }
 
+    _vllmLastEmpty = vllmEmptyText(d);
     renderVllmModelCards(up ? (v.models || []) : [], v.model);
-    _setVllmBtns(up);
+    _setVllmBtns(up, v.settings, state);
+    renderVllmSettingsNotices(d, document.getElementById('vllmSettingsBanner'));
     const ctrlBadge = document.getElementById('vllmCtrlBadge');
     if (ctrlBadge) {
       const mod = up ? 'ok' : (online ? 'warn' : 'crit');
-      const txt = up ? `running — ${v.model || '?'}` : (online ? 'server down' : 'agent offline');
+      const what = (v.settings || {}).needs_key === true ? 'needs an API key' : v.model || '';
+      const txt = up ? 'running' + (what && ' — ' + what) : (online ? (failing ? 'keeps restarting' : named ? state : 'server down') : 'agent offline');
       ctrlBadge.className = `status status--${mod}`;
-      ctrlBadge.innerHTML = '<span class="status__dot"></span>' + _esc(txt);
+      ctrlBadge.innerHTML = `<span class="status__dot"></span><span class="status__txt">${_esc(txt)}</span>`;
+    }
+    const full = document.getElementById('vllmModelFull');
+    if (full) {
+      const long = up && String(v.model || '').length > 30;
+      full.textContent = long ? 'Model: ' + v.model : '';
+      full.style.display = long ? '' : 'none';
     }
 
     _updateVllmHeaderPill(d);
@@ -78,15 +91,184 @@ async function fetchVllmMetrics() {
   }
 }
 
-// Enable/disable vLLM server control buttons (Start only when down).
-function _setVllmBtns(serverUp) {
-  ['vllmBtnStop', 'vllmBtnRestart', 'vllmBtnStatus'].forEach(id => {
+// Enable/disable vLLM server control buttons (Start only when down); hides those the agent cannot carry out.
+// settings and state are the agent's block and server state, undefined from an older or offline agent.
+function _setVllmBtns(serverUp, settings, state) {
+  const active = serverUp || state === 'starting';
+  const off = { vllmBtnStart: active, vllmBtnStop: !active, vllmBtnRestart: !active, vllmBtnStatus: !active && !(settings && state) };
+  Object.keys(off).forEach(id => { const el = document.getElementById(id); if (el) el.disabled = off[id]; });
+  const hide = !!settings && settings.controllable === false;
+  ['vllmBtnStart', 'vllmBtnStop', 'vllmBtnRestart', 'vllmBtnConfig', 'vllmModelHint'].forEach(id => {
     const el = document.getElementById(id);
-    if (el) el.disabled = !serverUp;
+    if (el) el.style.display = hide ? 'none' : '';
   });
-  const start = document.getElementById('vllmBtnStart');
-  if (start) start.disabled = serverUp;
 }
+
+// ===== vLLM settings notices (#1421) begin =====
+const [vllmSettingsNotices, renderVllmSettingsNotices, vllmServerStatus, vllmEmptyText, vllmFollow] = (function () {
+  const DOCS = 'https://github.com/llmsyscore/llm-systems-manager/blob/main/docs/DEPLOYMENT.md#';
+  const _help = section => `<a class="mcbtn mcbtn-ghost" href="${DOCS}${section}" target="_blank" rel="noopener">Show me how</a>`;
+  const NO_SERVICE = 'No vLLM service was found on this computer.';
+  const KEY_PLACE = '<code>VLLM_API_KEY</code> in <code>agent_config.yaml</code> (Admin → Agents → ⋯ → Edit agent config…), then restart the agent.';
+  const LOADING = 'Loading a model can take several minutes.';
+  // Where the reason for a start that keeps failing is.
+  const _why = s => (s.container === true ? 'Its log in Docker shows why.' : 'The server log on LLM Control → vLLM shows why.');
+  const INSTALLED = { script: 'This agent was installed with the install script. ', package: 'This agent was installed from a package. ' };
+  const _obj = v => (v && typeof v === 'object' ? v : {});
+  function _port(url) { const m = /:(\d+)(?:\/|$)/.exec(String(url || '')); return m ? m[1] : ''; }
+  function _loopback(url) { return !url || /^\w+:\/\/(?:localhost|127\.|\[::1\])/i.test(String(url)); }
+  // " (port 8001, model org/name)" from [label, value] pairs, blanks left out; '' when all are blank.
+  function _facts(pairs) {
+    const parts = pairs.filter(p => p[1]).map(p => _esc(p[0] + p[1]));
+    return parts.length ? ` (${parts.join(', ')})` : '';
+  }
+  function _found(s) {
+    const facts = _facts([['port ', _port(s.api_url)], ['model ', s.model], ['service ', s.unit]]);
+    const text = `Found vLLM on this computer${facts}.`;
+    if (s.settings_source === 'detected') {
+      const admin = !window._me || window._me.admin_access !== false;
+      return { text: `${text} Save these settings so they are kept after a restart.${admin ? '' : ' Saving needs an admin.'}`,
+               buttons: admin ? '<button type="button" class="mcbtn mcbtn-pri" data-act="vllm-settings-save">Save</button>' : '' };
+    }
+    if (s.settings_source !== 'default' || s.container !== true || _loopback(s.api_url)) return null;
+    return { text: `${text} The address of its container can change, so it is not saved. The agent looks for it again each time it restarts.`, buttons: '' };
+  }
+  // Why the dashboard cannot start and stop the server, or null when it can.
+  function _control(s, state) {
+    const unit = s.unit ? _esc(s.unit) : 'vLLM', works = state === 'running' && s.needs_key !== true;
+    if (s.controllable !== false) return null;
+    if (s.container === true) {
+      return { text: works ? 'vLLM runs in a container. Models and chat work here; start and stop it with Docker.'
+        : 'vLLM runs in a container. Start and stop it with Docker.', buttons: '' };
+    }
+    if (s.helper_update === true) {
+      const cmd = _esc(s.root_update_cmd || '');
+      if (s.install_type === 'binary' || !cmd) {
+        return { text: `The dashboard cannot start, stop or change ${unit} yet${cmd ? `: ${cmd}` : ''}.`, buttons: _help('using-a-vllm-server-you-run-yourself') };
+      }
+      return { text: `${INSTALLED[s.install_type] || ''}Run this command once on this computer so the dashboard can start, stop and change ${unit}: <pre class="mc-cmd">${cmd}</pre>`,
+               buttons: _help('updating-the-agents-helper') };
+    }
+    if (s.control_reason === NO_SERVICE && state === 'running') {
+      return { text: `vLLM does not run as a service on this computer, so the dashboard cannot start, stop or change it.${works ? ' Models and chat still work.' : ''}`, buttons: '' };
+    }
+    return { text: _esc(s.control_reason || 'The dashboard cannot start or stop vLLM on this computer.'), buttons: '' };
+  }
+  // Notices for a vllm.settings block and server state: [{text, buttons}]; empty for an agent without the block.
+  function notices(settings, state) {
+    const s = _obj(settings), out = [];
+    if (!('controllable' in s)) return out;
+    out.push(_found(s));
+    if (state === 'stopped') {
+      const facts = _facts([['', s.unit], ['port ', _port(s.api_url)], ['model ', s.model]]);
+      out.push({ text: `vLLM is installed but stopped${facts}.${s.controllable === false ? '' : ' Press Start to run it.'}`, buttons: '' });
+    } else if (state === 'starting') {
+      out.push({ text: s.start_failing === true ? `vLLM has restarted by itself more than once without answering. ${s.container === true ? _why(s) : 'Press Server Log to see why.'}`
+        : `vLLM is starting. ${LOADING}`, buttons: '' });
+    }
+    out.push(_control(s, state));
+    if (state === 'running' && s.needs_key === true) {
+      out.push({ text: s.key_note ? _esc(s.key_note) : s.key_set === true ? `vLLM refused the API key the agent uses. Check ${KEY_PLACE}`
+        : `vLLM is running but needs an API key. Set it as ${KEY_PLACE}`, buttons: '' });
+    }
+    if (s.config_file && state !== 'running') {
+      out.push({ text: `vLLM reads settings from ${_esc(s.config_file)}, so its real port and model can differ from the ones shown here. If the dashboard cannot reach it, set its address as <code>VLLM_API_URL</code> in the agent config.`, buttons: '' });
+    }
+    return out.filter(Boolean);
+  }
+  async function save() {
+    const ok = await _themedConfirm({
+      title: 'Save the detected settings?',
+      bodyHtml: 'The agent will keep the vLLM settings it found so they are kept after a restart.',
+      confirmLabel: 'Save', cancelLabel: 'Cancel',
+    });
+    if (!ok) return false;
+    const resp = await fetch('/api/vllm/settings/save', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    let j = {};
+    try { j = await resp.json(); } catch (_) {}
+    if (!resp.ok || j.ok === false) { _toastErr(String(j.error || j.detail || 'Save failed')); return false; }
+    return true;
+  }
+  // Draws the notices of a metrics payload into container; clears it while the agent is offline.
+  function render(d, container) {
+    if (!container) return;
+    if (!container._vllmBound) {
+      container._vllmBound = true;
+      container.addEventListener('click', ev => { if (ev.target.closest('[data-act="vllm-settings-save"]')) _settingsSave.run(container, 'vllm-settings-save', save, fetchVllmMetrics); });
+    }
+    const v = _obj(_obj(d).vllm), list = _obj(d).agent_online === true ? notices(v.settings, v.state) : [];
+    const html = list.map(n => `<div class="mc-mode-note"><span class="mc-mode-text">${n.text}</span>`
+      + (n.buttons ? `<span class="mc-mode-actions">${n.buttons}</span>` : '') + '</div>').join('');
+    container.style.display = html ? '' : 'none';
+    if (container._vllmHtml !== html) {
+      container._vllmHtml = html;
+      container.innerHTML = html ? `<div class="mc-mode-banner">${html}</div>` : '';
+    }
+    _settingsSave.sync(container, 'vllm-settings-save', JSON.stringify([_obj(d).agent_id, v.settings]));
+  }
+  // What the tools show for a server that does not answer: {text (HTML), starting, stopped, off, noRun, canStart, where}; null without fresh data.
+  // off: neither running nor starting. noRun: an agent with the settings block says the server is not running or wants an API key.
+  function status(d) {
+    const v = _obj(_obj(d).vllm), s = _obj(v.settings);
+    if (_obj(d).agent_online !== true || !v.state) return null;
+    const out = { text: '', starting: v.state === 'starting', stopped: v.state === 'stopped', off: v.state === 'stopped' || v.state === 'down',
+      noRun: 'controllable' in s && (['starting', 'stopped', 'down'].includes(v.state) || (v.state === 'running' && s.needs_key === true)), canStart: s.controllable !== false, where: '' };
+    if (v.state === 'starting') {
+      return { ...out, text: s.start_failing === true ? `<b>vLLM server keeps restarting.</b> ${_why(s)}`
+        : `<b>vLLM server is starting.</b> ${LOADING}`, canStart: false };
+    }
+    if (v.state === 'running' && s.needs_key === true) {
+      return { ...out, text: '<b>vLLM server needs an API key.</b> LLM Control → vLLM shows what to do.', canStart: false };
+    }
+    if (!out.canStart) out.where = s.container === true ? 'Start it with Docker.' : _esc(s.control_reason || 'Start it on its own computer.');
+    return out;
+  }
+  const NO_MODELS = 'No models served — start the vLLM unit or check Server Config.';
+  // Text shown in place of the model cards. An agent without the settings block gets the default unless its server is running.
+  function emptyText(d) {
+    const v = _obj(_obj(d).vllm), s = _obj(v.settings);
+    if (_obj(d).agent_online !== true) return NO_MODELS;
+    if (v.state === 'running') {
+      return s.needs_key === true ? 'The model shows here once the agent has the right API key.' : 'vLLM is running, but the agent cannot read its model.';
+    }
+    if (!('controllable' in s)) return NO_MODELS;
+    if (v.state === 'starting') return s.start_failing === true ? 'No models served — vLLM keeps restarting.' : 'No models served yet — vLLM is starting.';
+    return s.controllable === false ? 'No models served.' : NO_MODELS;
+  }
+  const FOLLOW_MS = 5000, FOLLOW_READS = 360;
+  // Repeats read() every 5 s, one at a time and for up to 30 minutes, while want() holds and Tools module mod is shown and idle.
+  // read() returns false when it got no news, which keeps the last answer.
+  function follow({ mod, read, want, idle }) {
+    let timer = null, left = 0, on = false, busy = false;
+    function shown() {
+      const el = document.getElementById(mod);
+      return !document.hidden && idle() && !(el && el.style.display === 'none')
+        && (typeof _activeTab === 'undefined' || _activeTab === 'llm')
+        && (typeof _subTabState === 'undefined' || !_subTabState || _subTabState.llm === 'tools');
+    }
+    function arm() { clearTimeout(timer); timer = setTimeout(tick, FOLLOW_MS); }
+    async function tick() {
+      timer = null;
+      if (!on || busy || !shown()) return;
+      if (left-- <= 0) { on = false; return; }
+      busy = true;
+      let news = false;
+      try { news = await read() !== false; } catch (_) {}
+      busy = false;
+      if (on && news) on = want();
+      if (on) arm();
+    }
+    const resume = () => { if (on && !busy && !timer) tick(); };
+    document.addEventListener('lsm:tab', resume);
+    document.addEventListener('visibilitychange', resume);
+    return {
+      start() { on = want(); left = FOLLOW_READS; if (on && !busy) arm(); },
+      stop() { on = false; clearTimeout(timer); timer = null; },
+    };
+  }
+  return [notices, render, status, emptyText, follow];
+})();
+// ===== vLLM settings notices (#1421) end =====
 
 // Stored vllm bench serve results for the model-card badges (moved from the retired overlay, #894).
 window._vbenchData = window._vbenchData || {};
@@ -101,7 +283,7 @@ async function loadVllmBenchData() {
 }
 loadVllmBenchData();
 
-let _vllmLastModels = null, _vllmLastActive = null;
+let _vllmLastModels = null, _vllmLastActive = null, _vllmLastEmpty = vllmEmptyText(null);
 
 function renderVllmModelCards(models, activeId) {
   const host = document.getElementById('vllmModelCards');
@@ -110,7 +292,7 @@ function renderVllmModelCards(models, activeId) {
   _vllmLastActive = activeId;
   if (!models.length) {
     host.className = 'model-cards';
-    host.innerHTML = '<div class="sub">No models served — start the vLLM unit or check Server Config.</div>';
+    host.innerHTML = `<div class="sub">${_vllmLastEmpty}</div>`;
     return;
   }
 
@@ -193,7 +375,8 @@ async function vllmServerAction(action) {
       method: action === 'status' ? 'GET' : 'POST'
     }).then(r => r.json());
     statusEl.style.color = r.ok ? 'var(--ok)' : 'var(--crit)';
-    statusEl.textContent = r.output?.trim().split('\n')[0] || (r.ok ? 'OK' : r.error || 'failed');
+    statusEl.textContent = r.output?.trim().split('\n')[0] || (r.ok ? 'OK' : 'failed');
+    if (!r.ok) _toastErr(String(r.error || r.detail || r.output || `The vLLM server ${action} failed.`));
     if (_vllmLogOpen && r.output) {
       const box = document.getElementById('vllmLogBox');
       if (box) { box.textContent = r.output; box.scrollTop = box.scrollHeight; }
@@ -201,7 +384,8 @@ async function vllmServerAction(action) {
     if (action !== 'status') setTimeout(fetchVllmMetrics, 2000);
   } catch (e) {
     statusEl.style.color = 'var(--crit)';
-    statusEl.textContent = String(e);
+    statusEl.textContent = 'failed';
+    _toastErr(String(e));
   }
   setTimeout(() => { statusEl.textContent = ''; statusEl.style.color = 'var(--fg-dim)'; }, 12000);
 }
@@ -286,11 +470,13 @@ async function _vllmLoraCall(path, body) {
       body: JSON.stringify(body),
     }).then(r => r.json());
     statusEl.style.color = r.ok ? 'var(--ok)' : 'var(--crit)';
-    statusEl.textContent = r.ok ? '✓ done' : (r.error || r.output || `HTTP ${r.status || '?'}`);
+    statusEl.textContent = r.ok ? '✓ done' : 'failed';
+    if (!r.ok) _toastErr(String(r.error || r.detail || r.output || `HTTP ${r.status || '?'}`));
     if (r.ok) setTimeout(fetchVllmMetrics, 2000);
   } catch (e) {
     statusEl.style.color = 'var(--crit)';
-    statusEl.textContent = String(e);
+    statusEl.textContent = 'failed';
+    _toastErr(String(e));
   }
   setTimeout(() => { statusEl.textContent = ''; statusEl.style.color = 'var(--fg-dim)'; }, 12000);
 }

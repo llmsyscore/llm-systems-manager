@@ -20,6 +20,7 @@ from typing import Optional
 
 _DEFAULT_PORT = 1234
 _FALLBACK_PORTS = (1234, 1235)
+_MAX_MODELS_BYTES = 1 << 20
 _FIXED_LMS = ("/usr/local/bin/lms", "/opt/homebrew/bin/lms")
 _NAME_RE = re.compile(r"(?:^|/)(?:lm-studio|lmstudio|lm studio|llmster)(?:\s|$)", re.I)
 _CLI_RE = re.compile(r"/\.lmstudio/bin/lms(?:\s|$)")
@@ -165,24 +166,42 @@ def _probe_v1_models(port: int, timeout: float = 1.0) -> bool:
         return False
 
 
+def _probe_not_vllm(port: int, timeout: float = 1.0) -> bool:
+    """Like _probe_v1_models, but False when every model listed there says it is owned by vLLM."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    try:
+        with opener.open(f"http://127.0.0.1:{int(port)}/v1/models", timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            try:
+                models = json.loads(resp.read(_MAX_MODELS_BYTES))["data"]
+                return not (models and all(m["owned_by"] == "vllm" for m in models))
+            except Exception:
+                return True
+    except Exception:
+        return False
+
+
 def _ordered(ports, hint: Optional[int]) -> list:
     """Ports with the hint first, then 1234, then the rest ascending."""
     first = [p for p in (hint, _DEFAULT_PORT) if p is not None and p in ports]
     return list(dict.fromkeys(first + sorted(ports)))
 
 
-def _pick(procs: list, port_hint: Optional[int], agent_user: str, probe) -> tuple:
-    """The (pid, user, port) to report: answering first, then the agent user's, then lowest pid."""
+def _pick(procs: list, port_hint: Optional[int], agent_user: str, probe, guess_probe) -> tuple:
+    """The (pid, user, port) to report: answering first, then the agent user's, then lowest pid.
+    guess_probe asks the usual ports of a process whose own ports can't be read."""
     fallback = list(dict.fromkeys(p for p in (port_hint,) + _FALLBACK_PORTS if p is not None))
     answers: dict = {}
     ranked = []
     for pid, user, ports in procs:
         order = fallback if ports is None else _ordered(ports, port_hint)
+        ask = guess_probe if ports is None else probe
         port = None
         for p in order:
-            if p not in answers:
-                answers[p] = bool(probe(p))
-            if answers[p]:
+            if (ask, p) not in answers:
+                answers[ask, p] = bool(ask(p))
+            if answers[ask, p]:
                 port = p
                 break
         rank = order.index(port) if port is not None else len(order)
@@ -213,12 +232,13 @@ def _file_user(path: str) -> str:
 
 
 def detect(port_hint: Optional[int] = None, cmd_hint: str = "", agent_user: str = "", *,
-           proc_root: str = "/proc", probe=_probe_v1_models, platform: str = sys.platform) -> Detection:
+           proc_root: str = "/proc", probe=None, platform: str = sys.platform) -> Detection:
     """Find the LM Studio server process, its API port and the lms command."""
     procs = _scan_ps() if platform == "darwin" else _scan_proc(proc_root)
     det = Detection(candidates=[p[0] for p in procs])
     if procs:
-        det.pid, det.process_user, det.port = _pick(procs, port_hint, agent_user, probe)
+        det.pid, det.process_user, det.port = _pick(
+            procs, port_hint, agent_user, probe or _probe_v1_models, probe or _probe_not_vllm)
         det.running = True
         if det.port is not None:
             det.api_url = f"http://127.0.0.1:{det.port}"

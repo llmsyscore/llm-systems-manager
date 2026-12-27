@@ -6,10 +6,13 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import socket
+import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 import requests
 
@@ -169,6 +172,29 @@ def from_native(data: dict, payload: dict) -> dict:
             "timings": timings_block}
 
 
+def _proc_address(ip: str, port: int, v6: bool) -> str:
+    """An IPv4 address and port as /proc/net/tcp, or as an IPv4-mapped entry of tcp6, writes them."""
+    raw = (b"\0" * 10 + b"\xff\xff" if v6 else b"") + socket.inet_aton(ip)
+    return "".join(f"{int.from_bytes(raw[n:n + 4], sys.byteorder):08X}" for n in range(0, len(raw), 4)) + f":{port:04X}"
+
+
+def peer_uid(peer: tuple, local: tuple, net: str = "/proc/net") -> Optional[int]:
+    """The uid of the local process at the other end of a connection; -1 when it isn't listed, None without /proc."""
+    readable = False
+    for name, v6 in (("tcp", False), ("tcp6", True)):
+        want = [_proc_address(*peer[:2], v6), _proc_address(*local[:2], v6), "01"]
+        try:
+            with open(os.path.join(net, name), encoding="ascii") as fh:
+                readable = True
+                for line in fh:
+                    parts = line.split()
+                    if parts[1:4] == want and len(parts) > 7:
+                        return int(parts[7])
+        except (OSError, ValueError) as e:
+            log.debug("shim peer lookup: %s", e)
+    return -1 if readable else None
+
+
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -184,6 +210,13 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_POST(self):
+        # One handler serves one connection, so its peer is looked up once.
+        if not getattr(self, "peer_ok", False):
+            self.peer_ok = self.server.shim.allows(self.client_address, self.connection)  # type: ignore[attr-defined]
+        if not self.peer_ok:
+            self.close_connection = True
+            self._send(403, {"error": {"message": "this address serves the agent's own benchmark only"}})
+            return
         if self.path.rstrip("/") != CHAT_PATH:
             self._send(404, {"error": {"message": f"shim only serves {CHAT_PATH}"}})
             return
@@ -203,7 +236,8 @@ class _Handler(BaseHTTPRequestHandler):
         payload["stream_options"] = dict(opts, include_usage=True)
         t_start = time.perf_counter()
         try:
-            resp = server.session.post(server.upstream + CHAT_PATH, json=payload, stream=True, timeout=(10, STREAM_TIMEOUT_S))
+            resp = server.session.post(server.upstream + CHAT_PATH, json=payload, stream=True, timeout=(10, STREAM_TIMEOUT_S),
+                                       **server.auth())
         except requests.RequestException as e:
             self._send(502, {"error": {"message": f"{server.label} unreachable: {e}"[:300]}})
             return
@@ -229,7 +263,7 @@ class _Handler(BaseHTTPRequestHandler):
         """Single-turn request on LM Studio 0.4+: the native chat call reports its own stats."""
         try:
             resp = server.session.post(server.upstream + NATIVE_CHAT_PATH, json=native_request(payload, turn),
-                                       timeout=(10, STREAM_TIMEOUT_S))
+                                       timeout=(10, STREAM_TIMEOUT_S), **server.auth())
         except requests.RequestException as e:
             self._send(502, {"error": {"message": f"{server.label} unreachable: {e}"[:300]}})
             return
@@ -248,9 +282,12 @@ class _Handler(BaseHTTPRequestHandler):
 class Shim:
     """Loopback proxy in front of one LM Studio server; `url` is what the bench script should target."""
 
-    def __init__(self, upstream: str, native: Optional[bool] = None, label: str = "LM Studio"):
+    def __init__(self, upstream: str, native: Optional[bool] = None, label: str = "LM Studio",
+                 headers: "dict | Callable[[], dict] | None" = None):
         self.upstream = upstream.rstrip("/")
         self.label = label
+        self._headers = headers        # sent upstream; a callable is asked for them on each request
+        self.extra: "dict[str, Any]" = {}      # more requests arguments for each upstream call
         self.session = requests.Session()
         self._srv: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -260,12 +297,28 @@ class Shim:
         self.native_count = 0
         self.stream_count = 0
 
+    def allows(self, peer: tuple, connection: Any) -> bool:
+        """True for a peer known to run as the agent's user or root; anyone when no headers are set."""
+        if not self._headers:
+            return True
+        for _ in range(3):
+            uid = peer_uid(peer, connection.getsockname())
+            if uid != -1:
+                return uid in (0, os.geteuid())
+        return False
+
+    def auth(self) -> dict:
+        """Arguments for one upstream request: the headers when there are any, and copies of the extra ones."""
+        headers = self._headers() if callable(self._headers) else self._headers
+        extra = {k: dict(v) if isinstance(v, dict) else v for k, v in self.extra.items()}
+        return {**({"headers": dict(headers)} if headers else {}), **extra}
+
     def native_available(self) -> bool:
         """True when LM Studio answers GET /api/v1/models (0.4 or newer); probed once per shim."""
         with self._native_lock:
             if self._native is None:
                 try:
-                    r = self.session.get(self.upstream + NATIVE_MODELS_PATH, timeout=5)
+                    r = self.session.get(self.upstream + NATIVE_MODELS_PATH, timeout=5, **self.auth())
                     self._native = r.status_code == 200
                 except requests.RequestException:
                     self._native = False

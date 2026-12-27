@@ -1521,6 +1521,7 @@ Measurements are the newest Benchmark · Live run per host. A run older than the
   <!-- vLLM control sub-panel -->
   <div id="llm-vllm" class="sub-tab-panel" style="padding:8px 20px 20px;">
     <div class="agent-picker" id="agentPickerCtrlVllm" style="display:none"></div>
+    <div id="vllmSettingsBanner" style="display:none;"></div>
 
     <div class="llm-section" id="vllmSecModels">
       <div class="llm-section-title llm-sec-prominent" onclick="toggleSection('vllmSecModels')">Served Models<span class="llm-collapse-icon">▾</span><span class="llm-drag" title="Drag to reorder" onclick="event.stopPropagation();">⠿</span></div>
@@ -1556,13 +1557,14 @@ Measurements are the newest Benchmark · Live run per host. A run older than the
           <div class="mc-menuwrap">
             <button class="mcbtn mcbtn-ghost mcbtn-sm mc-menubtn" aria-label="More actions">⋯</button>
             <div class="mc-menu">
-              <button onclick="openServerConfig('vllm')"><span class="mi">⚙</span>Server config</button>
+              <button id="vllmBtnConfig" onclick="openServerConfig('vllm')"><span class="mi">⚙</span>Server config</button>
               <button onclick="toolsDeepLink('benchmark', null, { provider: 'vllm', agent: (typeof _selectedAgent === 'function' && _selectedAgent('vllm')) || toolsDefaultAgentFor('vllm'), install: true })"><span class="mi">◷</span>Benchmark</button>
               <button onclick="toolsDeepLink('autotune', null, { provider: 'vllm', agent: (typeof _selectedAgent === 'function' && _selectedAgent('vllm')) || toolsDefaultAgentFor('vllm') })"><span class="mi">⌖</span>Autotune</button>
             </div>
           </div>
         </div>
-        <div class="sub" style="margin-top:6px;color:var(--fg-dim);">
+        <div class="sub" id="vllmModelFull" style="display:none;"></div>
+        <div class="sub" id="vllmModelHint" style="margin-top:6px;color:var(--fg-dim);">
           vLLM serves one base model per process — change the model via Server Config (ExecStart) and Restart.
         </div>
         <div id="vllmTerminalPanel" style="display:none;margin-top:10px;margin-bottom:8px;">
@@ -2421,9 +2423,10 @@ Measurements are the newest Benchmark · Live run per host. A run older than the
       <span class="mc-gap"></span>
       <button class="mcbtn mcbtn-ghost mcbtn-sm" onclick="closeSvcConfig()" aria-label="Close">✕</button>
     </div>
+    <div id="svcConfigNotice" class="mc-mode-note" role="status" style="display:none;"></div>
     <div id="svcArgList"></div>
-    <div class="svcarg-section-title">Add argument <span class="rule"></span></div>
-    <div class="svcarg-add-row">
+    <div class="svcarg-section-title svc-edit">Add argument <span class="rule"></span></div>
+    <div class="svcarg-add-row svc-edit">
       <input type="text" class="svcarg-add-flag" id="svcAddFlag" placeholder="--flag" />
       <input type="text" class="svcarg-add-val"  id="svcAddVal"  placeholder="value (blank = flag only)" />
       <label class="mc-toggle mc-ckt"><input type="checkbox" role="switch" id="svcAddBool"><span class="track"></span><span class="tlbl">flag only</span></label>
@@ -2432,11 +2435,11 @@ Measurements are the newest Benchmark · Live run per host. A run older than the
     <div class="svcconfig-actions">
       <span class="svcconfig-status" id="svcConfigStatus"></span>
       <span class="mc-gap"></span>
-      <span class="svcconfig-status" data-operator-note style="display:none">Saving needs an admin — you can review the flags here.</span>
-      <button type="button" class="mcbtn mcbtn-pri" data-admin-only onclick="saveSvcConfig(false)">Save</button>
-      <button type="button" class="mcbtn mcbtn-ghost" data-admin-only onclick="saveSvcConfig(true)">↺ Save &amp; Restart</button>
-      <span class="ef-vsep"></span>
-      <button type="button" class="mcbtn mcbtn-ghost" onclick="closeSvcConfig()">Cancel</button>
+      <span class="svcconfig-status svc-edit" data-operator-note style="display:none">Saving needs an admin — you can review the flags here.</span>
+      <button type="button" class="mcbtn mcbtn-pri svc-edit" data-admin-only onclick="saveSvcConfig(false)">Save</button>
+      <button type="button" class="mcbtn mcbtn-ghost svc-edit" data-admin-only onclick="saveSvcConfig(true)">↺ Save &amp; Restart</button>
+      <span class="ef-vsep svc-edit"></span>
+      <button type="button" class="mcbtn mcbtn-ghost" id="svcConfigCancel" onclick="closeSvcConfig()">Cancel</button>
     </div>
   </div>
 </div>

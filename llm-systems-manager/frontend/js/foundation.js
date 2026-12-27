@@ -116,6 +116,38 @@ function _fetchT(url, opts = {}, timeoutMs = 15000) {
   return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
 }
 
+// ===== Settings Save button (#1421) begin =====
+// The Save button of a "found settings" notice: one request at a time, gone after a success until the sample changes.
+const _settingsSave = (function () {
+  const runs = {};
+  const _btn = (box, act) => box.querySelector(`[data-act="${act}"]`);
+  // Applies the state to the button drawn in box; key names the host and the settings it shows.
+  function sync(box, act, key) {
+    box._saveKey = key;
+    const run = runs[act], btn = _btn(box, act);
+    if (run && !run.busy && run.key !== key) delete runs[act];
+    if (!btn) return;
+    btn.disabled = !!(runs[act] && runs[act].busy);
+    btn.style.display = runs[act] && !runs[act].busy ? 'none' : '';
+  }
+  // Runs send(), which resolves true once the settings are saved, then refresh().
+  async function run(box, act, send, refresh) {
+    if (runs[act]) return;
+    const key = box._saveKey;
+    let ok = false;
+    runs[act] = { busy: true, key };
+    sync(box, act, key);
+    try { ok = await send() === true; } catch (e) { _toastErr('Save error: ' + e); }
+    if (ok) runs[act] = { busy: false, key }; else delete runs[act];
+    sync(box, act, box._saveKey);
+    if (!ok) return;
+    if (typeof _themedToast === 'function') _themedToast('Settings saved.');
+    await refresh();
+  }
+  return { sync, run };
+})();
+// ===== Settings Save button (#1421) end =====
+
 // True when a header state pill is hidden (provider has no agent).
 function _pillHidden(id) {
   const el = document.getElementById(id);

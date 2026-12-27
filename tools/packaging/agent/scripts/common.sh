@@ -188,6 +188,9 @@ llmsys_agent_write_config() {
   local m_url m_cmd
   m_url="$(llmsys_agent_yaml_safe LMS_API_URL "${LLMSYS_CFG_LMS_API_URL:-}")"
   m_cmd="$(llmsys_agent_yaml_safe LMS_CMD "${LLMSYS_CFG_LMS_CMD:-}")"
+  local v_url v_unit
+  v_url="$(llmsys_agent_yaml_safe VLLM_API_URL "${LLMSYS_CFG_VLLM_API_URL:-}")"
+  v_unit="$(llmsys_agent_yaml_safe VLLM_SYSTEMD_UNIT "${LLMSYS_CFG_VLLM_SYSTEMD_UNIT:-}")"
   while IFS= read -r line; do
     case "$line" in
       "LLAMA_ENABLED:"*)
@@ -204,6 +207,12 @@ llmsys_agent_write_config() {
         if [ -n "$m_url" ]; then printf 'LMS_API_URL: "%s"\n' "$m_url"; else printf '%s\n' "$line"; fi ;;
       "# LMS_CMD:"*)
         if [ -n "$m_cmd" ]; then printf 'LMS_CMD: "%s"\n' "$m_cmd"; else printf '%s\n' "$line"; fi ;;
+      "VLLM_ENABLED:"*)
+        if [ "${LLMSYS_CFG_VLLM_ENABLED:-}" = true ]; then printf 'VLLM_ENABLED: true\n'; else printf '%s\n' "$line"; fi ;;
+      "# VLLM_API_URL:"*)
+        if [ -n "$v_url" ]; then printf 'VLLM_API_URL: "%s"\n' "$v_url"; else printf '%s\n' "$line"; fi ;;
+      "# VLLM_SYSTEMD_UNIT:"*)
+        if [ -n "$v_unit" ]; then printf 'VLLM_SYSTEMD_UNIT: "%s"\n' "$v_unit"; else printf '%s\n' "$line"; fi ;;
       "AGENT_USER:"*)        printf 'AGENT_USER:        "%s"\n' "$LLMSYS_RUN_USER" ;;
       "AGENT_INSTALL_DIR:"*) printf 'AGENT_INSTALL_DIR: "%s"\n' "$LLMSYS_AGENT_DIR" ;;
       "MANAGER_URL:"*)       printf 'MANAGER_URL:      "%s"\n' "$mgr" ;;
@@ -221,7 +230,7 @@ llmsys_agent_detect_llama() {
   local py="$LLMSYS_AGENT_DIR/install/detect_llama.py" out host
   LLMSYS_RUN_USER_DEFAULT=""
   if [ -f "$py" ] && command -v python3 >/dev/null 2>&1 \
-     && out="$(python3 -I "$py" --sh 2>/dev/null)"; then
+     && out="$(timeout -k 5 30 python3 -I "$py" --sh 2>/dev/null)"; then
     eval "$out"
     if [ "${LLAMA_DETECTED_FOUND:-}" = true ]; then
       host="${LLAMA_DETECTED_HOST:-127.0.0.1}"
@@ -233,6 +242,7 @@ llmsys_agent_detect_llama() {
       [ -n "${LLMSYS_CFG_LLAMA_SYSTEMD_UNIT:-}" ] || LLMSYS_CFG_LLAMA_SYSTEMD_UNIT="${LLAMA_DETECTED_UNIT:-}"
       LLMSYS_CFG_LLAMA_ENABLED=true
       LLMSYS_RUN_USER_DEFAULT="${LLAMA_DETECTED_UNIT_USER:-${LLAMA_DETECTED_PROCESS_USER:-}}"
+      case "$LLMSYS_RUN_USER_DEFAULT" in *[!0-9]*) ;; *) LLMSYS_RUN_USER_DEFAULT="" ;; esac
     fi
   fi
   if [ -n "${LLMSYS_CFG_LLAMA_API_URL:-}${LLMSYS_CFG_LLAMA_CONFIG_INI:-}${LLMSYS_CFG_LLAMA_SYSTEMD_UNIT:-}" ]; then
@@ -247,7 +257,7 @@ llmsys_agent_detect_llama() {
 llmsys_agent_detect_lms() {
   local py="$LLMSYS_AGENT_DIR/install/detect_lms.py" out u h
   if [ -f "$py" ] && command -v python3 >/dev/null 2>&1 \
-     && out="$(python3 -I "$py" --sh 2>/dev/null)"; then
+     && out="$(timeout -k 5 30 python3 -I "$py" --sh 2>/dev/null)"; then
     eval "$out"
     if [ "${LMS_DETECTED_FOUND:-}" = true ]; then
       [ -n "${LLMSYS_CFG_LMS_API_URL:-}" ] || LLMSYS_CFG_LMS_API_URL="${LMS_DETECTED_API_URL:-}"
@@ -268,6 +278,99 @@ llmsys_agent_detect_lms() {
     fi
   fi
   export LLMSYS_CFG_LMS_API_URL LLMSYS_CFG_LMS_CMD LLMSYS_CFG_LMS_ENABLED LLMSYS_RUN_USER_DEFAULT
+}
+
+# Prints a value's printable ASCII characters, at most 120.
+llmsys_agent_printable() {
+  printf '%s' "$1" | LC_ALL=C tr -cd '[:print:]' | cut -c1-120
+}
+
+# Prints what the vLLM detector found, and a line when the server wants an API key.
+llmsys_agent_vllm_summary() {
+  local model unit state=stopped note=""
+  model="$(llmsys_agent_printable "${VLLM_DETECTED_MODEL:-}")"
+  unit="$(llmsys_agent_printable "${VLLM_DETECTED_UNIT:-}")"
+  if [ "${VLLM_DETECTED_RUNNING:-}" = true ]; then
+    state=running
+    if [ "${VLLM_DETECTED_CONTAINER:-}" = true ]; then state="in a container"; fi
+  fi
+  if [ -n "${VLLM_DETECTED_API_URL:-}" ] && [ "${VLLM_DETECTED_STABLE_URL:-}" != true ]; then
+    note=" (address not saved, it can change when the container restarts)"
+  fi
+  echo "llm-systems-agent: Found vLLM: port ${VLLM_DETECTED_PORT:-unknown}, model ${model:-unknown}, service ${unit:-none}, $state$note" >&2
+  if [ "${VLLM_DETECTED_NEEDS_KEY:-}" = true ]; then
+    echo "llm-systems-agent: This vLLM server needs an API key. The agent uses the key it finds when it can read it; otherwise set VLLM_API_KEY in $LLMSYS_AGENT_CFG." >&2
+  fi
+}
+
+# Runs the packaged vLLM detector for at most 30 s and evals its lines; 1 when it gave no result.
+llmsys_agent_run_detect_vllm() {
+  local out
+  out="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_DIR/install/detect_vllm.py" \
+         --port 8000 --unit vllm.service --sh 2>/dev/null </dev/null)" || return 1
+  case "$out" in *VLLM_DETECTED_FOUND=*) eval "$out" ;; *) return 1 ;; esac
+}
+
+# True when the detector found a vLLM service, a container, or a process that answered as vLLM.
+llmsys_agent_vllm_detected() {
+  [ "${VLLM_DETECTED_FOUND:-}" = true ] || return 1
+  [ -n "${VLLM_DETECTED_UNIT:-}" ] || [ "${VLLM_DETECTED_CONTAINER:-}" = true ] \
+    || [ "${VLLM_DETECTED_IDENTIFIED:-}" = true ]
+}
+
+# True when a vLLM service is named in the config, was detected outside a container, or is vllm.service.
+llmsys_agent_vllm_has_service() {
+  grep -qE "^VLLM_SYSTEMD_UNIT:[[:space:]]*[\"']?[A-Za-z0-9_]" "$LLMSYS_AGENT_CFG" 2>/dev/null && return 0
+  [ -n "${VLLM_DETECTED_UNIT:-}" ] && [ "${VLLM_DETECTED_CONTAINER:-}" != true ] && return 0
+  systemctl cat vllm.service >/dev/null 2>&1
+}
+
+# Without a config yet: runs the packaged vLLM detector, fills any empty LLMSYS_CFG_VLLM_*
+# value, and takes the service's user when llama and LM Studio set none or root.
+llmsys_agent_detect_vllm() {
+  local py="$LLMSYS_AGENT_DIR/install/detect_vllm.py" u
+  [ ! -f "$LLMSYS_AGENT_CFG" ] || return 0
+  [ -f "$py" ] && command -v python3 >/dev/null 2>&1 || return 0
+  if ! llmsys_agent_run_detect_vllm; then
+    echo "llm-systems-agent: vLLM could not be checked; the agent looks for it again once it runs." >&2
+    return 0
+  fi
+  llmsys_agent_vllm_detected || return 0
+  LLMSYS_CFG_VLLM_ENABLED=true
+  llmsys_agent_vllm_summary
+  if [ "${VLLM_DETECTED_STABLE_URL:-}" = true ]; then
+    [ -n "${LLMSYS_CFG_VLLM_API_URL:-}" ] || LLMSYS_CFG_VLLM_API_URL="${VLLM_DETECTED_API_URL:-}"
+  fi
+  # A container is not started or stopped through a service, so its service and user are left out.
+  if [ "${VLLM_DETECTED_CONTAINER:-}" != true ]; then
+    case "${VLLM_DETECTED_UNIT:-}" in
+      ''|[!A-Za-z0-9_]*|*[!A-Za-z0-9_.@-]*) ;;
+      *) [ -n "${LLMSYS_CFG_VLLM_SYSTEMD_UNIT:-}" ] || LLMSYS_CFG_VLLM_SYSTEMD_UNIT="$VLLM_DETECTED_UNIT" ;;
+    esac
+    u="${VLLM_DETECTED_UNIT_USER:-}"
+    case "$u" in *[!0-9]*) ;; *) u="" ;; esac
+    if { [ -z "${LLMSYS_RUN_USER_DEFAULT:-}" ] || [ "$LLMSYS_RUN_USER_DEFAULT" = root ]; } \
+       && [ -n "$u" ] && [ "$u" != root ]; then
+      LLMSYS_RUN_USER_DEFAULT="$u"
+    fi
+  fi
+  export LLMSYS_CFG_VLLM_ENABLED LLMSYS_CFG_VLLM_API_URL LLMSYS_CFG_VLLM_SYSTEMD_UNIT LLMSYS_RUN_USER_DEFAULT
+}
+
+# Lets the agent read the log (journald) of a vLLM service when the config has vLLM turned on. On an
+# upgrade ($1 not empty) also when the detector finds one and VLLM_AUTODETECT isn't off.
+llmsys_agent_journal_access() {
+  if ! grep -qiE "^VLLM_ENABLED:[[:space:]]*[\"']?true[\"']?([[:space:]]|\$)" "$LLMSYS_AGENT_CFG" 2>/dev/null \
+     || ! llmsys_agent_vllm_has_service; then
+    [ -n "${1:-}" ] || return 0
+    ! grep -qiE "^VLLM_AUTODETECT:[[:space:]]*[\"']?(false|no|off)[\"']?([[:space:]]|\$)" \
+      "$LLMSYS_AGENT_CFG" 2>/dev/null || return 0
+    llmsys_agent_run_detect_vllm || return 0
+    llmsys_agent_vllm_detected && llmsys_agent_vllm_has_service || return 0
+  fi
+  getent group systemd-journal >/dev/null 2>&1 || return 0
+  usermod -aG systemd-journal "$LLMSYS_RUN_USER" 2>/dev/null \
+    || echo "llm-systems-agent: WARNING — could not add $LLMSYS_RUN_USER to the systemd-journal group; the vLLM log will not show." >&2
 }
 
 # Renders TEMPLATE to stdout, replacing each TOKEN with VALUE by literal
@@ -407,6 +510,7 @@ llmsys_agent_configure() {
   # Templates rendered into root-owned files stay root-owned, not agent-writable.
   [ ! -d "$LLMSYS_AGENT_DIR/install" ] || chown -R root:root "$LLMSYS_AGENT_DIR/install"
   llmsys_agent_write_config
+  llmsys_agent_journal_access "$upgrade"
   llmsys_agent_install_privileges
   llmsys_agent_write_enrollment_secret
   llmsys_agent_write_marker "$adopt"

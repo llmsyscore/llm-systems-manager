@@ -155,19 +155,34 @@ def openai_wants_stream(body: bytes) -> bool:
         return False
 
 
-async def openai_forward(sub: str, request: Request, api_url: str, prefix: str = "v1"):
-    """Narrow passthrough to <api_url>/<prefix>/<sub> (#214); prefix "api/v1" reaches LM Studio's native API.
+def keep_headers(r: Any) -> Any:
+    """requests auth hook that changes nothing; with it no .netrc entry replaces the Authorization header."""
+    return r
+
+
+def key_args(headers: "Optional[dict]", direct: bool) -> "dict[str, Any]":
+    """requests arguments that go with a key: the auth hook, and no proxy when direct; {} without headers."""
+    if not headers:
+        return {}
+    return {"auth": keep_headers, **({"proxies": {"http": "", "https": ""}} if direct else {})}
+
+
+async def openai_forward(sub: str, request: Request, api_url: str, prefix: str = "v1", verify: bool = True,
+                         extra_headers: "Optional[dict]" = None, direct: bool = False):
+    """Narrow passthrough to <api_url>/<prefix>/<sub> (#214); prefix "api/v1" reaches LM Studio's native API;
+    verify=False skips the certificate check; extra_headers go along, past any proxy when direct.
     Caller has already checked bearer auth + provider-enabled."""
     body = await request.body()
     url = f"{api_url.rstrip('/')}/{prefix}/{sub}"
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", **(extra_headers or {})}
+    extra: "dict[str, Any]" = {**({} if verify else {"verify": False}), **key_args(extra_headers, direct)}
     # Blocking requests.post calls run off-loop via run_in_threadpool.
     if openai_wants_stream(body):
         try:
             upstream = await run_in_threadpool(
                 lambda: requests.post(url, data=body, headers=headers,
                                       stream=True,
-                                      timeout=(5, OPENAI_READ_TIMEOUT_S)))
+                                      timeout=(5, OPENAI_READ_TIMEOUT_S), **extra))
         except requests.exceptions.RequestException as e:
             raise HTTPException(status_code=502, detail=str(e))
         ctype = upstream.headers.get("content-type") or "text/event-stream"
@@ -195,7 +210,7 @@ async def openai_forward(sub: str, request: Request, api_url: str, prefix: str =
     try:
         r = await run_in_threadpool(
             lambda: requests.post(url, data=body, headers=headers,
-                                  timeout=(5, OPENAI_READ_TIMEOUT_S)))
+                                  timeout=(5, OPENAI_READ_TIMEOUT_S), **extra))
     except requests.exceptions.RequestException as e:
         raise HTTPException(status_code=502, detail=str(e))
     return Response(content=r.content, status_code=r.status_code,
@@ -263,7 +278,8 @@ def _run_wrapper(wrapper: str, payload: bytes, timeout: int,
                              or f"svcconfig apply failed — check sudoers for {sudoers_hint}"}
     except Exception as e:
         log.warning("svcconfig wrapper run failed: %s", e)
-        return {"ok": False, "error": f"Write failed: {err_kind(e)}; see the agent log"}
+        late = {"timed_out": True} if isinstance(e, subprocess.TimeoutExpired) else {}
+        return {"ok": False, "error": f"Write failed: {err_kind(e)}; see the agent log", **late}
     return {"ok": True, "error": None}
 
 
@@ -297,14 +313,15 @@ def svcconfig_apply(wrapper: str, svc_file_path: str, tokens: "list[str]",
         if unit:
             res = svcconfig_op(wrapper, "restart", unit, timeout=restart_timeout)
             if not res["ok"]:
-                return {"ok": False, "error": f"restart failed: {res['error']}"}
+                return {**res, "error": f"restart failed: {res['error']}"}
             return {"ok": True}
         try:
             subprocess.run(["sudo", "-n", "/usr/bin/systemctl", "restart", restart_unit],
                            timeout=restart_timeout, check=True, capture_output=True)
         except Exception as e:
             log.warning("svcconfig restart failed: %s", e)
-            return {"ok": False, "error": f"restart failed: {err_kind(e)}; see the agent log"}
+            late = {"timed_out": True} if isinstance(e, subprocess.TimeoutExpired) else {}
+            return {"ok": False, "error": f"restart failed: {err_kind(e)}; see the agent log", **late}
     return {"ok": True}
 
 
@@ -362,8 +379,8 @@ class LogStream:
                 except _queue_lib.Full:
                     pass  # refilled concurrently; drop this line
 
-    def pump(self, argv: "list[str]", should_keep=None) -> None:
-        """Run argv, publish kept stdout lines until stopped."""
+    def pump(self, argv: "list[str]", should_keep=None, clean=None) -> None:
+        """Run argv, publish kept stdout lines, each passed through clean, until stopped."""
         proc = None
         try:
             proc = subprocess.Popen(
@@ -377,7 +394,7 @@ class LogStream:
                 line = raw.decode("utf-8", errors="replace").rstrip()
                 if not line or (should_keep is not None and not should_keep(line)):
                     continue
-                self.publish(line)
+                self.publish(clean(line) if clean is not None else line)
         except Exception as e:
             self.publish(f"[log stream error: {e}]")
         finally:

@@ -12,7 +12,7 @@ grep -qxF "$marker" "$cfg" || { echo "ERROR: embed marker missing in $cfg" >&2; 
 : > "$out"
 while IFS= read -r line; do
   if [ "$line" = "$marker" ]; then
-    printf '  python3 -I - --sh 2>/dev/null <<'"'%s'"'\n' "$term" >> "$out"
+    printf '  timeout -k 5 30 python3 -I - --sh 2>/dev/null <<'"'%s'"' || return 1\n' "$term" >> "$out"
     cat "$det" >> "$out"
     printf '%s\n  return 0\n' "$term" >> "$out"
   else

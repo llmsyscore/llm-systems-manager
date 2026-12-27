@@ -172,8 +172,11 @@ Set `LMS_ENABLED: true` in the agent config. The agent finds LM Studio's server 
 **A large LM Studio model is reported as failed to load, then appears loaded.**
 Large models can take minutes to load. Raise `LMS_LOAD_TIMEOUT_S` (default 180, keep it under 200).
 
+**The vLLM page says Keeps restarting.**
+vLLM stopped more than once before it answered, and its service tries again by itself. Press **Server Log** in **LLM Control → vLLM** to see the reason, correct the start command in **⋯ → Server config**, and save it with a restart. For a container, read its log with Docker. Where the page has no **Server config**, correct the start command on that computer.
+
 **A vLLM machine is missing or shows only system metrics.**
-Set `VLLM_ENABLED: true`, `VLLM_API_URL` (default `http://localhost:8000`) and `VLLM_SYSTEMD_UNIT` (default `vllm.service`) in the agent config, or install the agent with `--enable-vllm`.
+The agent finds a vLLM service, a server started by hand and a Docker or Podman container by itself, and **LLM Control → vLLM** offers a **Save** button for what it found. When it is not found, set `VLLM_ENABLED: true` and `VLLM_API_URL` (default `http://localhost:8000`) in the agent config, and `VLLM_SYSTEMD_UNIT` (default `vllm.service`) for a service, or install the agent with `--enable-vllm`. A server started with `--api-key` may also need `VLLM_API_KEY`. See [Using a vLLM server you run yourself](DEPLOYMENT.md#using-a-vllm-server-you-run-yourself).
 
 ## Docker
 

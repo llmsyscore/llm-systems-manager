@@ -151,3 +151,10 @@ def test_llama_cache_and_models_dir_values_preserved_by_reconcile(tmp_path):
 def test_default_lms_api_url_is_1234():
     src = (_AGENT_ROOT / "llm-systems-agent.py").read_text()
     assert re.search(r'^\s+LMS_API_URL: str = "http://localhost:1234"$', src, re.M)
+
+
+def test_saved_vllm_autodetect_off_and_key_survive_reconcile(tmp_path):
+    live = "AGENT_OS: linux\nVLLM_AUTODETECT: false\nVLLM_API_KEY: \"k-123\"\n"
+    out, _ = _run(tmp_path, live, (_AGENT_ROOT / "agent_config.yaml.example").read_text())
+    assert re.search(r"^VLLM_AUTODETECT:\s+false\b", out, re.M)
+    assert re.search(r'^VLLM_API_KEY:\s+"k-123"', out, re.M)

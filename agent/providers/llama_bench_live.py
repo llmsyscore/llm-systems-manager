@@ -319,6 +319,16 @@ def write_marker(install_dir: str, bench: str, categories: list[str]) -> None:
     os.replace(tmp, p)
 
 
+def direct_env(env: dict, *hosts: str) -> dict:
+    """A copy of env whose no_proxy and NO_PROXY also list this computer's loopback names and the given hosts."""
+    out = dict(env)
+    for name, other in (("no_proxy", "NO_PROXY"), ("NO_PROXY", "no_proxy")):
+        listed = [p.strip() for p in (env.get(name) or env.get(other) or "").split(",") if p.strip()]
+        more = () if listed == ["*"] else ("127.0.0.1", "localhost", *hosts)
+        out[name] = ",".join(dict.fromkeys(p for p in (*listed, *more) if p))
+    return out
+
+
 def run_level_subprocess(cmd: list[str], env: dict, put: Callable[[dict], None], model_id: str,
                          level: int, cancel: "threading.Event", track: Callable[[subprocess.Popen], None],
                          untrack: Callable[[], None]) -> tuple[int, bool, Optional[float]]:
@@ -326,7 +336,7 @@ def run_level_subprocess(cmd: list[str], env: dict, put: Callable[[dict], None],
     Third value is the script's own elapsed seconds (excludes dataset load), else None."""
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             stdin=subprocess.DEVNULL, text=True, bufsize=1,
-                            close_fds=True, env=env, start_new_session=True)
+                            close_fds=True, env=direct_env(env), start_new_session=True)
     track(proc)
     last_prog = [0.0]
 

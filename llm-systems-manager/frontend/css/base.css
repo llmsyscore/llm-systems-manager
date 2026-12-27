@@ -103,8 +103,11 @@
       .sub-tab-nav { overflow-x: auto; justify-content: flex-start; scrollbar-width: none; }
       .sub-tab-nav::-webkit-scrollbar { display: none; }
       .sub-tab-btn { white-space: nowrap; flex: 0 0 auto; }
-      /* Section titles wrap their status pills onto a second line. */
-      .llm-section-title { flex-wrap: wrap; row-gap: 6px; }
+      /* Section titles wrap their status pills onto a second line; the arrow and drag handle stay on the first. */
+      .llm-section-title { position: relative; flex-wrap: wrap; gap: 6px 10px; padding-right: 56px; }
+      .llm-section-title > .llm-sec-pill, .llm-section-title > .llm-sec-pill + .llm-sec-pill { margin-left: 0; }
+      .llm-section-title > .llm-collapse-icon { position: absolute; top: 2px; right: 34px; margin-left: 0; }
+      .llm-section-title > .llm-drag { position: absolute; top: 0; right: 0; }
       .llm-sec-pill { min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
     }
     .grid.flow .chart-wrap { flex: 0 0 140px; min-height: 140px; }
@@ -195,6 +198,10 @@
        .status-pill/.pill-*, .agent-badge/.agent-*, .adm-badge/*, and the
        inline-built status pills/dots. */
     .status { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 11px; font-size: 0.72em; font-weight: 600; letter-spacing: 0.02em; line-height: 1.55; border: 1px solid transparent; white-space: nowrap; vertical-align: middle; }
+    .status__txt { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+    #vllmCtrlBadge { min-width: 0; max-width: 100%; }
+    #vllmModelFull { display: none; margin-top: 6px; overflow-wrap: anywhere; }
+    @media (max-width: 900px) { #vllmModelFull { display: block; } }
     .status--ok    { color: var(--ok);     background: color-mix(in srgb, var(--ok)     14%, transparent); border-color: color-mix(in srgb, var(--ok)     30%, transparent); }
     .status--warn  { color: var(--warn);   background: color-mix(in srgb, var(--warn)   14%, transparent); border-color: color-mix(in srgb, var(--warn)   30%, transparent); }
     .status--crit  { color: var(--crit);   background: color-mix(in srgb, var(--crit)   14%, transparent); border-color: color-mix(in srgb, var(--crit)   30%, transparent); }
@@ -227,7 +234,7 @@
     .model-group-header { display: flex; align-items: center; gap: 8px; margin: 14px 0 8px; font-size: 0.78em; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg-dim); }
     .model-group-header .rule { flex: 1; height: 1px; background: var(--border-soft); }
     .model-group-header .count { color: var(--fg-faint); font-variant-numeric: tabular-nums; }
-    .model-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(374px, 1fr)); gap: 12px; }
+    .model-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 374px), 1fr)); gap: 12px; }
     .model-card { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; padding: 18px; transition: background 0.3s, border-color 0.3s; }
     .model-card.loaded   { border-color: color-mix(in srgb, var(--ok)   40%, var(--border)); background: color-mix(in srgb, var(--ok)   10%, var(--bg-card)); }   /* active */
     .model-card.loading  { border-color: color-mix(in srgb, var(--warn) 40%, var(--border)); background: color-mix(in srgb, var(--warn) 10%, var(--bg-card)); }   /* processing */
@@ -497,6 +504,10 @@
     .svcarg-add-val  { background:var(--bg); border:1px solid var(--border); border-radius:6px; color:var(--fg); font-size:0.82em; padding:4px 8px; font-family: var(--font-mono); flex:1; min-width:80px; }
     .svcarg-add-flag:focus, .svcarg-add-val:focus { outline:none; border-color:var(--accent); }
     .svcarg-add-bool { display:flex; align-items:center; gap:4px; font-size:0.78em; color:var(--fg-muted); white-space:nowrap; }
+    .svc-readonly .svc-edit { display: none !important; }
+    .svcarg-flag.no-flag { font-family: var(--font-sans); color: var(--fg-muted); }
+    .svcconfig-panel #svcConfigNotice { margin-bottom: 12px; }
+    .svcconfig-actions #svcConfigStatus:not(:empty) { flex-basis: 100%; }
     .svcarg-section-title { font-size:0.65em; text-transform:uppercase; letter-spacing:0.1em; color:var(--fg-faint); margin:14px 0 6px; }
 
     /* ===== Benchmark overlay ===== */
