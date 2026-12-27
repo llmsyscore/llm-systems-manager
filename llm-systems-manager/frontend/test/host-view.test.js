@@ -577,6 +577,31 @@ describe('vLLM server panel', () => {
   });
 });
 
+describe('vLLM server states (#1421)', () => {
+  const live = (state, settings) => ({ agent_online: true, vllm: { state, port: 8001, ...(settings ? { settings } : {}) } });
+  const panel = (state, settings) => HP.serverPanel('vllm', live(state, settings), null, true);
+  it('a starting server reads as starting, not off, and shows no live numbers', () => {
+    const p = panel('starting', { controllable: true });
+    expect(p.state).toMatchObject({ label: 'Server starting', tone: 'warn' });
+    expect(p.hint).toBe('Loading a model can take several minutes.');
+    expect(p.kv).toEqual([['Model', 'none served']]);
+    expect(HP.tiles('vllm', null, live('starting'), true)[0]).toMatchObject({ value: 'Server starting', tone: 'warn' });
+    expect(HP.serverPanel('vllm', live('starting'), null, false).state.label).toBe('Host offline');
+  });
+  it('a server that keeps restarting points to the log', () => {
+    const p = panel('starting', { controllable: true, start_failing: true });
+    expect(p.state).toMatchObject({ label: 'Keeps restarting', tone: 'warn' });
+    expect(p.hint).toBe('vLLM has restarted by itself more than once without answering. The server log on LLM Control shows why.');
+  });
+  it('a stopped server reads as off and says where it can be started', () => {
+    expect(panel('stopped', { controllable: true }).state.label).toBe('Server off');
+    expect(panel('stopped', { controllable: true }).hint).toContain('from LLM Control');
+    expect(panel('stopped', { controllable: false }).hint).toBe('Start the server on its own computer to see its requests and cache here.');
+    expect(panel('down', { controllable: false, container: true }).hint).toBe('Start the server with Docker to see its requests and cache here.');
+    expect(HP.details('vllm', 'details', null, live('stopped'), true).find(r => r[0] === 'State')[1]).toBe('stopped');
+  });
+});
+
 describe('operator fixes', () => {
   it('a rate with no value reads a dash alone, with no mode or peak', () => {
     const live = { llama: { tokens_per_second: null, prompt_tokens_per_second: null } };

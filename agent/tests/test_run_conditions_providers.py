@@ -224,6 +224,7 @@ def test_vllm_unit_cmdline_and_snapshot_dir(vllm_tools, monkeypatch, tmp_path):
     unit = tmp_path / "vllm.service"
     unit.write_text("[Service]\nExecStart=/opt/v/bin/vllm serve org/m --max-model-len 4096 --enforce-eager\n")
     monkeypatch.setattr(vllm_tools._v, "_vllm_svc_file_path", lambda: str(unit))
+    monkeypatch.setattr(vllm_tools._v, "_unit_info", lambda name: {})
     assert vllm_tools._unit_cmdline() == "/opt/v/bin/vllm serve org/m --max-model-len 4096 --enforce-eager"
     repo = tmp_path / "models--org--m"; (repo / "snapshots" / "aaa").mkdir(parents=True)
     (repo / "snapshots" / "bbb").mkdir(); (repo / "refs").mkdir(); (repo / "refs" / "main").write_text("bbb")

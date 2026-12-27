@@ -183,7 +183,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.26-1"
+__version__ = "v2026.12.27-1"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -4079,13 +4079,13 @@ def vllm_server_status():
     return proxies.proxy_to_primary("vllm", "GET", "/vllm/server/status")
 @app.route("/api/vllm/server/start", methods=["POST"])
 def vllm_server_start():
-    return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/start")
+    return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/start", timeout=autopilot.VLLM_CONTROL_TIMEOUT_S)
 @app.route("/api/vllm/server/stop", methods=["POST"])
 def vllm_server_stop():
-    return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/stop")
+    return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/stop", timeout=autopilot.VLLM_CONTROL_TIMEOUT_S)
 @app.route("/api/vllm/server/restart", methods=["POST"])
 def vllm_server_restart():
-    return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/restart", timeout=60)
+    return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/restart", timeout=autopilot.VLLM_CONTROL_TIMEOUT_S)
 @app.route("/api/vllm/server/log")
 def vllm_server_log():
     """Recent vLLM journal lines from the target vLLM agent."""
@@ -4099,8 +4099,13 @@ def vllm_svcconfig():
         if auth.effective_role() != "admin":
             return jsonify({"ok": False, "error": "admin role required", "role_denied": True}), 403
         return proxies.proxy_to_primary("vllm", "POST", "/vllm/server/svcconfig",
-                                        json=flask_request.get_json(), timeout=30)
+                                        json=flask_request.get_json(), timeout=autopilot.VLLM_CONTROL_TIMEOUT_S)
     return proxies.proxy_to_primary("vllm", "GET", "/vllm/server/svcconfig")
+@app.route("/api/vllm/settings/save", methods=["POST"])
+def vllm_settings_save():
+    if auth.effective_role() != "admin":
+        return jsonify({"ok": False, "error": "admin role required", "role_denied": True}), 403
+    return proxies.proxy_to_primary("vllm", "POST", "/vllm/settings/save", json={})
 @app.route("/api/vllm/lora/load", methods=["POST"])
 def vllm_lora_load():
     return proxies.proxy_to_primary("vllm", "POST", "/vllm/lora/load",
@@ -4454,6 +4459,7 @@ _AUDIT_LABELS: dict[str, str] = {
     "llama.server.restart": "Restarted the llama server", "llama.server.wake": "Woke the llama server",
     "vllm.server.start": "Started the vLLM server", "vllm.server.stop": "Stopped the vLLM server",
     "vllm.server.restart": "Restarted the vLLM server", "vllm.svcconfig": "Changed the vLLM server config",
+    "vllm.settings-save": "Saved the detected vLLM settings",
     "vllm.lora.load": "Loaded a vLLM LoRA adapter", "vllm.lora.unload": "Unloaded a vLLM LoRA adapter",
     "model.config.save": "Saved a model config", "model.config.delete": "Removed a model config",
     "model.profile.save": "Saved a model profile", "model.profile.activate": "Activated a model profile",
@@ -4564,6 +4570,7 @@ _AUDIT_ROUTES: list[tuple] = [
     ("POST",   re.compile(r"^/api/benchmark/live/baselines/recheck$"), "benchmark.recheck",  "tools.run"),
     ("POST",   re.compile(r"^/api/vllm/server/(?P<v>start|stop|restart)$"), "vllm.server.{v}", "vllm.server"),
     ("POST",   re.compile(r"^/api/vllm/server/svcconfig$"),            "vllm.svcconfig",     "vllm.server"),
+    ("POST",   re.compile(r"^/api/vllm/settings/save$"),               "vllm.settings-save", "config.server"),
     ("POST",   re.compile(r"^/api/vllm/lora/(?P<v>load|unload)$"),     "vllm.lora.{v}",      "vllm.server"),
     ("PUT",    re.compile(r"^/api/autopilot$"),                        "autopilot.toggle",   "autopilot.toggle"),
     ("POST",   re.compile(r"^/api/autopilot/proposals/(?P<t>[^/]+)/(?P<v>apply|dismiss)$"), "autopilot.proposal-{v}", "autopilot.proposal"),

@@ -736,6 +736,21 @@ describe('CView.actions', () => {
     expect(a.services[2]).toMatchObject({ status: 'ok', detail: 'mixtral', canRestart: true });
   });
 
+  it('vLLM starting and stopped read as such, and Restart is hidden when it cannot work (#1421)', () => {
+    const go = (state, settings, online = true) => CView.actions({ ...full,
+      vllm: { agent_id: 'v1', agent_online: online, vllm: { state, model: 'org/m', ...(settings ? { settings } : {}) } } });
+    const svc = (...a) => go(...a).services.find((s) => s.key === 'vllm');
+    expect(svc('starting', { controllable: true })).toMatchObject({ status: 'idle', detail: 'starting', canRestart: true });
+    expect(svc('stopped', { controllable: true })).toMatchObject({ status: 'idle', detail: 'stopped', canRestart: true });
+    expect(svc('running', { controllable: false })).toMatchObject({ status: 'ok', canRestart: false, noControl: true });
+    expect(svc('running').noControl).toBeFalsy();
+    expect(svc('starting', { controllable: true }, false)).toMatchObject({ status: 'down', detail: 'agent offline', canRestart: false });
+    expect(go('starting', { controllable: true }).models.find((r) => r.key === 'vllm').model).toBeNull();
+    const word = (state) => CView.glance({ vllm: { vllm: { state, model: 'org/m' } } }).providers[2];
+    expect(word('starting')).toMatchObject({ status: 'idle', detail: 'starting' });
+    expect(word('stopped')).toMatchObject({ status: 'idle', detail: 'stopped' });
+  });
+
   it('no LMS/vLLM rows when no capable agent exists (agent_id null)', () => {
     const a = CView.actions({ ...full,
       lms: { agent_id: null, agent_online: false },

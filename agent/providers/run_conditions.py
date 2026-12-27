@@ -12,9 +12,10 @@ import platform
 import re
 import subprocess
 import sys
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Optional
 
 log = logging.getLogger("llm-systems-agent.providers.run_conditions")
 
@@ -25,29 +26,174 @@ _SECRET_KV_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*(?:token|secret|key|passwor
 _URL_USERINFO_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://)[^/@\s]+@")
 
 
+# What the start-command editor shows instead of a secret value.
+SECRET_MASK = "********"
+# Secret flags in every spelling vLLM's parser takes: "_" for "-", and shortened --api-key and --hf-token.
+_FLAG_TEXT = (r"--api[-_]key[-_]file|--api[-_]k(?:ey?)?|--hf[-_]t(?:o(?:k(?:en?)?)?)?|-hft"
+              r"|--ssl[-_]key[-_]file|--admin[-_]key")
+_FLAG_NAME_RE = re.compile(_FLAG_TEXT)
+_FLAG_INSIDE_RE = re.compile(rf"(?:{_FLAG_TEXT})(?![\w-])")
+_UNCLOSED = r""""(?:\\.|[^"\\\r\n])*$|'(?:\\.|[^'\\\r\n])*$"""
+_QUOTED = r""""(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
+_WORD = rf"""(?:{_UNCLOSED}|(?:{_QUOTED}|\S)+)"""
+_ENV_NAME = r"(?:API_?KEY|_KEY|TOKEN|SECRET|PASSWORD|PASSWD)(?:_[A-Z0-9_]+)?="
+_VALUE_RE = re.compile(_WORD)
+# NAME=value rules: the value is one shell word, or runs to the closing quote when a quote stands before the name.
+_ASSIGN_RE = re.compile(rf"(?:{_FLAG_TEXT})(?![\w-])=|{_ENV_NAME}")
+_LINE_RES = tuple(re.compile(p, f) for p, f in (
+    (rf"""(--api[-_]k(?:ey?)?(?![\w-])["']?,?\s+)((?!["']?--){_WORD}(?:\s+(?!["']?-|[;|&>\]}}]){_WORD})*)""", 0),
+    (rf"""((?:{_FLAG_TEXT})(?![\w-])["']?,?\s+)((?!["']?--){_WORD})""", 0),
+    (rf"""((?:api[-_]key|hf[-_]token|admin[-_]key)["']?\s*[:=]\s*)(?!(?:None|null|True|False)\b)"""
+     rf"""(\[(?:{_QUOTED}|[^\]"'])*(?:\]|{_UNCLOSED})?|[bBrRuU]{{0,2}}(?:{_QUOTED}|{_UNCLOSED})|[^\s,)}}\]"']+)""",
+     re.IGNORECASE),
+    (r"""(Authorization["']?\s*[:=]\s*["']?Bearer\s+)([^\s"']+)""", re.IGNORECASE)))
+# More secrets than this in one line hide the rest of the line.
+_MAX_SPANS = 100
+
+
+def secret_flag(tok: str) -> str:
+    """The secret flag an argv element names, in its full spelling; '' for anything else."""
+    name = tok.partition("=")[0]
+    if not _FLAG_NAME_RE.fullmatch(name):
+        return ""
+    name = name.replace("_", "-")
+    if name == "-hft" or name.startswith("--hf-t"):
+        return "--hf-token"
+    return "--api-key" if "--api-key".startswith(name) else name
+
+
 def _redact_token(tok: str) -> "tuple[str, bool]":
     """(redacted token, hide-next) for one argv element."""
     flag, eq, _val = tok.partition("=")
-    if tok in _SECRET_FLAGS:
-        return tok, True
-    if (eq and flag in _SECRET_FLAGS) or _SECRET_KV_RE.match(tok):
+    if secret_flag(tok):
+        return (f"{flag}=***", False) if eq else (tok, True)
+    if _SECRET_KV_RE.match(tok):
         return f"{flag}=***", False
-    if any(f in tok for f in _SECRET_FLAGS):
+    if any(f in tok for f in _SECRET_FLAGS) or _FLAG_INSIDE_RE.search(tok):
         return "***", not eq
     return _URL_USERINFO_RE.sub(r"\1***@", tok), False
 
 
 def redact_args(args) -> list:
     """argv list with secret flag values, KEY=VALUE secrets and URL user:password parts replaced by ***."""
-    out, hide = [], False
+    out, hide, more = [], False, False
     for tok in [str(a) for a in (args or [])]:
-        if hide:
+        if hide or (more and not tok.startswith("-")):
             out.append("***")
             hide = False
             continue
         red, hide = _redact_token(tok)
+        more = hide and bool(re.search(r"--api[-_]k(?![\w-]*file)", tok))
         out.append(red)
     return out
+
+
+def _assigned_end(text: str, name_at: int, at: int) -> int:
+    """Where the value that starts at `at` ends: the closing quote when one opened before the name, else the word's end."""
+    start = name_at
+    while start and name_at - start < 80 and (text[start - 1].isalnum() or text[start - 1] in "_-"):
+        start -= 1
+    quote = text[start - 1] if start else ""
+    if quote not in ("'", '"'):
+        m = _VALUE_RE.match(text, at)
+        return m.end() if m else at
+    while at < len(text) and text[at] != quote:
+        at += 2 if text[at] == "\\" else 1
+    return min(at, len(text))
+
+
+def _secret_spans(text: str) -> "list[tuple[int, int]]":
+    """Start and end of each secret value in one line, unmerged; past _MAX_SPANS the rest of the line."""
+    spans: "list[tuple[int, int]]" = []
+    for rx in (_ASSIGN_RE, *_LINE_RES):
+        m, found = rx.search(text), 0
+        while m:
+            at = m.end() if rx is _ASSIGN_RE else m.start(2)
+            end = _assigned_end(text, m.start(), at) if rx is _ASSIGN_RE else m.end(2)
+            found += 1
+            if found > _MAX_SPANS:
+                spans.append((at, len(text)))
+                break
+            if text[at:end].strip("*'\", \t"):
+                spans.append((at, end))
+            m = rx.search(text, at)
+    return spans
+
+
+def redact_line(text: str, mark: str = "***") -> str:
+    """One line of text with the values of secret flags and variables replaced; any other line as it is."""
+    out, last = [], 0
+    spans = sorted(_secret_spans(text))
+    while spans:
+        at, end = spans.pop(0)
+        while spans and spans[0][0] < end:
+            end = max(end, spans.pop(0)[1])
+        out += [text[last:at], mark]
+        last = end
+    return "".join(out) + text[last:]
+
+
+def _secret_values(tokens: "list[str]") -> "list[tuple[int, str, tuple[str, int, int]]]":
+    """Secret values in argv: (index, text before the value, (flag, which use of it, which value))."""
+    out: "list[tuple[int, str, tuple[str, int, int]]]" = []
+    uses: "dict[str, int]" = {}
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        i += 1
+        flag, kv = secret_flag(tok), _SECRET_KV_RE.match(tok)
+        if not flag and not kv:
+            continue
+        name = flag or (kv.group(1) if kv else "")
+        use = uses[name] = uses.get(name, -1) + 1
+        if "=" in tok:
+            out.append((i - 1, tok.partition("=")[0] + "=", (name, use, 0)))
+            continue
+        n = 0
+        while i < len(tokens) and not tokens[i].startswith("-" if n else "--") and (not n or flag == "--api-key"):
+            out.append((i, "", (name, use, n)))
+            i, n = i + 1, n + 1
+    return out
+
+
+def mask_tokens(tokens: "list[str]") -> "list[str]":
+    """argv with every secret value replaced by SECRET_MASK, inside shell strings and JSON too."""
+    out = list(tokens)
+    for i, before, _where in _secret_values(tokens):
+        out[i] = before + SECRET_MASK
+    return [t if SECRET_MASK in t else redact_line(t, SECRET_MASK) for t in out]
+
+
+def restore_tokens(tokens: "list[str]", stored: "list[str]") -> "Optional[list[str]]":
+    """argv with each SECRET_MASK replaced by the stored argv's value in the same place.
+    None when a mask has no stored value, or when the flag has fewer values than stored."""
+    if not any(SECRET_MASK in t for t in tokens):
+        return list(tokens)
+    held = _secret_values(stored)
+    old = {where: stored[i][len(before):] for i, before, where in held}
+    new = _secret_values(tokens)
+    size = Counter(where[:2] for _i, _b, where in new)
+    total, old_total = Counter(where[0] for _i, _b, where in new), Counter(where[0] for where in old)
+    uses = Counter(name for name, _use in size)
+    old_size = Counter(where[:2] for where in old)
+    old_uses = Counter(name for name, _use in old_size)
+    out = list(tokens)
+    for i, before, where in new:
+        if tokens[i][len(before):] != SECRET_MASK:
+            continue
+        name = where[0]
+        if (where not in old or total[name] < old_total[name] or uses[name] < old_uses[name]
+                or size[where[:2]] < old_size[where[:2]]):
+            return None
+        out[i] = before + old[where]
+    whole: "dict[str, set[str]]" = {}
+    for i, masked in enumerate(mask_tokens(stored)):
+        if i not in {n for n, _b, _w in held}:
+            whole.setdefault(masked, set()).add(stored[i])
+    done = {i for i, _b, _w in new}
+    out = [next(iter(whole[t])) if i not in done and SECRET_MASK in t and len(whole.get(t, ())) == 1 else t
+           for i, t in enumerate(out)]
+    return None if any(SECRET_MASK in t for t in out) else out
 
 
 def redact_cmd(cmd: "str | None") -> "str | None":
@@ -79,7 +225,7 @@ def file_identity(path: "str | Path | None") -> "dict | None":
         size = p.stat().st_size
         digest = _ht_hash(p, size)
     except OSError as e:
-        log.debug("file identity %s: %s", p, e)
+        log.debug("file identity: %s", e.strerror)
         return None
     return {"file": p.name, "size_bytes": size, "hash": digest, "shards": _shard_count(p)}
 
@@ -111,7 +257,7 @@ def dir_identity(path: "str | Path | None") -> "dict | None":
         size = sum(w.stat().st_size for w in weights)
         digest = _ht_hash(cfg, cfg.stat().st_size)
     except OSError as e:
-        log.debug("dir identity %s: %s", p, e)
+        log.debug("dir identity: %s", e.strerror)
         return None
     return {"file": p.name, "size_bytes": size, "hash": digest, "shards": len(weights)}
 

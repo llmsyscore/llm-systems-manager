@@ -1,6 +1,8 @@
 """#472: executor behavior matrix + audit + routing side-effects."""
 from __future__ import annotations
+import shlex
 import sqlite3
+from types import SimpleNamespace
 import autopilot as ap
 from autopilot_planner import Action
 
@@ -79,6 +81,63 @@ def test_vllm_binary_rewrite_replaces_positional_leaves_flags():
 
 def test_vllm_binary_rewrite_none_when_head_too_short():
     assert ap._vllm_rewrite_model({"binary": "vllm"}, "/path/new") is None
+
+def _row(flag, value=None):
+    return {"flag": flag, "value": value, "bool": value is None}
+
+def test_rewrite_model_vllm_serve():
+    cur = {"binary": "/v/bin/vllm serve org/old", "args": [_row("--port", "8000"), _row("b=/y")]}
+    assert ap._vllm_rewrite_model(cur, "org/new") == {"binary": "/v/bin/vllm serve org/new", "args": cur["args"]}
+
+def test_rewrite_model_python_module():
+    for launcher in ("/v/bin/python -m vllm", "/v/bin/python /v/bin/vllm"):
+        cur = {"binary": launcher + " serve org/old", "args": [_row("--port", "1")]}
+        assert ap._vllm_rewrite_model(cur, "org/new") == {"binary": launcher + " serve org/new", "args": cur["args"]}
+
+def test_rewrite_model_flag():
+    for binary in ("/v/bin/python -m vllm.entrypoints.openai.api_server", "/v/bin/vllm serve", "/v/bin/python -m vllm serve"):
+        for old, new in ((_row("--model", "org/old"), _row("--model", "org/new")),
+                         (_row("--model=org/old"), _row("--model=org/new"))):
+            cur = {"binary": binary, "args": [_row("--port", "1"), old, _row("--x")], "editable": True}
+            assert ap._vllm_rewrite_model(cur, "org/new") == {
+                "binary": binary, "args": [_row("--port", "1"), new, _row("--x")]}
+            assert cur["args"][1] == old
+
+def test_rewrite_model_unknown_shape_returns_none():
+    port, model = _row("--port", "1"), _row("--model", "org/old")
+    for binary, args in (("/v/bin/python", [_row("-m", "vllm"), port]),
+                         ("/v/bin/python", [_row("-m", "vllm"), model]),
+                         ("/v/bin/vllm serve", [port, _row("org/old")]),
+                         ("/v/bin/vllm serve", [model, model]),
+                         ("/v/bin/vllm serve", [_row("--model")]),
+                         ("/v/bin/vllm serve a b", [port]),
+                         ("/v/bin/vllm chat org/old", [port]),
+                         ("", [])):
+        assert ap._vllm_rewrite_model({"binary": binary, "args": args, "editable": True}, "org/new") is None
+
+def test_rewrite_model_with_attached_values():
+    seqs, port = _row("--max-num-seqs=4"), _row("--port", "1")
+    cur = {"binary": "/v/bin/vllm serve", "args": [seqs, _row("org/old"), port], "editable": True}
+    assert ap._vllm_rewrite_model(cur, "org/new") is None
+    cur = {"binary": "/v/bin/vllm serve", "args": [seqs, _row("--model=org/old"), port], "editable": True}
+    assert ap._vllm_rewrite_model(cur, "org/new")["args"] == [seqs, _row("--model=org/new"), port]
+
+def test_rewrite_model_flag_needs_an_agent_that_keeps_every_token():
+    cur = {"binary": "/v/bin/vllm serve", "args": [_row("--model", "org/old")]}
+    assert ap._vllm_rewrite_model(cur, "org/new") is None
+
+def test_rewrite_model_keeps_spaces_in_the_launcher():
+    out = ap._vllm_rewrite_model({"binary": "'/my env/vllm' serve org/old", "args": []}, "/srv/my models/m")
+    assert shlex.split(out["binary"]) == ["/my env/vllm", "serve", "/srv/my models/m"]
+
+def test_vllm_svc_does_not_post_when_not_editable(monkeypatch):
+    calls = []
+    def call(_aid, method, path, body=None, timeout=None):
+        calls.append(method)
+        return SimpleNamespace(ok=True), {"ok": True, "binary": "/v/bin/vllm serve org/old", "args": [],
+                                          "editable": False, "reason": "Edit the service file by hand."}
+    monkeypatch.setattr(ap, "_prod_agent_call", call)
+    assert ap._prod_vllm_svc("a" * 32, "org/new") is False and calls == ["GET"]
 
 def _raise(*a, **k):
     raise RuntimeError("boom")

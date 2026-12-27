@@ -522,27 +522,51 @@
   // keep the banner up after a stop.
   const RT_MISSING = '<b>Bench runtime missing.</b> Measured stages will be skipped; install it to tune speed.';
   function runtimeMissing() { return !!(_pre && _pre.runtime && _pre.runtime.ok === false); }
+  // Keeps the banner in step with a vLLM server that is loading, and reopens the page once it answers.
+  let _vllmSt = null, _opens = 0;
+  const hostKey = () => prov() + '|' + (tagent() || '');
+  // Returns a check that is true once the page was opened again for another host.
+  function hostWatch() { const n = _opens, key = hostKey(); return () => n !== _opens && key !== hostKey(); }
+  const _follow = typeof vllmFollow === 'function' ? vllmFollow({
+    mod: 'toolsModAt', idle: () => !running(), want: () => !!(_vllmSt && _vllmSt.starting),
+    read: async () => {
+      if (await checkServer()) { await onOpen(); return true; }
+      return !!_vllmSt;
+    },
+  }) : { start() {}, stop() {} };
+  // Resolves true when a fresh answer says that the LM Studio or vLLM server is up.
   async function checkServer(pre) {
+    const left = hostWatch();
     const banner = $('atPreflight'), msg = $('atPreflightMsg'), btn = $('atStopBtn'), run = $('atRunBtn'), inst = $('atInstallBtn');
     if (!banner) return;
     if (inst) inst.style.display = 'none';
+    _vllmSt = null;
     if (hosted()) {
       // LM Studio stays up: the tuner unloads and reloads the model itself.
       let p = pre;
       if (!p) { try { p = await fetch(tq('/api/llm/autotune/preflight')).then(r => r.json()); } catch (_) { p = null; } }
+      if (left()) return false;
       if (p && p.ok) _pre = p;
       const srvUp = !!(p && p.ok && p.server && p.server.up);
+      let st = null;
+      if (!srvUp && isVllm() && typeof vllmServerStatus === 'function') {
+        st = vllmServerStatus(await fetch(tq('/api/vllm/metrics?light=1')).then(r => r.json()).catch(() => null));
+      }
+      if (left()) return false;
+      _vllmSt = st;
       banner.style.display = srvUp && !runtimeMissing() ? 'none' : '';
-      if (!srvUp && msg) msg.innerHTML = `<b>${esc(pd().server)} is not running.</b> Start it on the ${esc(pd().tab)} tab, then come back.`;
+      if (!srvUp && msg) msg.innerHTML = (st && st.text) || `<b>${esc(pd().server)} is not running.</b> ${(st && st.where) || `Start it on the ${esc(pd().tab)} tab, then come back.`}`;
       else if (runtimeMissing() && msg) { msg.innerHTML = RT_MISSING; if (inst) inst.style.display = ''; }
       if (btn) btn.style.display = 'none';
       if (run && !running()) run.disabled = !srvUp;
-      return;
+      return srvUp;
     }
     const up = await serverUp();
+    if (left()) return false;
     let active = false, helpBad = false;
     try {
       const p = pre || await fetch('/api/llm/autotune/preflight').then(r => r.json());
+      if (left()) return false;
       if (p && p.ok) { _pre = p; active = !!p.unit_active; helpBad = !!(p.help_valued && p.help_valued.ok === false); }
     } catch (_) {}
     if (up || active) {
@@ -622,6 +646,9 @@
     const L = typeof layout !== 'undefined' ? layout : null;
     if (L && L.atObjective) setObjective(L.atObjective); else setObjective(objective());
     if (running()) return;
+    _follow.stop();
+    _opens++;
+    const left = hostWatch();
     loadBuilds();
     if (opts && opts.retarget) { _sel = new Set(); _pre = null; _done = {}; _doneModel = null; setPane('Plan'); }
     const lms = hosted();
@@ -633,6 +660,7 @@
       lms ? Promise.resolve() : loadPeak(),
       lms ? Promise.resolve() : loadBatchHosts(),
     ]);
+    if (left()) return;
     _pre = pre && pre.ok ? pre : _pre;
     if (isVllm()) {
       const kb = $('atKvBudget'), g = _pre && _pre.config ? _pre.config.gpu_memory_utilization : null;
@@ -653,7 +681,10 @@
     syncCap();
     syncVerify();
     await checkServer(pre && pre.ok ? pre : null);
+    if (left()) return;
+    _follow.start();
     await resumeBatch();
+    if (left()) return;
     // A batch item on this host is watched from the Batch pane, not auto-attached.
     if (_pre && _pre.busy && !running() && !batchActive()) attach();
     const s = slot(); if (s) s.sync();
@@ -1475,17 +1506,58 @@
   function argsText(list) { return (list || []).map(r => (r.recommended === true || r.recommended === 'true') ? `--${r.key}` : `--${r.key} ${r.recommended}`).join(' '); }
   // Rewrites ExecStart flag rows for the selected vLLM recommendations (both --flag v and --flag=v forms).
   const VLLM_ALIASES = { '--speculative-config': ['-sc'], '--enable-prefix-caching': ['--no-enable-prefix-caching'] };
+  const VLLM_LIST_FLAGS = ['--api-key', '--served-model-name', '--lora-modules', '--logits-processors', '--ignore-patterns',
+    '--collect-detailed-traces', '--cudagraph-capture-sizes', '--allowed-media-domains', '--masked-token-ids',
+    '--numa-bind-nodes', '--numa-bind-cpus', '--device-ids', '--cpu-offload-params', '--offload-params',
+    '--lora-target-modules', '--kv-cache-dtype-skip-layers'];
+  // The flag at the end of rows that would take one more bare value, or null.
+  function vllmListOwner(rows) {
+    let bare = 0;
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const flag = String(rows[i].flag || '');
+      if (flag.startsWith('-') && flag.includes('=')) return null;
+      if (flag.startsWith('-')) return bare || VLLM_LIST_FLAGS.includes(flag.replace(/_/g, '-')) ? flag : null;
+      bare++;
+    }
+    return null;
+  }
+  // True when flag is an abbreviation or a dotted form of one of names.
+  function vllmOverrides(flag, names) {
+    const [base, ...rest] = flag.split('.');
+    return (base.length > 2 && base.startsWith('--') && names.some(n => n !== base && n.startsWith(base)))
+      || (rest.length > 0 && names.includes(base));
+  }
+  // Existing flags change in place, new ones go first, empty values drop the flag.
+  // Throws when that would move a bare row to another flag, or when another spelling of the flag would win.
   function vllmArgsWith(args, rows) {
-    const drop = new Set();
-    rows.forEach(r => { drop.add(r.flag); (VLLM_ALIASES[r.flag] || []).forEach(a => drop.add(a)); });
-    const out = (args || []).filter(a => !drop.has(String(a.flag || '').split('=')[0].replace(/_/g, '-')));
-    rows.forEach(r => {
+    const wanted = rows.map(r => {
       const v = r.value !== undefined ? r.value : r.recommended;
-      if (v === null || v === undefined || v === '') return;
-      if (r.flag === '--enable-prefix-caching') { out.push({ flag: (v === true || v === 'true') ? '--enable-prefix-caching' : '--no-enable-prefix-caching', value: null, bool: true }); return; }
-      out.push({ flag: r.flag, value: typeof v === 'object' ? JSON.stringify(v) : String(v), bool: false });
+      let row = null;
+      if (v !== null && v !== undefined && v !== '') {
+        row = r.flag === '--enable-prefix-caching'
+          ? { flag: (v === true || v === 'true') ? '--enable-prefix-caching' : '--no-enable-prefix-caching', value: null, bool: true }
+          : { flag: r.flag, value: typeof v === 'object' ? JSON.stringify(v) : String(v), bool: false };
+      }
+      return { names: [r.flag, ...(VLLM_ALIASES[r.flag] || [])], row, seen: false };
     });
-    return out;
+    // Splits a row whose flag has its value after "=" and also carries the next token.
+    const list = (args || []).flatMap(a => (/^-[^=]*=/.test(String(a.flag || '')) && !a.bool && a.value !== null && a.value !== undefined && a.value !== '')
+      ? [{ flag: a.flag, value: null, bool: true }, { flag: String(a.value), value: null, bool: true }] : [a]);
+    const out = [];
+    let dropped = null;
+    list.forEach(a => {
+      const flag = String(a.flag || ''), written = flag.split('=')[0], name = written.replace(/_/g, '-');
+      const beaten = flag.startsWith('-') && wanted.find(x => vllmOverrides(name, x.names));
+      if (beaten) throw new Error(`the start command also has ${written}, which vLLM uses instead of ${beaten.names[0]}; edit the service file by hand`);
+      const w = wanted.find(x => x.names.includes(name));
+      if (w && !w.row) { dropped = flag; return; }
+      const owner = dropped && !flag.startsWith('-') ? vllmListOwner(out) : null;
+      if (owner) throw new Error(`removing ${dropped} would make ${flag} a value of ${owner}; edit the service file by hand`);
+      if (w) w.seen = true;
+      out.push(w ? { ...w.row } : a);
+      dropped = null;
+    });
+    return wanted.filter(w => w.row && !w.seen).map(w => w.row).concat(out);
   }
   async function copyArgs() {
     const text = argsText(selectedRows());

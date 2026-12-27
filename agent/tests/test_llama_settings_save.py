@@ -237,6 +237,18 @@ def test_auto_enable_tick_turns_llama_on_when_a_server_appears(env, monkeypatch)
     assert llama.llama_auto_enable_tick() is False
 
 
+@pytest.mark.parametrize("role,want", [("vllm_host", "mixed"), ("lms_host", "mixed"), ("mixed", "mixed"),
+                                       ("system_only", "llama_host"), ("llama_host", "llama_host")])
+def test_auto_enable_tick_beside_another_provider(env, monkeypatch, role, want):
+    cfg, _ = env
+    cfg.LLAMA_ENABLED, cfg._auto_role, cfg.AGENT_ROLE = False, True, role
+    for name, value in {"_redetect_last": None, "_auto_enabled": False, "_detected": {}, "_detect_matched": set()}.items():
+        monkeypatch.setattr(llama, name, value)
+    monkeypatch.setattr(llama, "_detect_module", lambda: SimpleNamespace(detect=lambda cfg_port=None, **kw: _det(9931)))
+    monkeypatch.setattr(llama, "_maybe_start_sse_listener", lambda: None)
+    assert llama.llama_auto_enable_tick() is True and cfg.AGENT_ROLE == want
+
+
 def test_auto_enable_tick_is_inert_without_auto_role_or_server(env, monkeypatch):
     cfg, _ = env
     cfg.LLAMA_ENABLED = False

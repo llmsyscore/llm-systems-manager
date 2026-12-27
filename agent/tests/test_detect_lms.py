@@ -1,13 +1,18 @@
 """detect_lms: LM Studio process, port and lms detection driven by fake /proc trees."""
 from __future__ import annotations
 
+import contextlib
+import http.server
 import importlib.util
 import json
 import os
 import pwd
 import shlex
 import sys
+import threading
 from pathlib import Path
+
+import pytest
 
 _AGENT = Path(__file__).resolve().parent.parent
 _FIX = Path(__file__).resolve().parent / "fixtures" / "detect_lms"
@@ -333,3 +338,65 @@ def test_macos_args_mentioning_lmstudio_not_a_server(tmp_path, monkeypatch):
     assert asked == [["ps", "-axo", "pid=,user=,comm="]]
     assert d.running is False and d.candidates == []
     assert dl._is_lms("/usr/bin/tail") is False
+
+
+# ── plain /v1/models answers on ports LM Studio isn't known to hold ──
+
+def _models(*owners):
+    return json.dumps({"object": "list", "data": [{"id": f"m{i}", "owned_by": o} for i, o in enumerate(owners)]})
+
+
+@contextlib.contextmanager
+def _model_server(body, status=200):
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            self.send_header("Content-Length", str(len(body.encode())))
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield srv.server_port
+    finally:
+        srv.shutdown()
+        srv.server_close()
+        t.join(timeout=5)
+
+
+@pytest.mark.parametrize("body,status,counts", [
+    (_models("vllm", "vllm"), 200, False),
+    (_models("organization_owner", "organization_owner"), 200, True),
+    (_models("vllm", "organization_owner"), 200, True),
+    (_models(), 200, True), ("not json", 200, True), ("[]", 200, True), ('{"data": ["vllm"]}', 200, True),
+    (_models("organization_owner"), 404, False)])
+def test_fallback_port_answered_by_vllm_is_not_lm_studio(tmp_path, monkeypatch, body, status, counts):
+    _users(monkeypatch, tmp_path)
+    monkeypatch.setattr(dl, "_ps_output", lambda: _fx("ps_darwin.txt"))
+    with _model_server(body, status) as port:
+        monkeypatch.setattr(dl, "_FALLBACK_PORTS", ())
+        d = dl.detect(port_hint=port, proc_root=str(tmp_path / "noproc"), platform="darwin")
+        assert (d.running, d.port) == (True, port if counts else None)
+        assert dl._probe_v1_models(port) is (status == 200)
+
+
+def test_vllm_on_the_first_fallback_port_does_not_hide_lm_studio(tmp_path, monkeypatch):
+    _users(monkeypatch, tmp_path)
+    monkeypatch.setattr(dl, "_ps_output", lambda: _fx("ps_darwin.txt"))
+    with _model_server(_models("vllm")) as vllm, _model_server(_models("organization_owner")) as lms:
+        monkeypatch.setattr(dl, "_FALLBACK_PORTS", (vllm, lms))
+        assert dl.detect(proc_root=str(tmp_path / "noproc"), platform="darwin").port == lms
+
+
+def test_a_port_lm_studio_holds_counts_whatever_it_answers(tmp_path, monkeypatch):
+    with _model_server(_models("vllm")) as port:
+        monkeypatch.setattr(dl, "_FALLBACK_PORTS", (port,))
+        readable, unreadable = (300, "ana", {port}), (200, "ana", None)
+        for procs in ([readable, unreadable], [unreadable, readable]):
+            monkeypatch.setattr(dl, "_scan_ps", lambda procs=procs: procs)
+            d = dl.detect(agent_user="ana", platform="darwin")
+            assert (d.pid, d.port) == (300, port)

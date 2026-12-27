@@ -2,6 +2,8 @@
 context probe math, rejected candidates, budget stop, verify, cancel, ledger."""
 from __future__ import annotations
 
+import argparse
+import re
 import sys
 import types
 from pathlib import Path
@@ -142,7 +144,8 @@ def test_args_with_config_replaces_and_drops(vat):
     out = vat.args_with_config(ARGS, {"max_model_len": 4096, "max_num_seqs": 8, "enable_prefix_caching": False,
                                       "speculative_config": vat.NGRAM_SPEC, "kv_cache_dtype": "auto"})
     flags = [a["flag"] for a in out]
-    assert flags[:1] == ["--host"] and "--max-num-seqs=4" not in flags
+    assert flags == ["--kv-cache-dtype", "--speculative-config", "--no-enable-prefix-caching",
+                     "--host", "--max-model-len", "--max-num-seqs", "--gpu-memory-utilization"]
     assert {"flag": "--max-model-len", "value": "4096", "bool": False} in out
     assert {"flag": "--max-num-seqs", "value": "8", "bool": False} in out
     assert {"flag": "--no-enable-prefix-caching", "value": None, "bool": True} in out
@@ -155,6 +158,86 @@ def test_args_with_config_replaces_and_drops(vat):
     flags = [a["flag"] for a in out]
     assert "--speculative-config" not in flags and "--no-enable-prefix-caching" not in flags
     assert {"flag": "--gpu-memory-utilization", "value": "0.85", "bool": False} in out and flags.count("--gpu-memory-utilization") == 1
+
+
+def _rows(text):
+    """Arg rows from "--flag value" pieces separated by |."""
+    out = []
+    for piece in text.split("|"):
+        flag, _sep, value = piece.partition(" ")
+        out.append({"flag": flag, "value": value or None, "bool": not value})
+    return out
+
+
+@pytest.mark.parametrize("before,config,after", [
+    ("--max-num-seqs 4|org/m|--port 1", {"max_num_seqs": 8}, "--max-num-seqs 8|org/m|--port 1"),
+    ("--max_num_seqs 4|--port 1", {"max_num_seqs": 8}, "--max-num-seqs 8|--port 1"),
+    ("--max-num-seqs 4|--port 1|--max-num-seqs=5", {"max_num_seqs": 8}, "--max-num-seqs 8|--port 1|--max-num-seqs 8"),
+    ("--enable-prefix-caching|org/m", {"enable_prefix_caching": False}, "--no-enable-prefix-caching|org/m"),
+    ("--max-model-len 8k|--port 1", {"max_model_len": 8192}, "--max-model-len 8k|--port 1"),
+    ("--max-model-len=32768|--port 1", {"max_model_len": 32768}, "--max-model-len=32768|--port 1"),
+    ("--lora-modules a=/x|b=/y", {"max_num_seqs": 8}, "--max-num-seqs 8|--lora-modules a=/x|b=/y"),
+    ("--port 1|--max-num-seqs 4|org/m", {"max_num_seqs": None}, "--port 1|org/m"),
+    ("--lora-modules a=/x|--max-num-seqs 4|--port 1", {"max_num_seqs": None}, "--lora-modules a=/x|--port 1"),
+    ("--lora-modules=a=/x|--max-num-seqs 4|org/m", {"max_num_seqs": None}, "--lora-modules=a=/x|org/m"),
+    ("--max-num-seqs 4|org/m", {"max_num_seqs": None}, "org/m"),
+    ("--max-num-seqs=4|org/m|--port 1", {"max_num_seqs": 8}, "--max-num-seqs 8|org/m|--port 1"),
+    ("--max-num-seqs=4|org/m|--port 1", {"max_num_seqs": None}, "org/m|--port 1"),
+    ("-sc={}|org/m", {"speculative_config": None}, "org/m"),
+    ("--lora-modules=a=/x|org/m|--max-num-seqs 4|b", {"max_num_seqs": None}, "--lora-modules=a=/x|org/m|b"),
+    ("--middleware a|--max-num-seqs 4|org/m", {"max_num_seqs": None}, "--middleware a|org/m"),
+    ("--max-num-batched-tokens 9|--max 1", {"kv_cache_dtype": "fp8"}, "--kv-cache-dtype fp8|--max-num-batched-tokens 9|--max 1"),
+    ("--kv-cache-dtype-skip-layers 1|--port 1", {"kv_cache_dtype": "fp8"},
+     "--kv-cache-dtype fp8|--kv-cache-dtype-skip-layers 1|--port 1")])
+def test_args_with_config_keeps_every_other_row_in_place(vat, before, config, after):
+    assert vat.args_with_config(_rows(before), config) == _rows(after)
+
+
+@pytest.mark.parametrize("before", [
+    "--lora-modules a=/x|--max-num-seqs 4|org/m", "--lora_modules a=/x|b=/y|--max-num-seqs 4|org/m",
+    "--new-list a|b|--max-num-seqs 4|org/m", "--device_ids 0|--max-num-seqs 4|org/m", "--served-model-name a|--max-num-seqs 4|--max-model-len 8|org/m"])
+def test_args_with_config_refuses_to_move_a_bare_row_to_a_list_flag(vat, before):
+    with pytest.raises(ValueError, match="org/m"):
+        vat.args_with_config(_rows(before), {"max_num_seqs": None, "max_model_len": None})
+
+
+@pytest.mark.parametrize("row,key", [
+    ("--max-model-l 8192", "max_model_len"), ("--max-model-l=8192", "max_model_len"), ("--max_model_l 8192", "max_model_len"),
+    ("--gpu-memory 0.5", "gpu_memory_utilization"), ("--no-enable-prefix", "enable_prefix_caching"),
+    ("--speculative-config.method x", "speculative_config"), ("--speculative_config.method=a.b", "speculative_config"),
+    ("-sc.method x", "speculative_config"), ("--speculative-conf.method x", "speculative_config")])
+@pytest.mark.parametrize("drop", [False, True])
+def test_args_with_config_refuses_a_spelling_that_would_win(vat, row, key, drop):
+    value = None if drop else {"max_model_len": 4096, "gpu_memory_utilization": 0.8, "enable_prefix_caching": True,
+                               "speculative_config": vat.NGRAM_SPEC}[key]
+    name = row.split()[0].split("=")[0]
+    with pytest.raises(ValueError, match=re.escape(name) + ".*" + re.escape(vat.FLAGS[key])):
+        vat.args_with_config(_rows("--port 1|" + row), {key: value})
+    other = "max_num_seqs"
+    assert vat.args_with_config(_rows(row), {other: 8}) == _rows("--max-num-seqs 8|" + row)
+
+
+def test_no_tuned_flag_is_an_abbreviation_of_another(vat):
+    names = [*vat.FLAGS.values(), *(a for al in vat._ALIASES.values() for a in al)]
+    assert not [(a, b) for a in names for b in names if a != b and b.startswith(a)]
+
+
+def test_argparse_gives_an_attached_value_only_that_value():
+    p = argparse.ArgumentParser()
+    p.add_argument("model", nargs="?")
+    p.add_argument("--lora-modules", nargs="+")
+    p.add_argument("-sc", "--speculative-config")
+    ns = p.parse_args(["--lora-modules=a", "org/m", "-sc={}"])
+    assert (ns.lora_modules, ns.model, ns.speculative_config) == (["a"], "org/m", "{}")
+    assert p.parse_args(["--lora-modules", "a", "org/m"]).lora_modules == ["a", "org/m"]
+
+
+def test_list_flags_match_the_dashboard(vat):
+    js = Path(__file__).resolve().parents[2] / "llm-systems-manager" / "frontend" / "js" / "autotune.js"
+    if not js.is_file():
+        pytest.skip("dashboard sources not present")
+    text = js.read_text().split("const VLLM_LIST_FLAGS = [", 1)[1].split("]", 1)[0]
+    assert set(re.findall(r"'(--[a-z-]+)'", text)) == vat.LIST_FLAGS
 
 
 def test_compute_recommended_max_len(vat):

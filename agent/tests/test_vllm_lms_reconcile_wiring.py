@@ -21,6 +21,11 @@ def vllm(monkeypatch):
                                      VLLM_API_URL="http://x:8000", VLLM_LORA_ENABLED=True),
         check_bearer=lambda *a, **k: None))
     monkeypatch.setattr(mod.subprocess, "run", lambda *a, **k: _Proc())
+    monkeypatch.setattr(mod, "_last_det", {})
+    monkeypatch.setattr(mod, "_unit_info", lambda unit: {"load_state": "loaded"})
+    monkeypatch.setattr(mod, "_unit_info_invalidate", lambda: None)
+    monkeypatch.setattr(mod._shared, "wrapper_version", lambda w: 0)
+    monkeypatch.setattr(mod._shared, "wrapper_baked_unit_path", lambda w: "/etc/systemd/system/vllm.service")
     return mod
 
 

@@ -1,6 +1,6 @@
 // #880: Autotune module — dims state, plan card, estimate, stream plumbing, stepper.
 import { describe, it, expect, vi } from 'vitest';
-import { srcFile, runHarness, flush, QUEUE_SLOT_STUB, TOOLS_GATE_SRC, TOOLS_GATE_BODY, toolsGateFeed } from './helpers/harness.js';
+import { srcFile, runHarness, flush, QUEUE_SLOT_STUB, TOOLS_GATE_SRC, TOOLS_GATE_BODY, toolsGateFeed, fnSrc, blockSrc } from './helpers/harness.js';
 
 const INDEX = srcFile('index.html');
 // The real module markup, so ids and classes cannot drift from index.html.
@@ -1275,6 +1275,98 @@ async function openedVllm() {
   return win;
 }
 
+describe('AT vLLM server states (#1421)', () => {
+  const banner = async (vllm) => {
+    const pre = { ...VLLM_PRE, server: { up: false, models: [], loaded_id: null }, models: [] };
+    const win = runHarness({ sources: [LAYOUT, STUBS, fnSrc(srcFile('js/foundation.js'), '_esc'),
+      blockSrc(srcFile('js/vllm.js'), '// ===== vLLM settings notices (#1421) begin', '// ===== vLLM settings notices (#1421) end'),
+      srcFile('js/lib/spread.js'), srcFile('js/autotune.js')], bodyHtml: BODY,
+      bootstrap: VLLM_BOOT + ` window.__pre = ${JSON.stringify(pre)}; const _f = window.fetch;
+        window.fetch = (u, o) => String(u).startsWith('/api/vllm/metrics') ? Promise.resolve({ ok: true, json: () => Promise.resolve(${JSON.stringify({ agent_online: true, vllm })}) }) : _f(u, o);` });
+    win.AT.onOpen();
+    for (let i = 0; i < 8; i++) await flush();
+    expect(win.document.getElementById('atPreflight').style.display).toBe('');
+    expect(win.document.getElementById('atRunBtn').disabled).toBe(true);
+    return win.document.getElementById('atPreflightMsg').textContent;
+  };
+  it('says what the server is doing and how to start it', async () => {
+    expect(await banner({ state: 'starting', settings: { controllable: true } })).toBe('vLLM server is starting. Loading a model can take several minutes.');
+    expect(await banner({ state: 'stopped', settings: { controllable: true } })).toBe('vLLM server is not running. Start it on the vLLM tab, then come back.');
+    expect(await banner({ state: 'down', settings: { controllable: false, container: true } })).toBe('vLLM server is not running. Start it with Docker.');
+    expect(await banner({ state: 'running', settings: { controllable: true, needs_key: true } })).toContain('needs an API key');
+    expect(await banner({ state: 'down' })).toBe('vLLM server is not running. Start it on the vLLM tab, then come back.');
+  });
+  const following = async () => {
+    const down = { ...VLLM_PRE, server: { up: false, models: [], loaded_id: null }, models: [] };
+    const win = runHarness({ sources: [LAYOUT, STUBS, fnSrc(srcFile('js/foundation.js'), '_esc'),
+      blockSrc(srcFile('js/vllm.js'), '// ===== vLLM settings notices (#1421) begin', '// ===== vLLM settings notices (#1421) end'),
+      srcFile('js/lib/spread.js'), srcFile('js/autotune.js')], bodyHtml: BODY,
+      bootstrap: VLLM_BOOT + ` window.__pre = ${JSON.stringify(down)}; window.__v = { state: 'starting', settings: { controllable: true } };
+        window.__due = []; const _st = window.setTimeout.bind(window); window.setTimeout = (f, ms) => (ms === 5000 ? window.__due.push(f) : _st(f, ms));
+        const _f = window.fetch;
+        window.fetch = (u, o) => String(u).startsWith('/api/vllm/metrics') ? Promise.resolve({ ok: true, json: () => Promise.resolve({ agent_online: true, vllm: window.__v }) }) : _f(u, o);` });
+    const settle = async () => { for (let i = 0; i < 12; i++) await flush(); };
+    win.document.getElementById('toolsModAt').style.display = 'block';
+    win.AT.onOpen(); await settle();
+    return { win, settle };
+  };
+  it('follows a starting server and reopens with its model once it answers', async () => {
+    const { win, settle } = await following();
+    expect(win.__due, 'after open').toHaveLength(1);
+    win.__due.shift()(); await settle();
+    expect(win.__due).toHaveLength(1);
+    win.__pre = VLLM_PRE; win.__v = { state: 'running', settings: { controllable: true } };
+    win.__due.shift()(); await settle();
+    expect(win.document.getElementById('atPreflight').style.display).toBe('none');
+    expect(win.document.querySelectorAll('#atModelList .mc-toggle').length).toBeGreaterThan(0);
+    expect(win.__due).toHaveLength(0);
+  });
+  it('a failed read does not reopen the page from an old answer', async () => {
+    const { win, settle } = await following();
+    // One good answer is kept, then every preflight read fails while the server loads again.
+    win.__pre = VLLM_PRE;
+    win.__due.shift()(); await settle();
+    expect(win.__due).toHaveLength(0);
+    let opens = 0;
+    const f = win.fetch;
+    win.fetch = (u, o) => {
+      if (String(u).startsWith('/api/tools/runs')) opens++;
+      return String(u).startsWith('/api/llm/autotune/preflight') ? Promise.reject(new Error('x')) : f(u, o);
+    };
+    win.AT.onOpen(); await settle();
+    expect(win.__due).toHaveLength(1);
+    opens = 0;
+    for (let i = 0; i < 3; i++) { win.__due.shift()(); await settle(); }
+    expect(opens).toBe(0);
+    expect(win.document.getElementById('atPreflightMsg').textContent).toContain('is starting');
+  });
+  it('a late reply for the last host is dropped', async () => {
+    const { win, settle } = await following();
+    const f = win.fetch, held = [];
+    let host = 'V1';
+    win.toolsTarget = () => ({ provider: 'vllm', agent: host });
+    // The first host's reads wait; the second host answers at once.
+    win.fetch = (u, o) => {
+      if (!/autotune\/preflight|vllm\/metrics/.test(String(u)) || host !== 'V1') return f(u, o);
+      return new Promise(r => held.push(() => r({ ok: true, json: () => Promise.resolve(String(u).includes('metrics')
+        ? { agent_online: true, vllm: { state: 'starting', settings: { controllable: true } } }
+        : { ...VLLM_PRE, server: { up: false }, models: [] }) })));
+    };
+    win.__due.shift()(); await settle();
+    win.AT.onOpen(); await settle();
+    host = 'V2';
+    win.__pre = VLLM_PRE; win.__v = { state: 'running', settings: { controllable: true } };
+    win.AT.onOpen(undefined, { retarget: true }); await settle();
+    const shows = () => [win.document.getElementById('atPreflight').style.display, win.document.getElementById('atRunBtn').disabled,
+      win.document.querySelectorAll('#atModelList .mc-toggle').length > 0];
+    expect(shows()).toEqual(['none', false, true]);
+    expect(held.length).toBeGreaterThan(0);
+    for (let i = 0; i < 10 && held.length; i++) { held.shift()(); await settle(); }
+    expect(shows()).toEqual(['none', false, true]);
+    expect(win.__due).toHaveLength(0);
+  });
+});
+
 describe('AT vLLM target (#894)', () => {
   it('applies the vLLM stage maps, rows and labels', async () => {
     const win = await openedVllm();
@@ -1378,10 +1470,61 @@ describe('AT vLLM target (#894)', () => {
     const body = JSON.parse(opts.body);
     expect(body.restart).toBe(true);
     expect(body.binary).toBe('/opt/vllm/venv/bin/vllm serve org/model-8b');
-    expect(body.args).toEqual([{ flag: '--host', value: '127.0.0.1', bool: false }, { flag: '--enable-prefix-caching', value: null, bool: true },
-      { flag: '--max-model-len', value: '230400', bool: false },
-      { flag: '--speculative-config', value: '{"method":"ngram","num_speculative_tokens":5,"prompt_lookup_max":4}', bool: false }]);
+    expect(body.args).toEqual([{ flag: '--speculative-config', value: '{"method":"ngram","num_speculative_tokens":5,"prompt_lookup_max":4}', bool: false },
+      { flag: '--host', value: '127.0.0.1', bool: false }, { flag: '--max-model-len', value: '230400', bool: false },
+      { flag: '--enable-prefix-caching', value: null, bool: true }]);
     expect(win.document.getElementById('atRecMsg').textContent).toContain('restarted the vLLM server');
+  });
+
+  it('apply keeps every other start-command row in place (#1421)', async () => {
+    const win = await openedVllm();
+    const row = text => { const [flag, value] = text.split(' '); return { flag, value: value || null, bool: !value }; };
+    const seqs = value => [{ key: 'max_num_seqs', flag: '--max-num-seqs', value, recommended: String(value) }];
+    const run = (before, value) => win.AT.vllmArgsWith(before.map(row), seqs(value));
+    expect(run(['--max-num-seqs 4', 'org/m', '--port 1'], 8)).toEqual(['--max-num-seqs 8', 'org/m', '--port 1'].map(row));
+    expect(run(['--lora-modules a=/x', 'b=/y'], 8)).toEqual(['--max-num-seqs 8', '--lora-modules a=/x', 'b=/y'].map(row));
+    expect(run(['--port 1', '--max-num-seqs 4', 'org/m'], null)).toEqual(['--port 1', 'org/m'].map(row));
+    expect(() => run(['--lora-modules a=/x', '--max-num-seqs 4', 'org/m'], null)).toThrow(/org\/m/);
+    expect(() => run(['--new-list a', 'b', '--max-num-seqs 4', 'org/m'], null)).toThrow(/org\/m/);
+    expect(() => run(['--device-ids 0', '--max-num-seqs 4', 'org/m'], null)).toThrow(/org\/m/);
+    expect(run(['--middleware a', '--max-num-seqs 4', 'org/m'], null)).toEqual(['--middleware a', 'org/m'].map(row));
+    expect(run(['--lora-modules=a=/x', 'org/m', '--max-num-seqs 4', 'b'], null)).toEqual(['--lora-modules=a=/x', 'org/m', 'b'].map(row));
+    expect(run(['--max-num-seqs=4', 'org/m', '--port 1'], 8)).toEqual(['--max-num-seqs 8', 'org/m', '--port 1'].map(row));
+    expect(run(['--max-num-seqs=4', 'org/m', '--port 1'], null)).toEqual(['org/m', '--port 1'].map(row));
+    // An older agent sends the model as the value of the flag before it.
+    expect(run(['--max-num-seqs=4 org/m', '--port 1'], 8)).toEqual(['--max-num-seqs 8', 'org/m', '--port 1'].map(row));
+  });
+
+  it('apply refuses a flag spelling that would beat the tuned one (#1421)', async () => {
+    const win = await openedVllm();
+    const row = text => { const [flag, value] = text.split(' '); return { flag, value: value || null, bool: !value }; };
+    const run = (text, flag, value) => win.AT.vllmArgsWith([row(text)], [{ flag, value, recommended: '' }]);
+    [['--max-model-l 8192', '--max-model-len'], ['--max-model-l=8192', '--max-model-len'], ['--max_model_l 8192', '--max-model-len'],
+     ['--no-enable-prefix', '--enable-prefix-caching'], ['--speculative-config.method x', '--speculative-config'],
+     ['--speculative_config.method=a.b', '--speculative-config'], ['-sc.method x', '--speculative-config'],
+     ['--speculative-conf.method x', '--speculative-config']].forEach(([text, flag]) => {
+      expect(() => run(text, flag, 'v')).toThrow(text.split(/[ =]/)[0]);
+      expect(() => run(text, flag, null)).toThrow(flag);
+      expect(run(text, '--max-num-seqs', 8)).toEqual([row('--max-num-seqs 8'), row(text)]);
+    });
+    expect(run('--kv-cache-dtype-skip-layers 1', '--kv-cache-dtype', 'fp8')).toHaveLength(2);
+  });
+
+  it('a refused apply tells the operator why and sends nothing (#1421)', async () => {
+    const win = await openedVllm();
+    win.__svc = { ok: true, binary: '/v/bin/vllm serve org/model-8b', args: [{ flag: '--max-model-l', value: '8192', bool: false }] };
+    win.AT.onEvent({ type: 'model_done', model_id: 'org/model-8b', ok: true, provider: 'vllm', objective: 'balanced', mode: 'tune', stages: [], verify: { ok: true, seconds: 60 },
+      before: { decode_tps: 20, ctx: 4096 }, after: { decode_tps: 24, ctx: 230400 }, base_config: { max_model_len: 8192 },
+      changes: [{ key: 'max_model_len', flag: '--max-model-len', current: '8192', recommended: '230400', value: 230400, source: 'measured', evidence: 'x', selected: true }] });
+    win.AT.onEvent({ type: 'done', ok: true, cancelled: false, count: 1 });
+    await flush();
+    const res = await win.AT.apply();
+    expect(res).toEqual({ ok: false, step: 'write server config' });
+    const msg = win.document.getElementById('atRecMsg').textContent;
+    expect(msg).toContain('--max-model-l');
+    expect(msg).toContain('service file by hand');
+    expect(win.document.getElementById('atApplyBtn').disabled).toBe(false);
+    expect(win.__fetches.some(([u, o]) => u.startsWith('/api/vllm/server/svcconfig') && o && o.method === 'POST')).toBe(false);
   });
 
   it('an operator sees that applying needs an admin and apply() refuses (#1208)', async () => {

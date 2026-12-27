@@ -88,6 +88,20 @@ describe('companion DOM contract', () => {
     }
   });
 
+  it('Restart is left out for a server the agent cannot control (#1421)', () => {
+    const start = js.lastIndexOf('render(vm) {', js.indexOf("$('modelsGatedNote').hidden")), end = js.indexOf('// One row per provider;', start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    const els = { modelsGatedNote: {}, modelsServices: document.createElement('div') };
+    const render = new Function('$', 'esc', `return function ${js.slice(start, end)} }`)((id) => els[id], String);
+    render({ services: [{ key: 'vllm', name: 'vLLM', status: 'ok', detail: 'running', noControl: true, canRestart: false },
+      { key: 'llama', name: 'llama', status: 'ok', detail: 'awake', canRestart: true }] });
+    const [locked, free] = els.modelsServices.querySelectorAll('.arow');
+    expect(locked.textContent).toContain('vLLM');
+    expect(locked.querySelector('button')).toBeNull();
+    expect(free.querySelector('button[data-svc="llama"]').disabled).toBe(false);
+  });
+
   it('the Tower screen exposes the controller contract ids and is gated on the Tower state', () => {
     for (const id of ['scr-tower', 'towerChips', 'towerInsCount', 'towerHistory', 'towerNew', 'towerConv', 'towerBody',
       'towerIns', 'towerInsList', 'towerAsk', 'towerInput', 'towerSend', 'towerStop', 'towerBadge']) {

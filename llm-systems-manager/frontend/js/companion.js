@@ -1001,7 +1001,8 @@
         `<div class="arow"><span class="pstat ${s.status}"></span>`
         + `<div class="atxt"><div class="an">${esc(s.name)}</div>`
         + `<div class="ad">${esc(s.detail)}</div></div>`
-        + `<button class="btn" data-svc="${esc(s.key)}"${s.canRestart ? '' : ' disabled'}>Restart</button></div>`).join('');
+        + (s.noControl ? '' : `<button class="btn" data-svc="${esc(s.key)}"${s.canRestart ? '' : ' disabled'}>Restart</button>`)
+        + '</div>').join('');
       // One row per provider; llama keeps the swap sheet, the others pin/unpin.
       $('modelsLoaded').innerHTML = (vm.models || []).map((r) =>
         `<div class="arow wrap"><div class="atxt"><div class="an">${esc(r.model || 'No model')}</div>`

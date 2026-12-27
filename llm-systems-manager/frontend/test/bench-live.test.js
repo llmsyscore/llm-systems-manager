@@ -1,6 +1,6 @@
 // #879: Live benchmark module — presets, sweep parsing, estimate, deltas, knee, mode switch.
 import { describe, it, expect, vi } from 'vitest';
-import { srcFile, runHarness, flush, QUEUE_SLOT_STUB } from './helpers/harness.js';
+import { srcFile, runHarness, fnSrc, blockSrc, flush, QUEUE_SLOT_STUB } from './helpers/harness.js';
 
 const BODY = `
   <div class="mc-seg" id="benchModeSeg"><button data-mode="live" class="on">Live</button><button data-mode="offline">Offline</button></div>
@@ -76,9 +76,13 @@ const STUBS = `
 
 const QUEUED = { ok: true, queued: true, job_id: 'j1', position: 1, wait_for: 'Autotune on gpu-01' };
 
-function boot(bootstrap = '') {
-  return runHarness({ sources: [LAYOUT, STUBS, srcFile('js/bench-live.js')], bodyHtml: BODY, bootstrap });
+function boot(bootstrap = '', extra = []) {
+  return runHarness({ sources: [LAYOUT, STUBS, ...extra, srcFile('js/bench-live.js')], bodyHtml: BODY, bootstrap });
 }
+
+// The vLLM notice block of vllm.js, which words the server states (#1421).
+const VLLM_NOTICES = [fnSrc(srcFile('js/foundation.js'), '_esc'),
+  blockSrc(srcFile('js/vllm.js'), '// ===== vLLM settings notices (#1421) begin', '// ===== vLLM settings notices (#1421) end')];
 
 // Same module with the run-to-run spread formatter loaded (#1301).
 function bootSpread(bootstrap = '') {
@@ -259,6 +263,250 @@ describe('BL vLLM target (#894)', () => {
     expect(win.__fetches.some(f => f[0] === '/api/vllm/server/start?provider=vllm&agent=V1')).toBe(true);
     expect(d.getElementById('blVllmStartBtn').style.display).toBe('none');
     expect(d.getElementById('blVllmPreflight').textContent).toContain('org/model-8b');
+  }, 10000);
+
+  const vllmDown = (vllm) => `window.__pre = { ok: true, provider: 'vllm', server: { up: false, models: [], loaded_id: null }, runtime: { python: '/p', script: '/s', script_status: 'ok' }, datasets: {}, benches: [] };
+      window.toolsTarget = () => ({ provider: 'vllm', agent: 'V1' });
+      window.toolsUrl = (p) => p + (p.indexOf('?') >= 0 ? '&' : '?') + 'provider=vllm&agent=V1';
+      window.__toasts = []; window._toastErr = m => window.__toasts.push(m);
+      const _f = window.fetch;
+      window.fetch = (u, o) => String(u).indexOf('/api/vllm/metrics') === 0
+        ? (window.__fetches.push([u, o]), Promise.resolve({ ok: true, json: () => Promise.resolve({ agent_online: true, vllm: ${JSON.stringify(vllm)} }) }))
+        : String(u).indexOf('/api/vllm/server/start') === 0 && window.__startReply
+        ? Promise.resolve({ ok: true, json: () => Promise.resolve(window.__startReply) }) : _f(u, o);`;
+  const vllmPage = async (vllm) => {
+    const win = boot(vllmDown(vllm), VLLM_NOTICES);
+    await win.BL.onOpen();
+    await flush();
+    const el = (id) => win.document.getElementById(id);
+    return { win, live: el('blPreflight').textContent, off: el('blVllmPreflight').textContent,
+             start: [el('blStartBtn').style.display, el('blVllmStartBtn').style.display] };
+  };
+
+  it('a vLLM server the dashboard cannot start has no Start button and says how to start it (#1421)', async () => {
+    const p = await vllmPage({ state: 'down', settings: { controllable: false, container: true } });
+    expect(p.win.__fetches.some(f => f[0] === '/api/vllm/metrics?light=1&provider=vllm&agent=V1')).toBe(true);
+    expect(p.start).toEqual(['none', 'none']);
+    expect(p.live).toContain('Start it with Docker.');
+    expect(p.off).toContain('Start it with Docker.');
+    const wrapped = await vllmPage({ state: 'stopped', settings: { controllable: false, control_reason: 'Use <b>systemctl</b>.' } });
+    expect(wrapped.start).toEqual(['none', 'none']);
+    expect(wrapped.off).toContain('vLLM server is stopped.');
+    expect(wrapped.off).toContain('Use <b>systemctl</b>.');
+  });
+
+  it('a vLLM server that is loading or wants a key is not called down (#1421)', async () => {
+    const p = await vllmPage({ state: 'starting', settings: { controllable: true } });
+    expect(p.live).toContain('vLLM server is starting. Loading a model can take several minutes.');
+    expect(p.off).not.toContain('is down');
+    expect(p.start).toEqual(['none', 'none']);
+    const key = await vllmPage({ state: 'running', settings: { controllable: true, needs_key: true } });
+    expect(key.off).toContain('vLLM server needs an API key.');
+    expect(key.start).toEqual(['none', 'none']);
+    const old = await vllmPage({ state: 'down' });
+    expect(old.off).toBe('vLLM server is down. Offline runs need the running server.');
+    expect(old.start).toEqual(['', '']);
+  });
+
+  // vllmPage with the 5 s timers held in __due, so the test decides when they fire.
+  const HOLD = `window.__due = []; const _st = window.setTimeout.bind(window), _ct = window.clearTimeout.bind(window);
+    window.setTimeout = (f, ms, ...a) => { if (ms !== 5000) return _st(f, ms === 3000 ? 0 : ms, ...a); const t = { f }; window.__due.push(t); return t; };
+    window.clearTimeout = t => { const i = window.__due.indexOf(t); if (i >= 0) window.__due.splice(i, 1); else _ct(t); };
+    window._activeTab = 'llm'; window._subTabState = { llm: 'tools' };`;
+  const followed = async (state) => {
+    const win = boot(vllmDown({ state, settings: { controllable: true } }).replace("vllm: {", "vllm: window.__v || {") + HOLD, [...VLLM_NOTICES, QUEUE_SLOT_STUB]);
+    await win.BL.onOpen(); await flush();
+    const settle = async () => { for (let i = 0; i < 6; i++) await flush(); };
+    return { win, settle, reads: () => win.__fetches.filter(f => f[0].indexOf('/api/benchmark/live/preflight') === 0).length,
+             fire: async () => { const t = win.__due.shift(); if (t) t.f(); await settle(); return !!t; },
+             text: () => win.document.getElementById('blPreflight').textContent };
+  };
+
+  it('follows a starting vLLM server until it answers (#1421)', async () => {
+    const p = await followed('starting');
+    expect(p.win.__due).toHaveLength(1);
+    await p.fire();
+    expect(p.reads()).toBe(2);
+    expect(p.win.__due).toHaveLength(1);
+    p.win.__pre = { ...p.win.__pre, server: { up: true, loaded_id: 'org/m', models: [], slots_idle: 1, slots_total: 1 } };
+    p.win.__v = { state: 'running', settings: {} };
+    await p.fire();
+    expect(p.text()).toContain('org/m');
+    expect(p.win.__due).toHaveLength(0);
+  });
+
+  it('does not follow a stopped server, except right after Start (#1421)', async () => {
+    const p = await followed('stopped');
+    expect(p.win.__due).toHaveLength(0);
+    p.win.__startReply = { ok: true };
+    await p.win.BL.startServer(); await p.settle();
+    expect(p.win.__due).toHaveLength(1);
+    const now = p.win.Date.now();
+    p.win.Date.now = () => now + 61000;
+    await p.fire();
+    expect(p.win.__due).toHaveLength(0);
+  });
+
+  it('stops following when the page is left, and goes on when it is shown again (#1421)', async () => {
+    const p = await followed('starting');
+    p.win._activeTab = 'overall';
+    await p.fire();
+    expect(p.reads()).toBe(1);
+    expect(p.win.__due).toHaveLength(0);
+    p.win._activeTab = 'llm';
+    p.win.document.dispatchEvent(new p.win.CustomEvent('lsm:tab', { detail: { tab: 'llm' } }));
+    await p.settle();
+    expect(p.reads()).toBe(2);
+    expect(p.win.__due).toHaveLength(1);
+  });
+
+  it('never reads twice at once, stops for a run, and gives up in the end (#1421)', async () => {
+    const p = await followed('starting');
+    const f = p.win.fetch; let open = 0, most = 0;
+    p.win.fetch = async (u, o) => { const pre = String(u).includes('/live/preflight'); if (pre) most = Math.max(most, ++open); const r = await f(u, o); await flush(); if (pre) open--; return r; };
+    p.win.__due.shift().f();
+    p.win.document.dispatchEvent(new p.win.CustomEvent('lsm:tab', { detail: {} }));
+    await p.settle();
+    expect(most).toBe(1);
+    let n = 0;
+    while (n < 400 && await p.fire()) n++;
+    expect(n).toBeGreaterThan(100);
+    expect(n).toBeLessThan(400);
+    const q = await followed('starting');
+    q.win.BL.setup();
+    await q.settle();
+    const before = q.reads();
+    await q.fire();
+    expect(q.reads()).toBe(before);
+  }, 30000);
+
+  it('Start stays off after an accepted Start until the state changes, or for a minute at most (#1421)', async () => {
+    const buttons = (p) => ['blStartBtn', 'blVllmStartBtn'].map(id => p.win.document.getElementById(id)).map(b => b.style.display === 'none' || b.disabled);
+    for (const state of ['stopped', 'down']) {
+      const p = await followed(state);
+      expect(buttons(p)).toEqual([false, false]);
+      p.win.__startReply = { ok: true };
+      await p.win.BL.startServer(); await p.settle();
+      expect(buttons(p)).toEqual([true, true]);
+      await p.fire();
+      expect(buttons(p)).toEqual([true, true]);
+      // Loading, then stopped again: the server gave up, so Start is back at once.
+      p.win.__v = { state: 'starting', settings: { controllable: true } };
+      await p.fire();
+      expect(buttons(p)).toEqual([true, true]);
+      p.win.__v = { state: 'stopped', settings: { controllable: true } };
+      await p.fire();
+      expect(buttons(p)).toEqual([false, false]);
+      // A state that never changes frees Start after a minute.
+      await p.win.BL.startServer(); await p.settle();
+      expect(buttons(p)).toEqual([true, true]);
+      const now = p.win.Date.now();
+      p.win.Date.now = () => now + 61000;
+      await p.fire();
+      expect(buttons(p)).toEqual([false, false]);
+    }
+  });
+
+  it('a refused Start can be tried again, and an install in between does not leave Start off (#1421)', async () => {
+    const p = await followed('stopped'), btn = p.win.document.getElementById('blStartBtn');
+    p.win.__startReply = { ok: false, error: 'x' };
+    await p.win.BL.startServer(); await p.settle();
+    expect(btn.disabled).toBe(false);
+    p.win.__startReply = { ok: true };
+    await p.win.BL.startServer(); await p.settle();
+    p.win.BL.setup(); await p.settle();
+    await p.fire();
+    expect(p.win.__due).toHaveLength(0);
+    p.win.__sse.onEvent({ type: 'setup_done', ok: true }); await p.settle();
+    expect(p.win.__due).toHaveLength(1);
+  });
+
+  it('a cancelled or lost install more than a minute after Start gives Start back (#1421)', async () => {
+    for (const end of [(p) => p.win.BL.cancel(), (p) => p.win.__sse.onLost()]) {
+      const p = await followed('stopped');
+      const start = () => ['blStartBtn', 'blVllmStartBtn'].map(id => p.win.document.getElementById(id).disabled);
+      p.win.__startReply = { ok: true };
+      await p.win.BL.startServer(); await p.settle();
+      p.win.BL.setup(); await p.settle();
+      await p.fire();
+      expect(p.win.__due).toHaveLength(0);
+      expect(start()).toEqual([true, true]);
+      const now = p.win.Date.now();
+      p.win.Date.now = () => now + 61000;
+      end(p); await p.settle();
+      expect(start()).toEqual([false, false]);
+      expect(p.text()).toContain('vLLM server is stopped.');
+    }
+  });
+
+  it('Run benchmark is off while vLLM wants an API key (#1421)', async () => {
+    for (const key_set of [false, true]) {
+      const { win, live, off } = await vllmPage({ state: 'running', settings: { controllable: true, needs_key: true, key_set } });
+      expect(['blRunBtn', 'blVllmRunBtn'].map(id => win.document.getElementById(id).disabled)).toEqual([true, true]);
+      expect(live).toContain('vLLM server needs an API key.');
+      expect(off).toContain('vLLM server needs an API key.');
+    }
+    // Running by the last sample, with nothing about a key: left as it was.
+    const { win } = await vllmPage({ state: 'running', settings: { controllable: true, needs_key: false } });
+    expect(win.document.getElementById('blRunBtn').disabled).toBe(false);
+  });
+
+  it('Run benchmark is off while vLLM is not running, and on again once it answers (#1421)', async () => {
+    const runs = (win) => ['blRunBtn', 'blVllmRunBtn'].map(id => win.document.getElementById(id).disabled);
+    for (const v of [{ state: 'stopped', settings: { controllable: true } }, { state: 'starting', settings: { controllable: true } },
+      { state: 'down', settings: { controllable: false, container: true } }]) {
+      const { win, live, off } = await vllmPage(v);
+      expect(runs(win), v.state).toEqual([true, true]);
+      expect(live).toMatch(/vLLM server is (stopped|starting|down)\./);
+      expect(off).toMatch(/vLLM server is (stopped|starting|down)\./);
+    }
+    const p = await followed('starting');
+    expect(runs(p.win)).toEqual([true, true]);
+    p.win.__slots.forEach(s => s.sync());
+    expect(runs(p.win)).toEqual([true, true]);
+    // A run on other hosts does not need this server.
+    const chip = p.win.document.querySelector('#blFleetTgl .bl-chip');
+    chip.click();
+    expect(runs(p.win)).toEqual([false, true]);
+    chip.click();
+    expect(runs(p.win)).toEqual([true, true]);
+    p.win.__pre = { ...p.win.__pre, server: { up: true, loaded_id: 'org/m', models: [], slots_idle: 1, slots_total: 1 } };
+    p.win.__v = { state: 'running', settings: { controllable: true } };
+    await p.fire();
+    expect(runs(p.win)).toEqual([false, false]);
+  });
+
+  it('Run benchmark stays as it was for older agents and the other servers (#1421)', async () => {
+    const runs = (win) => ['blRunBtn', 'blVllmRunBtn'].map(id => win.document.getElementById(id).disabled);
+    expect(runs((await vllmPage({})).win)).toEqual([false, false]);
+    expect(runs((await vllmPage({ state: 'down' })).win)).toEqual([false, false]);
+    for (const provider of ['lms', 'llama']) {
+      const win = boot(vllmDown({ state: 'stopped', settings: { controllable: true } }).replace("provider: 'vllm', agent", `provider: '${provider}', agent`), VLLM_NOTICES);
+      await win.BL.onOpen(); await flush();
+      expect(runs(win), provider).toEqual([false, false]);
+    }
+    // Leaving a stopped vLLM host frees the button for the next host.
+    const { win } = await vllmPage({ state: 'stopped', settings: { controllable: true } });
+    win.toolsTarget = () => ({ provider: 'llama', agent: null });
+    await win.BL.onOpen(undefined, { retarget: true }); await flush();
+    expect(runs(win)).toEqual([false, false]);
+  });
+
+  it('a slow or failed read never shows the last host state (#1421)', async () => {
+    const p = await followed('starting');
+    const f = p.win.fetch;
+    p.win.fetch = (u, o) => (String(u).includes('/live/preflight') ? Promise.reject(new Error('x')) : f(u, o));
+    await p.win.BL.onOpen(undefined, { retarget: true }); await p.settle();
+    expect(p.text()).toContain('is down');
+    expect(p.text()).not.toContain('is starting');
+  });
+
+  it('a refused start shows the reason (#1421)', async () => {
+    const { win } = await vllmPage({ state: 'stopped', settings: { controllable: true } });
+    win.__startReply = { ok: false, error: 'Unit my-vllm.service failed.' };
+    await win.BL.startServer();
+    expect(win.__toasts).toEqual(['Unit my-vllm.service failed.']);
+    expect(win.document.getElementById('blVllmStartBtn').disabled).toBe(false);
   }, 10000);
 
   it('re-attaches to an offline vLLM run that is already streaming (#1143)', async () => {

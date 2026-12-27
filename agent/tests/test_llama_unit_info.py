@@ -57,8 +57,14 @@ _pkg.__path__ = [str(_AGENT_ROOT / "providers")]
 sys.modules.setdefault("providers", _pkg)
 _spec = importlib.util.spec_from_file_location("providers.llama", _AGENT_ROOT / "providers" / "llama.py")
 llama = importlib.util.module_from_spec(_spec)
+_prev_llama = sys.modules.get("providers.llama")
 sys.modules["providers.llama"] = llama
 _spec.loader.exec_module(llama)
+# Puts back what was there, so later test files load their own copy.
+if _prev_llama is None:
+    del sys.modules["providers.llama"]
+else:
+    sys.modules["providers.llama"] = _prev_llama
 
 
 def _fx(name):

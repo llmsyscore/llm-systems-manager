@@ -250,7 +250,9 @@ def _llama_server_state(sample: dict) -> "str | None":
 
 
 def _vllm_answered(sample: dict) -> bool:
-    return (sample.get("vllm") or {}).get("state") == "running"
+    # A server that refuses the agent's requests for want of an API key names no models.
+    v = sample.get("vllm") or {}
+    return v.get("state") == "running" and not (v.get("settings") or {}).get("needs_key")
 
 
 def _lms_answered(sample: dict) -> bool:
@@ -1260,26 +1262,48 @@ def _prod_clear_host_pins(provider: str, agent_id: str, keep_model: str) -> None
 
 
 def _vllm_rewrite_model(cur: dict, model: str) -> "dict | None":
-    """Replace the ExecStart positional model (head_tokens[2], vllm.py's
-    autotune convention); args pass through. None if the head is too short."""
-    head_tokens = shlex.split(cur.get("binary", "") or "")
-    if len(head_tokens) <= 2:
+    """Start command with only the model changed: the positional after `serve`, else the
+    value of the single `--model` arg. None for any other shape."""
+    head = shlex.split(cur.get("binary", "") or "")
+    args = cur.get("args") or []
+    at = head.index("serve", 1) + 1 if "serve" in head[1:] else 0
+    if at and len(head) == at + 1:
+        head[at] = model
+        return {"binary": shlex.join(head), "args": args}
+    module = len(head) == 3 and head[1] == "-m" and head[2].startswith("vllm.")
+    # Changes --model only for agents that send "editable".
+    if "editable" not in cur or not (module or (at and len(head) == at)):
         return None
-    head_tokens[2] = model
-    return {"binary": " ".join(head_tokens), "args": cur.get("args") or []}
+    rows = [i for i, a in enumerate(args) if str(a.get("flag") or "").split("=", 1)[0] == "--model"]
+    if len(rows) != 1:
+        return None
+    row = args[rows[0]]
+    if "=" in row["flag"]:
+        new = {**row, "flag": f"--model={model}"}
+    elif row.get("value"):
+        new = {**row, "value": model}
+    else:
+        return None
+    return {"binary": shlex.join(head), "args": args[:rows[0]] + [new] + args[rows[0] + 1:]}
+
+
+# Longer than the agent takes to write a vLLM start command (15 s) and restart the service (180 s).
+VLLM_CONTROL_TIMEOUT_S = 200
 
 
 def _prod_vllm_svc(agent_id: str, model: str) -> bool:
-    """Rewrite the ExecStart positional model + restart in the same POST —
-    vLLM has no --model flag override; the positional is authoritative."""
+    """Change the model in the agent's vLLM start command and restart in the same POST."""
     r, cur = _prod_agent_call(agent_id, "GET", "/vllm/server/svcconfig")
     if r is None or not r.ok or not cur.get("ok"):
+        return False
+    if cur.get("editable") is False:
+        log.warning("autopilot: vLLM start command on %s can't be changed: %s", agent_id[:8], cur.get("reason"))
         return False
     rewritten = _vllm_rewrite_model(cur, model)
     if rewritten is None:
         return False
     body = {**rewritten, "restart": True}
-    r2, body2 = _prod_agent_call(agent_id, "POST", "/vllm/server/svcconfig", body, timeout=60)
+    r2, body2 = _prod_agent_call(agent_id, "POST", "/vllm/server/svcconfig", body, timeout=VLLM_CONTROL_TIMEOUT_S)
     return _agent_ok(r2, body2)
 
 

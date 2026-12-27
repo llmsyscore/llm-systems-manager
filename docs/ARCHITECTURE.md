@@ -174,6 +174,10 @@ The manager never dials LM Studio itself: every call goes to the agent on the LM
 
 The native chat API takes one `input` turn plus a `system_prompt`, chains history only through a server-stored `previous_response_id`, has no client-declared tools (only server-run plugin integrations), and validates `reasoning` against the model's own `allowed_options` — `off`/`on` for the Qwen, Gemma and Nemotron class models, the effort levels only for models whose chat template takes one. Tower's tool loop therefore stays on the OpenAI-compatible path. The Thinking levels are enforced there by the manager: Tower counts the reasoning tokens as they stream, stops at the level's budget (1k / 2k / 6k) when no answer has started, and makes one more call with thinking off that carries the notes so far; llama.cpp gets the same budget as a server-side stop instead. An LM Studio without the native API (404 on `/lms/native/models`) keeps every caller on the OpenAI-compatible path; the capability list is cached for five minutes per agent.
 
+### How the agent finds inference servers
+
+Each agent host has stdlib detectors in `agent/install/`, used by the install script, the .deb/.rpm packages and the running agent: `detect_llama.py` (llama.cpp), `detect_lms.py` (LM Studio) and `detect_vllm.py` (vLLM). The vLLM detector matches server processes and service start commands by their arguments, recognizes containers, and counts a port only when it answers as vLLM.
+
 ---
 
 ## Security Model

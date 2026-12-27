@@ -38,6 +38,7 @@ def ctx(mods, monkeypatch):
     monkeypatch.setattr(llama, "_bench_proc", None); monkeypatch.setattr(llama, "_bench_pgid", None)
     llama._bench_cancel_event.clear()
     monkeypatch.setattr(tools._shared, "post_tool_run", lambda *a, **k: None)
+    monkeypatch.setattr(vllm, "_unit_info", lambda unit: {})
     return c
 
 
@@ -232,6 +233,37 @@ def test_bench_run_one_end_to_end(mods, ctx, monkeypatch):
     assert md["run_id"] == llama._bench_replay.run_id and md["bench_tool"] == "vllm-bench-serve"
     assert events[-1] == {"type": "done", "ok": True, "cancelled": False}
     assert llama._bench_active is False and llama._bench_proc is None
+
+
+@pytest.mark.parametrize("url,helps,given,want", [
+    ("https://127.0.0.1:8000", ["  --insecure  Disable SSL"], [], 1),
+    ("https://127.0.0.1:8000", ["usage: groups only", "[--insecure] [--seed N]"], [], 1),
+    ("https://127.0.0.1:8000", ["no such flag", "--insecure-x"], [], 0),
+    ("https://127.0.0.1:8000", [None, None], [], 0),
+    ("https://127.0.0.1:8000", ["--insecure"], [{"flag": "--insecure"}], 1),
+    ("https://vllm.example:8000", ["--insecure"], [], 0),
+    ("http://127.0.0.1:8000", ["--insecure"], [], 0)])
+def test_bench_skips_the_certificate_check_only_on_this_computer(mods, ctx, monkeypatch, url, helps, given, want):
+    llama, _vllm, tools = mods
+    _fake_popen(tools, monkeypatch, SAMPLE)
+    monkeypatch.setattr(ctx.config, "VLLM_API_URL", url, raising=False)
+    answers, asked = iter(helps), []
+
+    def run(argv, **_kw):
+        if argv[1:3] != ["bench", "serve"]:
+            raise OSError("not faked")
+        asked.append(argv)
+        text = next(answers)
+        if text is None:
+            raise tools.subprocess.TimeoutExpired(argv, 1)
+        return SimpleNamespace(returncode=0, stdout=text, stderr="")
+    monkeypatch.setattr(tools.subprocess, "run", run)
+    assert tools._claim() is None
+    tools._bench_run_one("/opt/v/bin/vllm", "org/m", given)
+    start = [e for e in _events(llama) if e["type"] == "model_start"][0]
+    assert start["cmd"].split().count("--insecure") == want
+    if given or url != "https://127.0.0.1:8000":
+        assert asked == []
 
 
 def test_bench_model_done_carries_summary_and_posts_the_ledger_row(mods, ctx, monkeypatch):

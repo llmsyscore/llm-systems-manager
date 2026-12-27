@@ -164,6 +164,26 @@ def test_run_level_subprocess_reports_script_elapsed(bl):
     assert any(e["type"] == "line" and "loaded 2 samples" in e["text"] for e in events)
 
 
+LOOP = "127.0.0.1,localhost"
+
+
+@pytest.mark.parametrize("have,want", [
+    ({}, (LOOP, LOOP)), ({"no_proxy": "", "NO_PROXY": ""}, (LOOP, LOOP)),
+    ({"no_proxy": "a.example"}, (f"a.example,{LOOP}",) * 2), ({"NO_PROXY": "b.example"}, (f"b.example,{LOOP}",) * 2),
+    ({"no_proxy": "a.example", "NO_PROXY": "b.example"}, (f"a.example,{LOOP}", f"b.example,{LOOP}")),
+    ({"no_proxy": "localhost, 127.0.0.1"}, ("localhost,127.0.0.1",) * 2), ({"no_proxy": "*"}, ("*", "*"))])
+def test_the_bench_child_reaches_this_computer_without_a_proxy(bl, monkeypatch, have, want):
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.delenv(name, raising=False)
+    env = {**os.environ, "http_proxy": "http://127.0.0.1:1", **have}
+    before, own, events = dict(env), dict(os.environ), []
+    code = "import os; print(repr([os.environ.get(n) for n in ('no_proxy', 'NO_PROXY', 'http_proxy')]))"
+    bl.run_level_subprocess([sys.executable, "-c", code], env, events.append, "m", 1,
+                            threading.Event(), lambda p: None, lambda: None)
+    assert repr([*want, "http://127.0.0.1:1"]) in [e.get("text") for e in events]
+    assert env == before and dict(os.environ) == own
+
+
 def test_level_summary_tolerates_non_numeric_counts(bl):
     payload = {"summary": [{"category": "overall", "requests": "n/a", "failed": None,
                             "avg_pred_t_s": 10.0}],

@@ -15,6 +15,7 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
 from _best_effort import best_effort  # type: ignore[import-not-found]  # sibling at agent root
 from fastapi import Header, HTTPException, Query
@@ -37,6 +38,14 @@ def _ctx():
     return _v._require_ctx()
 
 
+def _unit() -> str:
+    return _v.with_suffix((_ctx().config.VLLM_SYSTEMD_UNIT or "").strip())
+
+
+def _read_exec() -> dict:
+    return _v.read_exec(_unit())
+
+
 def _url() -> str:
     return (_ctx().config.VLLM_API_URL or "").rstrip("/")
 
@@ -53,9 +62,9 @@ def _bench_resolve_bin() -> "tuple[Optional[str], Optional[str]]":
             return override, None
         return None, f"VLLM_BENCH_BIN not found: {override}"
     try:
-        head, _ = _v._parse_vllm_execstart(Path(_v._vllm_svc_file_path()).read_text())
-        if head:
-            cand = shlex.split(head)[0]
+        tokens = _read_exec()["tokens"]
+        if tokens:
+            cand = tokens[0]
             # Interpreter heads (python -m vllm ...) can't run "bench serve".
             if Path(cand).name == "vllm" and Path(cand).exists():
                 return cand, None
@@ -86,9 +95,65 @@ def _bench_build_cmd(binpath: str, api_url: str, model: str,
     return cmd
 
 
+def _bench_tls_switches(binpath: str, api_url: str, switches: list) -> list:
+    """--insecure for https on this computer's own address, when this vLLM's bench help lists the flag."""
+    if not _v.tls_args(api_url) or any(str(s.get("flag") or "").strip() == "--insecure" for s in switches):
+        return []
+    for ask in ("--help", "--help=all"):
+        try:
+            r = subprocess.run([binpath, "bench", "serve", ask], capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as e:
+            log.debug("vllm bench help: %s", e)
+            continue
+        if re.search(r"--insecure(?![\w-])", f"{r.stdout}\n{r.stderr}"):
+            return [{"flag": "--insecure"}]
+    return []
+
+
+def _bench_leaves_server(tokens: list) -> bool:
+    """True when the added bench arguments may send requests somewhere else than the vLLM address."""
+    flag = ""
+    for tok in tokens:
+        name, eq, value = tok.partition("=")
+        name = name.replace("_", "-")
+        if len(name) > 2 and "--base-url".startswith(name):
+            return True
+        if flag and not tok.startswith("/"):
+            return True
+        flag = name if len(name) > 2 and "--endpoint".startswith(name) else ""
+        if flag and eq:
+            if not value.startswith("/"):
+                return True
+            flag = ""
+    return False
+
+
+def _bench_env(cmd: list, url: str) -> dict:
+    """Popen arguments with the API key in the child's environment; {} without a key for this run."""
+    key = _v.auth_headers(url).get("Authorization", "").partition(" ")[2]
+    if not key or _bench_leaves_server(cmd[cmd.index("--result-filename") + 2:]):
+        return {}
+    env = {**os.environ, "OPENAI_API_KEY": key}
+    return {"env": _bl.direct_env(env, urlsplit(url).hostname or "") if _v._is_here(url) else env}
+
+
+def _shown_switches(switches: list) -> list:
+    """Bench switches with secret values hidden."""
+    out = []
+    for s in (s for s in switches if isinstance(s, dict)):
+        value = s.get("value")
+        if run_conditions.secret_flag(str(s.get("flag") or "").strip()) and value not in (None, ""):
+            value = "***"
+        elif isinstance(value, str):
+            value = _v.hide_secrets(value)
+        out.append({k: _v.hide_secrets(v) if k == "flag" and isinstance(v, str) else value if k == "value" else v
+                    for k, v in s.items()})
+    return out
+
+
 def _bench_extract_extra(data: dict) -> dict:
     """Scalar fields only — drops per-request arrays from the result JSON."""
-    return {k: v for k, v in data.items()
+    return {k: _v.hide_secrets(v) if isinstance(v, str) else v for k, v in data.items()
             if isinstance(v, (int, float, str, bool))}
 
 
@@ -100,12 +165,12 @@ def _bench_summary(extra: dict) -> dict:
 
 
 def _bench_model_done(model, ok, rc, cancelled, error, extra, switches=None, conditions=None) -> None:
-    summary = _bench_summary(extra or {})
+    summary, error = _bench_summary(extra or {}), _v.hide_secrets(error) if error else error
     _ll._bench_put({"type": "model_done", "ok": ok, "rc": rc, "cancelled": cancelled, "error": error,
                     "model_id": model, "run_id": _ll._bench_replay.run_id, **summary,
                     "conditions": conditions})
     _shared.post_tool_run(_ctx(), "benchmark", "vllm", _ll._bench_replay.run_id, model, ok,
-                          {**summary, "switches": _shared.switch_map(switches or [])},
+                          {**summary, "switches": _shared.switch_map(_shown_switches(switches or []))},
                           conditions=conditions)
 
 
@@ -126,11 +191,13 @@ def _bench_run_one(binpath: str, model: str, switches: list) -> None:
     cond = conditions = None
     tmpdir = tempfile.mkdtemp(prefix="vllm-bench-")
     try:
-        cmd = _bench_build_cmd(binpath, _url(), model, switches, tmpdir)
-        _ll._bench_put({"type": "model_start", "model": model, "cmd": " ".join(shlex.quote(t) for t in cmd)})
+        url = _url()
+        cmd = _bench_build_cmd(binpath, url, model, switches + _bench_tls_switches(binpath, url, switches), tmpdir)
+        _ll._bench_put({"type": "model_start", "model": model, "cmd": _shown_cmd(cmd)})
         with best_effort("vllm bench: conditions start", log=log):
             cond = run_conditions.start(conditions_facts(model), *run_conditions.samples())
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True,
+                                **_bench_env(cmd, url))
         try: _ll._bench_pgid = os.getpgid(proc.pid)
         except Exception: _ll._bench_pgid = proc.pid
         _ll._bench_proc = proc
@@ -141,7 +208,7 @@ def _bench_run_one(binpath: str, model: str, switches: list) -> None:
             for raw in iter(proc.stdout.readline, ""):
                 if _ll._bench_cancel_event.is_set():
                     break
-                line = _shared.ANSI_RE.sub("", raw).rstrip()
+                line = _v.hide_secrets(_shared.ANSI_RE.sub("", raw).rstrip())
                 if line:
                     _ll._bench_put({"type": "line", "text": line})
             if _ll._bench_cancel_event.is_set():
@@ -158,7 +225,8 @@ def _bench_run_one(binpath: str, model: str, switches: list) -> None:
         if rc == 0 and not cancelled and error is None:
             try:
                 extra = _bench_extract_extra(json.loads(Path(tmpdir, "result.json").read_text()))
-                _ll._bench_put({"type": "result", "model_id": model, "extra": extra, "switches": switches,
+                _ll._bench_put({"type": "result", "model_id": model, "extra": extra,
+                                "switches": _shown_switches(switches),
                                 "run_id": _ll._bench_replay.run_id})
                 ok = True
             except Exception as e:
@@ -205,9 +273,27 @@ def _claim(kind: str = "live") -> Optional[dict]:
     return None
 
 
+def _open_shim(url: str) -> "_shim.Shim":
+    """The timings shim in front of vLLM, with vLLM's key and certificate rule for its calls."""
+    headers = _v.auth_headers(url)
+    keyed: "dict[str, Any]" = {"headers": lambda: _v.auth_headers(url)} if headers else {}
+    sh = _shim.Shim(url, native=False, label="vLLM", **keyed)
+    sh.extra = {**_shared.key_args(headers, _v._is_here(url)), **_v.tls_args(url)}
+    if keyed:
+        sh.session.hooks["response"].append(lambda r, *_a, **_k: _v.note_answer(r.status_code, r.request.headers))
+    if _v.tls_args(url):
+        sh.session.verify = False
+    return sh
+
+
+def _not_serving(why: str) -> dict:
+    """The refusal when /v1/models lists nothing: what to do about the API key, else why."""
+    return {"ok": False, "error": (_v.key_note() or _v.NEEDS_KEY) if _v._needs_key else why}
+
+
 def _served_ids() -> list:
     try:
-        r = _v._get_session().get(f"{_url()}/v1/models", timeout=3)
+        r = _v.api_request("get", "/v1/models", 3)
         if r.ok:
             return [m.get("id") for m in ((r.json() or {}).get("data") or []) if isinstance(m, dict) and m.get("id")]
     except Exception:
@@ -222,7 +308,7 @@ def vllm_bench_run(body: dict, authorization: Optional[str] = Header(default=Non
         raise HTTPException(status_code=400, detail="switches must be a list")
     served = _served_ids()
     if not served:
-        return {"ok": False, "error": "vLLM server is not running — start it before benchmarking"}
+        return _not_serving("vLLM server is not running — start it before benchmarking")
     model = (body.get("model") or "").strip() or served[0]
     binpath, err = _bench_resolve_bin()
     if not binpath:
@@ -258,12 +344,8 @@ DEFAULT_MAX_NUM_SEQS = 256
 
 
 def _unit_args() -> list:
-    """Flag list parsed from the unit's ExecStart; [] when the unit file is absent."""
-    try:
-        _head, args = _v._parse_vllm_execstart(Path(_v._vllm_svc_file_path()).read_text())
-        return args
-    except (OSError, ValueError):
-        return []
+    """Arg rows of the unit's start command; [] when it can't be read."""
+    return _v.split_exec(_read_exec()["tokens"])[1]
 
 
 def _arg_value(args: list, flag: str) -> Optional[str]:
@@ -295,7 +377,7 @@ def _spec_of(args: list) -> Optional[dict]:
 
 def _requests_running() -> int:
     with best_effort("vllm tools: metrics", log=log):
-        m = _v._get_session().get(f"{_url()}/metrics", timeout=3)
+        m = _v.api_request("get", "/metrics", 3)
         if m.ok:
             n = _v._fam_sum(_v._parse_prom_families(m.text), "vllm:num_requests_running")
             return int(n) if n is not None else 0
@@ -304,24 +386,21 @@ def _requests_running() -> int:
 
 def _build() -> str:
     with best_effort("vllm tools: version", log=log):
-        r = _v._get_session().get(f"{_url()}/version", timeout=3)
+        r = _v.api_request("get", "/version", 3)
         if r.ok:
             return str((r.json() or {}).get("version") or "")[:64]
     return ""
 
 
+def _shown_cmd(tokens: list) -> str:
+    """argv as one command line with secrets hidden."""
+    return _v.hide_secrets(shlex.join(run_conditions.redact_args(tokens)))
+
+
 def _unit_cmdline() -> Optional[str]:
-    """The unit's ExecStart head and flags re-joined; None when the unit file is absent."""
-    try:
-        head, args = _v._parse_vllm_execstart(Path(_v._vllm_svc_file_path()).read_text())
-    except (OSError, ValueError):
-        return None
-    if head is None:
-        return None
-    tokens = shlex.split(head)
-    for a in args:
-        tokens += [a["flag"]] if a.get("bool") else [a["flag"], str(a.get("value"))]
-    return shlex.join(run_conditions.redact_args(tokens))
+    """The unit's start command with secrets hidden; None when it can't be read."""
+    tokens = _read_exec()["tokens"]
+    return _shown_cmd(tokens) if tokens else None
 
 
 def _snapshot_dir(model_id: str) -> Optional[Path]:
@@ -432,7 +511,7 @@ def vllm_bench_live_run(body: dict, authorization: Optional[str] = Header(defaul
         return {"ok": False, "error": "Another benchmark or autotune is in progress"}
     server = _bench_server()
     if not server["up"]:
-        return {"ok": False, "error": "vLLM server is not running"}
+        return _not_serving("vLLM server is not running")
     if not any(m.get("id") == req["model_id"] for m in server["models"]):
         return {"ok": False, "error": f"vLLM does not serve {req['model_id']}"}
     rt = _ll._bench_live_runtime()
@@ -449,7 +528,7 @@ def _bench_run_shimmed(req: dict, server: dict, python: str, script: str) -> Non
     """The live run behind the timings shim in streaming mode: vLLM reports no prefill/decode timings."""
     started = False
     try:
-        with _shim.Shim(server["url"], native=False, label="vLLM") as sh:
+        with _open_shim(server["url"]) as sh:
             srv = dict(server, url=sh.url, lms_url=server["url"], timings="shim")
             _ll._bench_put({"type": "line", "model_id": req["model_id"],
                             "text": "[vllm] timings: OpenAI streaming marks (first token / last token)"})
@@ -484,8 +563,7 @@ _AT_ERR_MSG_RE = re.compile(r"\b[A-Za-z]+Error: \S")
 _AT_CONC_GRACE_S = 8.0
 _AT_FATAL_TAIL_LINES = 20
 READY_WAIT_S = 60.0
-# systemctl restart waits for the stop (TimeoutStopSec, 90 s by default) before the start.
-RESTART_TIMEOUT_S = 180
+RESTART_TIMEOUT_S = _v.RESTART_TIMEOUT_S
 _autotune_thread: Optional[threading.Thread] = None
 
 
@@ -546,7 +624,8 @@ def _at_watch_journal(unit: str, timeout_s: float, step: str,
             line = _shared.ANSI_RE.sub("", raw).rstrip()
             if not line:
                 continue
-            _ll._autotune_put({"type": "line", "text": line})
+            shown = _v.hide_secrets(line)
+            _ll._autotune_put({"type": "line", "text": shown})
             m = _AT_MAX_CONC_RE.search(line)
             if m:
                 res["max_conc"] = float(m.group(2))
@@ -565,7 +644,7 @@ def _at_watch_journal(unit: str, timeout_s: float, step: str,
             if res["outcome"] == "fatal":
                 # A traceback's message line follows its "raise" line; keep the message.
                 if _AT_ERR_MSG_RE.search(line):
-                    res["fatal_line"] = line[:300]
+                    res["fatal_line"] = shown[:300]
                     m = _AT_DERIVED_MAX_RE.search(line)
                     if m:
                         res["derived_max"] = _at_num(m.group(1))
@@ -575,7 +654,7 @@ def _at_watch_journal(unit: str, timeout_s: float, step: str,
                     break
                 continue
             if res["outcome"] != "kv" and _AT_FATAL_RE.search(line):
-                res.update(outcome="fatal", fatal_line=line[:300])
+                res.update(outcome="fatal", fatal_line=shown[:300])
                 m = _AT_DERIVED_MAX_RE.search(line)
                 if m:
                     res["derived_max"] = _at_num(m.group(1))
@@ -607,7 +686,7 @@ def _at_wait_ready(timeout_s: float = READY_WAIT_S) -> Optional[dict]:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline and not _ll._autotune_cancel_event.is_set():
         try:
-            r = _v._get_session().get(f"{_url()}/v1/models", timeout=3)
+            r = _v.api_request("get", "/v1/models", 3)
             if r.ok:
                 data = (r.json() or {}).get("data") or []
                 if data:
@@ -640,24 +719,14 @@ def _at_restart_and_watch(unit: str, timeout_s: float, step: str) -> dict:
 
 
 def _head_model(head_tokens: list) -> Optional[str]:
-    """The served model from `vllm serve <model> …`."""
-    return head_tokens[2] if len(head_tokens) > 2 else None
-
-
-_TUNED_FLAGS = frozenset(_vat.FLAGS.values()) | frozenset(f for fs in _vat._ALIASES.values() for f in fs)
-
-
-def _norm(rows: list) -> tuple:
-    """Tuned flags as typed config values, the rest as order-free (flag, value) pairs."""
-    cfg = {k: _vat.cfg_str(v) for k, v in _vat.config_from_args(rows or []).items()}
-    rest = sorted((f, None if v is None else str(v)) for f, v in map(_vat._split_flag, rows or []) if f not in _TUNED_FLAGS)
-    return (tuple(sorted(cfg.items())), tuple(rest))
+    """The served model: the token after `serve` in the command head."""
+    return next(iter(head_tokens[head_tokens.index("serve") + 1:]), None) if "serve" in head_tokens else None
 
 
 def _first_model_row() -> dict:
     """The first /v1/models row, or {} when the server is unreachable."""
     with best_effort("vllm /v1/models row", log=log):
-        r = _v._get_session().get(f"{_url()}/v1/models", timeout=3)
+        r = _v.api_request("get", "/v1/models", 3)
         if r.ok:
             data = (r.json() or {}).get("data") or []
             if data and isinstance(data[0], dict):
@@ -665,8 +734,19 @@ def _first_model_row() -> dict:
     return {}
 
 
-def _flag_text(a: dict) -> str:
-    return f"{a.get('flag')} {a['value']}" if a.get("value") not in (None, "") else str(a.get("flag"))
+def _shown_args(args: list) -> str:
+    """Arg rows as text with secrets hidden."""
+    return _v.hide_secrets(" ".join(run_conditions.redact_args(_shared.build_svcconfig_tokens([], args))))
+
+
+_EDITED_ERR = ("The start command was changed during the run. The change was kept and auto-tune stopped. "
+               "Restart the vLLM server to use it.")
+
+
+def _edited(unit: str, known: tuple) -> bool:
+    """True when the unit's start command can be read and is none of the known token lists."""
+    cur = _v.read_exec(unit)
+    return bool(cur["ok"]) and cur["tokens"] not in known
 
 
 class _VllmBackend:
@@ -679,6 +759,10 @@ class _VllmBackend:
         self.bench_url, self.load_timeout_s = bench_url, float(load_timeout_s)
         self._n = 0
         self.dirty = False
+        self.orig = _shared.build_svcconfig_tokens(self.head_tokens, self.orig_args)
+        self.wrote: "Optional[list]" = None
+        self.left: "Optional[list]" = None
+        self.edited = False
 
     def drafts(self) -> list:
         return []
@@ -698,13 +782,26 @@ class _VllmBackend:
         t0 = time.monotonic()
         if _ll._autotune_cancel_event.is_set():
             return {"ok": False, "error": "cancelled"}
-        args = _vat.args_with_config(self.orig_args, config)
+        try:
+            args = _vat.args_with_config(self.orig_args, config)
+        except ValueError as e:
+            return {"ok": False, "rejected": True, "error": str(e)}
+        if _edited(self.unit, (self.orig, self.wrote, self.left)):
+            self.edited = True
+            raise RuntimeError(_EDITED_ERR)
         _ll._autotune_put({"type": "line", "model_id": self.model_id,
-                           "text": "[autotune] restart with " + " ".join(_flag_text(a) for a in args)})
+                           "text": "[autotune] restart with " + _shown_args(args)})
+        before = _v.read_exec(self.unit)["tokens"]
         r = _v._svcconfig_write(self.head_tokens, args)
+        tokens = _shared.build_svcconfig_tokens(self.head_tokens, args)
+        if tokens and (r.get("ok") or _v.agent_dropin_is(self.unit, tokens)):
+            self.wrote, self.left = tokens, None
+            self.dirty = tokens != self.orig
         if not r.get("ok"):
-            return {"ok": False, "error": str(r.get("error") or "svcconfig write failed")[:300]}
-        self.dirty = _norm(args) != _norm(self.orig_args)
+            after = _v.read_exec(self.unit)
+            self.left = after["tokens"] if after["ok"] else tokens
+            self.dirty = self.dirty or not after["ok"] or after["tokens"] != before
+            return {"ok": False, "error": _v.hide_secrets(str(r.get("error") or "svcconfig write failed"))[:300]}
         watch = _at_restart_and_watch(self.unit, self.load_timeout_s, "load")
         if watch["outcome"] == "cancelled":
             return {"ok": False, "error": "cancelled"}
@@ -735,21 +832,30 @@ class _VllmBackend:
         return _lt.stick_run(self.bench_url, self.model_id, self.run_id, self._n, measure)
 
 
-def _restore(head_tokens: list, orig_args: list) -> None:
-    """Puts the original ExecStart back and restarts the unit."""
+def _restore(head_tokens: list, orig_args: list, added: "Optional[list]" = None) -> None:
+    """Puts the original start command back and restarts the unit; a drop-in the run added is removed
+    while it still holds the added tokens."""
     _ll._autotune_put({"type": "line", "text": "[autotune] restoring the original server flags"})
-    r = _v._svcconfig_write(head_tokens, orig_args, restart=True, restart_timeout=RESTART_TIMEOUT_S)
+    unit = _unit()
+    if added and _v.agent_dropin_is(unit, added) and _v.remove_agent_dropin(unit):
+        r = _v._vllm_systemctl("restart", timeout=RESTART_TIMEOUT_S)
+    else:
+        r = _v._svcconfig_write(head_tokens, orig_args, restart=True, restart_timeout=RESTART_TIMEOUT_S)
     if not r.get("ok"):
         _ll._autotune_put({"type": "rollback_failed", "error": r.get("error") or "rollback restart failed"})
 
 
 def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
     run_id = _ll._autotune_run_id
-    unit = _ctx().config.VLLM_SYSTEMD_UNIT
+    unit = _unit()
     applied = False
     dirty = False
+    had_none = False
+    wrote = left = None
+    edited = False
     try:
-        with _shim.Shim(_url(), native=False, label="vLLM") as sh:
+        had_none = _v.no_agent_dropin(unit)
+        with _open_shim(_url()) as sh:
             rt = _ll._bench_live_runtime()
             env = {"run_id": run_id, "runtime": bool(rt["python"] and rt["script"]), "provider": "vllm"}
             try:
@@ -757,6 +863,7 @@ def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
                     if _ll._autotune_cancel_event.is_set():
                         break
                     backend = _VllmBackend(mid, run_id, unit, head_tokens, orig_args, sh.url, req["load_timeout_s"])
+                    backend.wrote, backend.left = wrote, left
                     cond = None
                     with best_effort("vllm autotune: conditions start", log=log):
                         cond = run_conditions.start(conditions_facts(mid), *run_conditions.samples())
@@ -765,22 +872,40 @@ def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
                     if isinstance(cond, dict):
                         env["conditions"] = cond
                         env["finish_conditions"] = lambda c=cond: run_conditions.finish(c, *run_conditions.samples())
-                    done = _vat.run_model(mid, req, backend, _ll._autotune_put, _ll._autotune_cancel_event.is_set, env)
+                    try:
+                        done = _vat.run_model(mid, req, backend, _ll._autotune_put, _ll._autotune_cancel_event.is_set, env)
+                    finally:
+                        dirty = dirty or backend.dirty
+                        wrote, left, edited = backend.wrote, backend.left, backend.edited
                     applied = applied or bool(done.get("applied"))
-                    dirty = dirty or backend.dirty
                     _shared.post_tool_run(_ctx(), "autotune", "vllm", run_id, mid, done["ok"], _vat.ledger_summary(done),
                                           conditions=done.get("conditions"))
+                    if edited:
+                        break
             finally:
                 # Restore even after a cancel: the cancel flag only stops measuring, not the rollback.
                 was_cancel = _ll._autotune_cancel_event.is_set()
                 _ll._autotune_cancel_event.clear()
-                if not applied and dirty:
+                known = (_shared.build_svcconfig_tokens(head_tokens, orig_args), wrote, left)
+                if applied and wrote and _edited(unit, (wrote,)):
+                    _ll._autotune_put({"type": "line", "text": "[autotune] the start command was changed after the tuned "
+                                                               "settings were applied and was kept"})
+                elif not applied and (dirty or (had_none and wrote)) and _edited(unit, known):
+                    _ll._autotune_put({"type": "line", "text": "[autotune] the start command was changed during the run and "
+                                                               "was kept, so the original was not restored. "
+                                                               "Restart the vLLM server to use it."})
+                elif not applied and dirty:
                     with best_effort("vllm autotune: restore ExecStart", log=log):
-                        _restore(head_tokens, orig_args)
+                        _restore(head_tokens, orig_args, wrote if had_none else None)
+                elif not applied and had_none and wrote:
+                    with best_effort("vllm autotune: remove the added drop-in", log=log):
+                        if _v.agent_dropin_is(unit, wrote) and not _v.remove_agent_dropin(unit):
+                            _restore(head_tokens, orig_args)
                 if was_cancel:
                     _ll._autotune_cancel_event.set()
         cancelled = _ll._autotune_cancel_event.is_set()
-        _ll._autotune_put({"type": "done", "ok": not cancelled, "cancelled": cancelled, "count": len(req["model_ids"])})
+        _ll._autotune_put({"type": "done", "ok": not cancelled and not edited, "cancelled": cancelled,
+                           "count": len(req["model_ids"]), **({"error": _EDITED_ERR} if edited else {})})
     except Exception as e:
         log.error("vllm autotune run error: %s", e, exc_info=True)
         _ll._autotune_put({"type": "done", "ok": False, "error": str(e)})
@@ -794,8 +919,11 @@ def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
 
 
 def _unit_active() -> bool:
+    unit = _unit()
+    if not unit:
+        return False
     try:
-        r = subprocess.run(["systemctl", "is-active", _ctx().config.VLLM_SYSTEMD_UNIT],
+        r = subprocess.run(["systemctl", "is-active", unit],
                            capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.SubprocessError):
         return False
@@ -821,23 +949,22 @@ def vllm_autotune_run(body: dict, authorization: Optional[str] = Header(default=
     served = _served_ids()
     if _vat.is_legacy(body):
         if not served:
-            return {"ok": False, "error": "vLLM server is not running — start it before auto-tune"}
+            return _not_serving("vLLM server is not running — start it before auto-tune")
         body = _vat.legacy_body(body, served[0])
     try:
         req = _vat.validate_request(body)
     except (ValueError, TypeError, AttributeError) as e:
         raise HTTPException(status_code=400, detail=str(e))
     if not served:
-        return {"ok": False, "error": "vLLM server is not running — start it before auto-tune"}
+        return _not_serving("vLLM server is not running — start it before auto-tune")
     missing = [m for m in req["model_ids"] if m not in served]
     if missing:
         return {"ok": False, "error": f"vLLM does not serve {missing[0]}"}
-    try:
-        head, args = _v._parse_vllm_execstart(Path(_v._vllm_svc_file_path()).read_text())
-    except OSError as e:
-        return {"ok": False, "error": f"service file unreadable: {e}"}
-    if head is None:
-        return {"ok": False, "error": "ExecStart line not found in service file"}
+    cur = _read_exec()
+    refused = _v.edit_refusal(cur)
+    if refused:
+        return {"ok": False, "error": refused}
+    head_tokens, args = _v.split_exec(cur["tokens"])
     with _ll._autotune_lock:
         if _ll._autotune_active or _ll._bench_active:
             return {"ok": False, "error": "Another benchmark or auto-tune is in progress"}
@@ -848,7 +975,7 @@ def vllm_autotune_run(body: dict, authorization: Optional[str] = Header(default=
         with _ll._autotune_cond:
             _ll._autotune_replay.start_run(_ll._autotune_run_id)
     global _autotune_thread
-    _autotune_thread = threading.Thread(target=_autotune_run_all, args=(req, shlex.split(head), args), daemon=True)
+    _autotune_thread = threading.Thread(target=_autotune_run_all, args=(req, head_tokens, args), daemon=True)
     _autotune_thread.start()
     return {"ok": True, "run_id": _ll._autotune_run_id}
 

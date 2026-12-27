@@ -28,6 +28,7 @@ const _SVC_ARG_DESCS = {
 
 let _svcBinary = '';
 let _svcArgs   = [];
+let _svcLocked = false;
 
 // Called by rendered inputs — updates _svcArgs without relying on closured index
 function _svcArgVal(i, val) { if (_svcArgs[i]) _svcArgs[i].value = val; }
@@ -42,13 +43,15 @@ function _renderSvcArgs() {
   // Build rows using DOM so no innerHTML attribute-injection issues
   el.innerHTML = '';
   _svcArgs.forEach((a, i) => {
-    const desc = _SVC_ARG_DESCS[a.flag] || '';
+    const desc = _svcRows.desc(i) || _SVC_ARG_DESCS[a.flag] || '';
     const row = document.createElement('div');
     row.className = 'svcarg-row';
     const info = document.createElement('div');
-    info.innerHTML = `<div class="svcarg-flag">${_esc(a.flag)}</div><div class="svcarg-desc">${_esc(desc)}</div>`;
+    info.innerHTML = `<div class="svcarg-flag${a.positional ? ' no-flag' : ''}">${_esc(_svcRows.label(a))}</div><div class="svcarg-desc">${_esc(desc)}</div>`;
     const valWrap = document.createElement('div');
-    if (a.bool) {
+    if (a.positional || a._hidden != null) {
+      valWrap.appendChild(_svcRows.input(a));
+    } else if (a.bool) {
       valWrap.innerHTML = `<span class="mc-toggle on" style="pointer-events:none;"><span class="track"></span><span class="tlbl">flag only</span></span>`;
     } else {
       const inp = document.createElement('input');
@@ -56,9 +59,11 @@ function _renderSvcArgs() {
       inp.className = 'svcarg-val';
       inp.value = a.value ?? '';
       inp.placeholder = 'value';
+      inp.readOnly = _svcLocked;
       inp.addEventListener('input', () => { if (_svcArgs[i]) _svcArgs[i].value = inp.value; });
       valWrap.appendChild(inp);
     }
+    if (_svcLocked) { row.append(info, valWrap); el.appendChild(row); return; }
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'svcarg-del';
@@ -71,7 +76,7 @@ function _renderSvcArgs() {
 }
 
 function _svcDelArg(i) {
-  _svcArgs.splice(i, 1);
+  _svcRows.remove(i);
   _renderSvcArgs();
 }
 
@@ -117,29 +122,129 @@ function _svcConfigRoute() {
 }
 
 async function openServerConfig(provider) {
+  const turn = _svcRows.next();
   _svcProvider = provider === 'vllm' ? 'vllm' : 'llama';
   const _svcTitle = document.getElementById('svcConfigTitle');
   if (_svcTitle) _svcTitle.textContent = (_svcProvider === 'vllm' ? 'vLLM' : 'llama-server') + ' Startup Config';
-  document.getElementById('svcConfigStatus').textContent = 'Loading…';
+  const _stEl = document.getElementById('svcConfigStatus');
+  _stEl.style.color = '';
+  _stEl.textContent = 'Loading…';
   document.getElementById('svcArgList').innerHTML = '';
   document.getElementById('svcConfigBinary').textContent = '…';
   document.getElementById('svcConfigOverlay').classList.add('open');
+  _svcRows.lock(true, '');
   try {
     const d = await _jsonOrThrow(await fetch(_svcConfigRoute()));
+    if (!_svcRows.current(turn)) return;
     if (!d.ok) throw new Error(d.error);
     _svcBinary = d.binary;
-    _svcArgs   = (d.args || []).map(a => ({...a})); // shallow copy
+    _svcArgs   = _svcRows.load(d.args || []);
+    const fixed = d.editable === false;
+    _svcRows.lock(fixed, fixed ? d.reason || 'This start command cannot be changed from the dashboard.' : '');
     document.getElementById('svcConfigBinary').textContent = _svcBinary;
-    const _stEl = document.getElementById('svcConfigStatus');
-    _stEl.style.color = '';
     _stEl.textContent = d.source === 'drop-in'
       ? "Edits go to a small extra settings file; the package's service file is left alone." : '';
     _renderSvcArgs();
   } catch(e) {
+    if (!_svcRows.current(turn)) return;
     console.error('openServerConfig failed:', e);
-    document.getElementById('svcConfigStatus').textContent = 'Error: ' + e.message;
+    document.getElementById('svcConfigBinary').textContent = '';
+    _stEl.style.color = 'var(--crit)';
+    _stEl.textContent = 'Error: ' + e.message;
   }
 }
+
+// Server config rows: values without a flag, hidden keys, and the read-only state of the dialog.
+const _svcRows = (function () {
+  const MASK = '********';
+  let turns = 0;
+  // Numbers each opening of the dialog, so a late reply to an earlier one can be dropped.
+  function next() { return ++turns; }
+  function now() { return turns; }
+  function current(turn) { return turn === turns; }
+  const name = a => (a.positional ? '' : String(a.flag || '').split('=')[0]);
+  // Copies the agent's rows; _hidden holds what stands in front of a hidden vLLM key in its row.
+  function load(args) {
+    return args.map(a => {
+      const text = _text(a), hidden = _svcProvider === 'vllm' && (text === MASK || (_inFlag(a) && text.endsWith('=' + MASK)));
+      return hidden ? { ...a, _hidden: text.slice(0, -MASK.length) } : { ...a };
+    });
+  }
+  const _inFlag = a => !!a.positional || !!a.bool;
+  const _text = a => String((_inFlag(a) ? a.flag : a.value) ?? '');
+  function _set(a, text) { if (_inFlag(a)) a.flag = text; else a.value = text; }
+  function owner(i) {
+    for (let j = i - 1; j >= 0; j--) if (!_svcArgs[j].positional) return name(_svcArgs[j]);
+    return '';
+  }
+  function label(a) { return a.positional ? 'Value, no flag' : a._hidden != null ? name(a) : a.flag; }
+  function desc(i) {
+    const a = _svcArgs[i], after = a.positional ? owner(i) : '';
+    return [a.positional ? (after ? `Comes after ${after}` : 'Comes first in the start command') : '',
+      a._hidden != null ? ((name(a) || owner(i)).replace(/_/g, '-') === '--api-key' ? 'Hidden API key' : 'Hidden value') + (_svcLocked ? '' : '. Leave blank to keep it.') : ''].filter(Boolean).join(' · ');
+  }
+  // Text box of a value without a flag or a hidden key; a blank key box keeps the stored key.
+  function input(a) {
+    const inp = document.createElement('input'), secret = a._hidden != null;
+    inp.type = secret ? 'password' : 'text';
+    inp.className = 'svcarg-val';
+    inp.readOnly = _svcLocked;
+    inp.placeholder = secret ? 'Hidden' : 'value';
+    if (secret) inp.autocomplete = 'new-password';
+    const cur = _text(a);
+    inp.value = !secret ? cur : cur === a._hidden + MASK ? '' : cur.slice(a._hidden.length);
+    inp.addEventListener('input', () => _set(a, secret ? a._hidden + (inp.value || MASK) : inp.value));
+    return inp;
+  }
+  // Removes a row and marks the flagless values right under a removed flag.
+  function remove(i) {
+    const gone = _svcArgs[i];
+    if (!gone.positional) {
+      for (let j = i + 1; j < _svcArgs.length && _svcArgs[j].positional; j++) _svcArgs[j]._from = _svcArgs[j]._from || name(gone);
+    }
+    _svcArgs.splice(i, 1);
+    _notice(_warning());
+  }
+  // Names the values that lost their flag and the flag they now follow; '' when there are none.
+  function _warning() {
+    const groups = new Map();
+    _svcArgs.forEach((a, i) => {
+      if (!a._from) return;
+      const key = a._from + '\n' + owner(i);
+      if (!groups.has(key)) groups.set(key, { from: a._from, to: owner(i), values: [] });
+      groups.get(key).values.push(a._hidden != null ? 'hidden value' : a.flag);
+    });
+    return [...groups.values()].map(g => `You removed ${g.from}. The values under it (${g.values.join(', ')}) now belong to ${g.to || 'the start of the command'}. Remove them too before you save, unless you want that.`).join(' ');
+  }
+  function _notice(text) {
+    const el = document.getElementById('svcConfigNotice');
+    if (!el) return;
+    el.textContent = text;
+    el.style.display = text ? '' : 'none';
+  }
+  // Read-only hides everything that changes the command; text is shown above the rows.
+  function lock(on, text) {
+    _svcLocked = on;
+    const panel = document.querySelector('#svcConfigOverlay .svcconfig-panel'), close = document.getElementById('svcConfigCancel');
+    if (panel) panel.classList.toggle('svc-readonly', on);
+    if (close) close.textContent = on ? 'Close' : 'Cancel';
+    _notice(text);
+  }
+  // Why the rows cannot be saved; '' when they can.
+  function problem() {
+    return _svcArgs.some(a => a.positional && (!a.flag.trim() || a.flag.startsWith('-')))
+      ? 'A value without a flag cannot be blank or start with -. Remove the row, or add a flag below.' : '';
+  }
+  // Rows as the agent expects them, without the dialog's own marks.
+  function payload() { return _svcArgs.map(({ _hidden, _from, ...a }) => a); }
+  // Hides typed keys again and drops the warning once the agent has saved the rows.
+  function saved() {
+    _svcArgs.forEach(a => { if (a._hidden != null) _set(a, a._hidden + MASK); delete a._from; });
+    _notice('');
+    _renderSvcArgs();
+  }
+  return { next, now, current, load, label, desc, input, remove, lock, problem, payload, saved };
+})();
 
 function closeSvcConfig() {
   document.getElementById('svcConfigOverlay').classList.remove('open');
@@ -147,25 +252,39 @@ function closeSvcConfig() {
 
 async function saveSvcConfig(doRestart) {
   const statusEl = document.getElementById('svcConfigStatus');
+  if (_svcLocked) return;
+  const problem = _svcRows.problem();
+  if (problem) { statusEl.style.color = 'var(--crit)'; statusEl.textContent = problem; return; }
   statusEl.style.color = 'var(--warn)';
   statusEl.textContent = doRestart ? 'Saving and restarting…' : 'Saving…';
+  const turn = _svcRows.now(), provider = _svcProvider;
   try {
-    const r = await _jsonOrThrow(await fetch(_svcConfigRoute(), {
+    const resp = await fetch(_svcConfigRoute(), {
       method:  'POST',
       headers: {'Content-Type': 'application/json'},
-      body:    JSON.stringify({ binary: _svcBinary, args: _svcArgs, restart: doRestart }),
-    }));
-    if (!r.ok) throw new Error(r.error);
-    statusEl.style.color = 'var(--ok)';
-    statusEl.textContent = doRestart ? '✓ Saved and restarted.' : '✓ Saved. daemon-reload complete.';
+      body:    JSON.stringify({ binary: _svcBinary, args: _svcRows.payload(), restart: doRestart }),
+    });
+    const text = await resp.text();
+    let r = null;
+    try { r = JSON.parse(text); } catch (_) {}
+    if (!r || typeof r !== 'object') throw new Error(`HTTP ${resp.status}: ${text.replace(/<[^>]+>/g, ' ').trim().slice(0, 200) || 'no body'}`);
+    if (!resp.ok || !r.ok) throw new Error(String(r.error || r.detail || `HTTP ${resp.status}`));
+    if (_svcRows.current(turn)) {
+      _svcRows.saved();
+      statusEl.style.color = 'var(--ok)';
+      statusEl.textContent = doRestart ? '✓ Saved and restarted.' : '✓ Saved. daemon-reload complete.';
+    }
     if (doRestart) setTimeout(() => {
-      if (_svcProvider === 'vllm') { if (typeof fetchVllmMetrics === 'function') fetchVllmMetrics(); }
+      if (provider === 'vllm') { if (typeof fetchVllmMetrics === 'function') fetchVllmMetrics(); }
       else { pollServerState(); fetchMetrics(); }
     }, 4000);
   } catch(e) {
     console.error('saveSvcConfig failed:', e);
-    statusEl.style.color = 'var(--crit)';
-    statusEl.textContent = 'Error: ' + e.message;
+    if (_svcRows.current(turn)) {
+      statusEl.style.color = 'var(--crit)';
+      statusEl.textContent = 'Error: ' + e.message;
+    }
+    _toastErr(e.message);
   }
 }
 
