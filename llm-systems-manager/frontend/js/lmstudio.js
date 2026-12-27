@@ -474,13 +474,13 @@ async function lmsServerAction(action) {
     if (!ok) return;
   }
   const statusEl = document.getElementById('lmsCtrlStatus');
-  statusEl.style.color = 'var(--warn)';
+  statusEl.style.color = 'var(--warn-text)';
   statusEl.textContent = action === 'status' ? 'Checking...' : `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
   try {
     const r = await fetch(`/api/lmstudio/server/${action}`, {
       method: action === 'status' ? 'GET' : 'POST'
     }).then(r => r.json());
-    statusEl.style.color = r.ok ? 'var(--ok)' : 'var(--crit)';
+    statusEl.style.color = r.ok ? 'var(--good-text)' : 'var(--bad-text)';
     statusEl.textContent = r.output?.trim().split('\n')[0] || (r.ok ? 'OK' : r.error || 'failed');
     if (_lmsLogOpen && r.output) {
       const box = document.getElementById('lmsLogBox');
@@ -488,7 +488,7 @@ async function lmsServerAction(action) {
     }
     if (action !== 'status') setTimeout(fetchLMStudioMetrics, 2000);
   } catch(e) {
-    statusEl.style.color = 'var(--crit)';
+    statusEl.style.color = 'var(--bad-text)';
     statusEl.textContent = String(e);
   }
   setTimeout(() => { statusEl.textContent = ''; statusEl.style.color = 'var(--fg-dim)'; }, 12000);
@@ -530,8 +530,8 @@ function popOutLmsLog() {
   if (!win) { _toastErr('Pop-out blocked — allow pop-ups for this page.'); return; }
   win.document.write(`<!DOCTYPE html><html><head><title>LM Studio Server Log</title>
   <style>*{box-sizing:border-box;margin:0;padding:0;}body{background:#0a0a0a;color:#8a8;font-family:monospace;font-size:0.88em;display:flex;flex-direction:column;height:100vh;}
-  #toolbar{background:var(--bg);border-bottom:1px solid var(--bg-card-alt);display:flex;align-items:center;gap:10px;padding:8px 12px;flex-shrink:0;}
-  #toolbar span{color:var(--fg-dim);font-size:0.85em;}#log{flex:1;overflow-y:auto;padding:12px;white-space:pre-wrap;word-break:break-all;}</style>
+  #toolbar{background:#0a0a0b;border-bottom:1px solid #232327;display:flex;align-items:center;gap:10px;padding:8px 12px;flex-shrink:0;}
+  #toolbar span{color:#b4b4b9;font-size:0.85em;}#log{flex:1;overflow-y:auto;padding:12px;white-space:pre-wrap;word-break:break-all;}</style>
   </head><body><div id="toolbar"><span>LM Studio Server Log</span></div>
   <div id="log">${content.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</div>
   <script>document.getElementById('log').scrollTop=document.getElementById('log').scrollHeight;<\/script>

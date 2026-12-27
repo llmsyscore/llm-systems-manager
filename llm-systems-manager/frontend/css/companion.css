@@ -63,7 +63,7 @@ body.companion {
   place-items: center; width: 42px; height: 42px; border-radius: 50%;
   background: var(--bg-card); border: 1px solid var(--border-strong);
 }
-.ptr.armed .ptrspin { color: var(--ok); border-color: var(--ok); }
+.ptr.armed .ptrspin { color: var(--good-text); border-color: var(--ok); }
 .ptr.busy { opacity: 1; transform: translateY(0); }
 .ptr.busy .ptrspin { animation: cmp-spin .9s linear infinite; }
 @keyframes cmp-spin { to { transform: rotate(360deg); } }
@@ -161,7 +161,7 @@ body.companion {
 .prov .pr b, .arow .pr b { display: block; color: var(--fg); font-weight: 600; font-size: 14.5px; }
 .prov .pr b small, .arow .pr b small { font-size: 11px; font-weight: 400;
   color: var(--fg-muted); margin-left: 2px; }
-.prov .pr b.warn, .arow .pr b.warn { color: var(--warn); }
+.prov .pr b.warn, .arow .pr b.warn { color: var(--warn-text); }
 
 /* stat tiles */
 .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
@@ -184,7 +184,7 @@ body.companion {
 .mini .mv { font-family: var(--mono); font-size: 18px; font-weight: 600; flex: none; }
 .mini .mv small { font-size: 10.5px; color: var(--fg-muted); font-weight: 400; margin-left: 2px; }
 /* live headline crossed its warn threshold */
-.mini .mv.hot { color: var(--warn); }
+.mini .mv.hot { color: var(--warn-text); }
 .mini .mwrap { position: relative; margin: 7px 0 3px; }
 .mini svg { display: block; width: 100%; height: 34px; }
 /* Same treatment as the hero strip, at card scale. */
@@ -207,13 +207,13 @@ body.companion {
 .refreshbtn.busy { color: var(--accent); }
 .alert { display: flex; gap: 10px; padding: 13px 14px; }
 .sev { flex: none; width: 20px; text-align: center; font-size: 15px; line-height: 1.4; }
-.sev.crit { color: var(--crit); } .sev.warn { color: var(--warn); } .sev.ok { color: var(--ok); }
+.sev.crit { color: var(--bad-text); } .sev.warn { color: var(--warn-text); } .sev.ok { color: var(--good-text); }
 .sev.info { color: var(--accent); }
 .alert .am { font-size: 14px; font-weight: 600; line-height: 1.35; }
 .alert .aw { font-family: var(--mono); font-size: 11.5px; color: var(--fg-muted); margin-top: 3px; }
 .alert .amsg { font-size: 12.5px; color: var(--fg-muted); margin-top: 3px; line-height: 1.35; }
 .alert .sevword { font-family: var(--mono); font-size: 10.5px; letter-spacing: .1em; text-transform: uppercase; margin-top: 3px; }
-.alert .sevword.crit { color: var(--crit); } .alert .sevword.warn { color: var(--warn); } .alert .sevword.ok { color: var(--ok); }
+.alert .sevword.crit { color: var(--bad-text); } .alert .sevword.warn { color: var(--warn-text); } .alert .sevword.ok { color: var(--good-text); }
 .alert .sevword.info { color: var(--accent); }
 .alert .atext { min-width: 0; }
 /* the alert a push notification pointed at */
@@ -222,7 +222,7 @@ body.companion {
 .ackbtn { margin-left: auto; align-self: center; flex: none; font-family: var(--mono); font-size: 12px; color: var(--fg);
   background: var(--bg-card-alt); border: 1px solid var(--border-strong); border-radius: 8px; padding: 6px 10px; cursor: pointer; }
 .ackbtn[disabled] { opacity: .5; }
-.ackbtn.danger { color: var(--crit); border-color: var(--crit); }
+.ackbtn.danger { color: var(--bad-text); border-color: var(--crit); }
 /* Ack + Close stack on a phone rather than squeezing the message column. */
 .alert .acts { margin-left: auto; align-self: center; flex: none;
   display: flex; flex-direction: column; gap: 6px; }
@@ -264,7 +264,7 @@ body.companion {
 /* notifications opt-in (Admin) + actions result line */
 .cmp-msg { min-height: 1.1em; margin-top: 8px; font-size: 13px; font-family: var(--mono);
   color: var(--fg-muted); }
-.cmp-msg.bad { color: var(--crit); }
+.cmp-msg.bad { color: var(--bad-text); }
 
 /* agent log tail (Admin sheet) */
 .logtail { font-family: var(--mono); font-size: 11px; line-height: 1.45;
@@ -283,10 +283,10 @@ body.companion {
 .tab svg { width: 21px; height: 21px; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .tab.on { color: var(--accent); }
 .tab .badge { position: absolute; top: 7px; right: calc(50% - 18px); min-width: 15px; height: 15px; border-radius: 8px;
-  background: var(--crit); color: #fff; font-size: 9.5px; font-weight: 700; display: grid; place-items: center; padding: 0 4px; }
+  background: var(--crit-fill); color: #fff; font-size: 9.5px; font-weight: 700; display: grid; place-items: center; padding: 0 4px; }
 
 /* actions: switch, approve card, danger buttons */
-.btn.danger { color: var(--crit); border-color: var(--crit); background: var(--bg-card-alt); }
+.btn.danger { color: var(--bad-text); border-color: var(--crit); background: var(--bg-card-alt); }
 .switch { margin-left: auto; flex: none; width: 40px; height: 23px; border-radius: 12px;
   background: var(--bg-card-alt); border: 1px solid var(--border-strong); position: relative;
   cursor: pointer; padding: 0; }
@@ -362,7 +362,7 @@ body.companion {
 #scr-tower > .tw-conv, #scr-tower > .tw-ins { flex: 1 1 auto; min-height: 0; overflow-y: auto;
   -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain; }
 #scr-tower .cnt { display: inline-block; min-width: 16px; padding: 0 4px; border-radius: 8px; font-size: 10px;
-  background: var(--crit); color: #fff; text-align: center; margin-left: 2px; }
+  background: var(--crit-fill); color: #fff; text-align: center; margin-left: 2px; }
 .tw-body { display: flex; flex-direction: column; gap: 8px; padding-bottom: 8px; }
 .tw-body .sugs { padding: 4px 0; }
 .tw-body .sugs .chip { text-align: left; white-space: normal; font-family: inherit; font-size: 13px; }
@@ -387,13 +387,13 @@ body.companion {
 .tw-body .log { display: flex; flex-direction: column; gap: 3px; }
 .tw-body .tick, #towerInsList .tick { display: flex; align-items: center; gap: 6px; width: 100%; text-align: left; background: none; border: none;
   color: var(--fg-muted); font-family: var(--mono); font-size: 11.5px; padding: 2px 4px; }
-.tw-body .tick .k { flex: none; width: 12px; color: var(--ok); } .tw-body .tick.bad .k, #towerInsList .tick.bad .k { color: var(--crit); }
+.tw-body .tick .k { flex: none; width: 12px; color: var(--good-text); } .tw-body .tick.bad .k, #towerInsList .tick.bad .k { color: var(--bad-text); }
 .tw-body .tick .ms { margin-left: auto; flex: none; color: var(--fg-dim); }
-.tw-body .tick.act.ok .k { color: var(--ok); }
+.tw-body .tick.act.ok .k { color: var(--good-text); }
 .tw-body .raw { font-family: var(--mono); font-size: 10.5px; background: var(--bg-card-alt); border-radius: 8px; padding: 6px 8px;
   max-height: 180px; overflow: auto; white-space: pre-wrap; word-break: break-all; margin: 0 0 4px; color: var(--fg-muted); }
 .tw-body .wait, .tw-body .drop { font-family: var(--mono); font-size: 11.5px; color: var(--fg-muted); padding: 0 4px; }
-.tw-body .notice, #towerInsList .notice { font-size: 13px; color: var(--crit); background: var(--bg-card); border: 1px solid var(--crit);
+.tw-body .notice, #towerInsList .notice { font-size: 13px; color: var(--bad-text); background: var(--bg-card); border: 1px solid var(--crit);
   border-radius: 10px; padding: 8px 12px; }
 .tw-body .act { background: var(--bg-card); border: 1px solid var(--border-strong); border-radius: 12px; padding: 10px 13px; }
 .tw-body .act.running { border-style: dashed; }
@@ -433,8 +433,8 @@ body.companion {
 #towerInsList .ins .sum { margin: 6px 0; font-size: 13.5px; line-height: 1.4; }
 #towerInsList .ins .acts { display: flex; flex-wrap: wrap; gap: 4px 6px; align-items: center; margin-top: 4px; }
 #towerInsList .ins .acts .btn { margin-left: 0; }
-#towerInsList .ins .acts .ok { color: var(--ok); font-size: 13px; } #towerInsList .ins .acts .run { color: var(--accent); font-size: 13px; }
-#towerInsList .ins .fail { color: var(--crit); font-family: var(--mono); font-size: 11.5px; margin: 4px 0; }
+#towerInsList .ins .acts .ok { color: var(--good-text); font-size: 13px; } #towerInsList .ins .acts .run { color: var(--accent); font-size: 13px; }
+#towerInsList .ins .fail { color: var(--bad-text); font-family: var(--mono); font-size: 11.5px; margin: 4px 0; }
 #towerInsList .ins .detb { margin-top: 6px; font-size: 13px; color: var(--fg-muted); line-height: 1.4; }
 #towerInsList .ins .detb p { margin: 0 0 6px; } #towerInsList .ins .detb .aud { font-family: var(--mono); font-size: 11px; }
 .snap { margin: 6px 0 2px; } .snap svg { width: 100%; height: 36px; display: block; }
@@ -444,4 +444,4 @@ body.companion {
 .snap.hchart .plot { position: relative; } .snap.hchart svg { height: 60px; }
 .snap.hchart .dot { position: absolute; width: 7px; height: 7px; margin: -3.5px 0 0 -3.5px; border-radius: 50%; background: var(--crit); border: 1px solid var(--bg-card); }
 .snap.hchart .ax { display: flex; justify-content: space-between; gap: 8px; font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim); }
-.snap.hchart .ax .pk { color: var(--crit); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.snap.hchart .ax .pk { color: var(--bad-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

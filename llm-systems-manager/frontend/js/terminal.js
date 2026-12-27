@@ -135,7 +135,7 @@ function popOutTerminal() {
     <link rel="stylesheet" href="${location.origin}/static/vendor/xterm.min.css?v=5.3.0"/>
     <script src="${location.origin}/static/vendor/xterm.min.js?v=5.3.0"><\/script>
     <script src="${location.origin}/static/vendor/xterm-addon-fit.min.js?v=0.8.0"><\/script>
-    <style>html,body{margin:0;background:var(--bg-tabnav);height:100%;} #t{height:100%;}</style>
+    <style>html,body{margin:0;background:#0d0d0d;height:100%;} #t{height:100%;}</style>
   </head><body><div id="t"></div><script>
   (async function(){
     const base = '${location.origin}';
@@ -256,7 +256,7 @@ function popOutLmsTerminal() {
     <link rel="stylesheet" href="${location.origin}/static/vendor/xterm.min.css?v=5.3.0"/>
     <script src="${location.origin}/static/vendor/xterm.min.js?v=5.3.0"><\/script>
     <script src="${location.origin}/static/vendor/xterm-addon-fit.min.js?v=0.8.0"><\/script>
-    <style>html,body{margin:0;background:var(--bg-tabnav);height:100%;} #t{height:100%;}</style>
+    <style>html,body{margin:0;background:#0d0d0d;height:100%;} #t{height:100%;}</style>
   </head><body><div id="t"></div><script>
   (async function(){
     const base = '${location.origin}';
@@ -375,7 +375,7 @@ function popOutVllmTerminal() {
     <link rel="stylesheet" href="${location.origin}/static/vendor/xterm.min.css?v=5.3.0"/>
     <script src="${location.origin}/static/vendor/xterm.min.js?v=5.3.0"><\/script>
     <script src="${location.origin}/static/vendor/xterm-addon-fit.min.js?v=0.8.0"><\/script>
-    <style>html,body{margin:0;background:var(--bg-tabnav);height:100%;} #t{height:100%;}</style>
+    <style>html,body{margin:0;background:#0d0d0d;height:100%;} #t{height:100%;}</style>
   </head><body><div id="t"></div><script>
   (async function(){
     const base = '${location.origin}';

@@ -37,9 +37,9 @@ function renderOpenclawAnalytics(data) {
   const trendEl = document.getElementById('opcaTrend');
   const tr = data.trend || {};
   if (tr.trend === 'increasing') {
-    trendEl.innerHTML = `<span style="color:var(--note);">↑ increasing</span> <span style="color:var(--fg-dim);">• ~${_opcaFmtN(tr.dailyAvg)}/day</span>`;
+    trendEl.innerHTML = `<span style="color:var(--warn-text);">↑ increasing</span> <span style="color:var(--fg-dim);">• ~${_opcaFmtN(tr.dailyAvg)}/day</span>`;
   } else if (tr.trend === 'decreasing') {
-    trendEl.innerHTML = `<span style="color:var(--ok);">↓ decreasing</span> <span style="color:var(--fg-dim);">• ~${_opcaFmtN(tr.dailyAvg)}/day</span>`;
+    trendEl.innerHTML = `<span style="color:var(--good-text);">↓ decreasing</span> <span style="color:var(--fg-dim);">• ~${_opcaFmtN(tr.dailyAvg)}/day</span>`;
   } else if (tr.trend === 'stable') {
     trendEl.innerHTML = `<span style="color:var(--accent);">→ stable</span> <span style="color:var(--fg-dim);">• ~${_opcaFmtN(tr.dailyAvg)}/day</span>`;
   } else {
@@ -85,7 +85,7 @@ function renderOpenclawAnalytics(data) {
         <td style="padding:6px 8px;text-align:right;color:var(--fg-dim);">${_opcaFmtN(a.cacheRead)}</td>
         <td style="padding:6px 8px;text-align:right;color:var(--fg-dim);">${_opcaFmtN(a.cacheWrite)}</td>
         <td style="padding:6px 8px;text-align:right;">${_opcaFmtN(a.tool_uses)}</td>
-        <td style="padding:6px 8px;text-align:right;color:var(--ok);">${_opcaFmtCost(a.cost)}</td>
+        <td style="padding:6px 8px;text-align:right;color:var(--good-text);">${_opcaFmtCost(a.cost)}</td>
         <td style="padding:6px 8px;color:var(--fg-muted);">${_opcaFmtTs(a.last_ts)}</td>
       </tr>
     `).join('');
@@ -120,7 +120,7 @@ function renderOpenclawAnalytics(data) {
                 <td style="padding:4px 6px;text-align:right;">${_opcaFmtN(s.output)}</td>
                 <td style="padding:4px 6px;text-align:right;color:var(--fg-dim);">${_opcaFmtN(s.cacheRead)} / ${_opcaFmtN(s.cacheWrite)}</td>
                 <td style="padding:4px 6px;text-align:right;">${_opcaFmtN(s.tool_uses)}</td>
-                <td style="padding:4px 6px;text-align:right;color:var(--ok);">${_opcaFmtCost(s.cost)}</td>
+                <td style="padding:4px 6px;text-align:right;color:var(--good-text);">${_opcaFmtCost(s.cost)}</td>
                 <td style="padding:4px 6px;color:var(--fg-muted);">${_opcaFmtTs(s.last_ts)}</td>
               </tr>
             `).join('')}
@@ -134,9 +134,9 @@ function renderOpenclawAnalytics(data) {
 // ---- Sub-renderers ---------------------------------------------------------
 function _opcaStatusColor(status) {
   const s = (status || '').toLowerCase();
-  if (s === 'succeeded')              return 'var(--ok)';
-  if (s === 'failed')                 return 'var(--crit)';
-  if (s === 'timed_out' || s === 'lost') return 'var(--warn)';
+  if (s === 'succeeded')              return 'var(--good-text)';
+  if (s === 'failed')                 return 'var(--bad-text)';
+  if (s === 'timed_out' || s === 'lost') return 'var(--warn-text)';
   if (s === 'running')                return 'var(--accent)';
   return 'var(--fg-dim)';
 }
@@ -212,7 +212,7 @@ function renderOpcaTasks(tasks) {
               <td style="padding:4px 6px;color:var(--fg);">${_esc((f.label || '').slice(0,40)) || '<span style="color:var(--fg-dim);">—</span>'}</td>
               <td style="padding:4px 6px;color:var(--fg);">${_esc(f.kind || '')}</td>
               <td style="padding:4px 6px;color:${_opcaStatusColor(f.status)};">${_esc(f.status)}</td>
-              <td style="padding:4px 6px;color:var(--crit);" title="${_esc(f.error)}">${_esc((f.error || '').slice(0,80))}</td>
+              <td style="padding:4px 6px;color:var(--bad-text);" title="${_esc(f.error)}">${_esc((f.error || '').slice(0,80))}</td>
               <td style="padding:4px 6px;color:var(--fg-muted);">${_opcaAgeFromIso(f.created_iso)}</td>
             </tr>
           `).join('')}
@@ -267,14 +267,14 @@ function renderOpcaDelivery(dq) {
   }
   const body = document.getElementById('opcaDeliveryBody');
   if (!total) {
-    body.innerHTML = '<div style="color:var(--ok);">No messages stuck in failed queue.</div>';
+    body.innerHTML = '<div style="color:var(--good-text);">No messages stuck in failed queue.</div>';
     return;
   }
   const channels = Object.entries(dq.by_channel || {})
     .map(([k, v]) => `<span style="display:inline-block;margin-right:8px;"><span style="color:var(--accent);">${_esc(k)}</span>: ${_opcaFmtN(v)}</span>`)
     .join('');
   const errors = (dq.common_errors || [])
-    .map(e => `<div style="color:var(--crit);font-size:0.82em;margin-top:2px;">• <span style="color:var(--fg);">${_opcaFmtN(e.count)}×</span> ${_esc(e.error)}</div>`)
+    .map(e => `<div style="color:var(--bad-text);font-size:0.82em;margin-top:2px;">• <span style="color:var(--fg);">${_opcaFmtN(e.count)}×</span> ${_esc(e.error)}</div>`)
     .join('');
   body.innerHTML = `
     <div style="margin-bottom:6px;">By channel — ${channels || '<span style="color:var(--fg-dim);">?</span>'}</div>
@@ -313,7 +313,7 @@ function renderOpcaDailyCost(daily) {
       </div>`;
   }).join('');
   wrap.innerHTML = `
-    <div style="color:var(--fg);font-size:0.82em;margin-bottom:6px;">Total: <span style="color:var(--ok);font-weight:600;">$${total.toFixed(4)}</span>
+    <div style="color:var(--fg);font-size:0.82em;margin-bottom:6px;">Total: <span style="color:var(--good-text);font-weight:600;">$${total.toFixed(4)}</span>
       <span style="color:var(--fg-dim);margin-left:8px;">max day: $${max.toFixed(4)}</span></div>
     <div style="display:flex;align-items:flex-end;gap:4px;height:90px;">${bars}</div>`;
 }
@@ -370,7 +370,7 @@ function renderOpcaTokenDist(td, totals) {
      </span>`
   ).join('');
   // cache_hit_pct: how many input reads were served from cache (cost saver)
-  const hitColor = td.cache_hit_pct >= 40 ? 'var(--ok)' : td.cache_hit_pct >= 15 ? 'var(--warn)' : 'var(--crit)';
+  const hitColor = td.cache_hit_pct >= 40 ? 'var(--good-text)' : td.cache_hit_pct >= 15 ? 'var(--warn-text)' : 'var(--bad-text)';
   card.innerHTML = `
     <h3 style="margin-top:0;">Token Distribution</h3>
     <div style="display:flex;border-radius:4px;overflow:hidden;margin-bottom:8px;">${bar}</div>
@@ -432,7 +432,7 @@ function renderOpcaThinkingFlows(thinking) {
             <td style="padding:4px 6px;color:var(--fg);">${_esc(s.agent || '')}</td>
             <td style="padding:4px 6px;text-align:right;">${_opcaFmtN(s.thinking_events)}</td>
             <td style="padding:4px 6px;text-align:right;color:var(--fg-muted);">${_opcaFmtN(s.thinking_chars)}</td>
-            <td style="padding:4px 6px;text-align:right;color:var(--ok);">${_opcaFmtCost(s.cost)}</td>
+            <td style="padding:4px 6px;text-align:right;color:var(--good-text);">${_opcaFmtCost(s.cost)}</td>
           </tr>`).join('')}
       </tbody>
     </table>` : '';
@@ -462,20 +462,20 @@ function renderOpcaPredictive(data) {
 
   // Trend arrow and color for the global trend
   const trendArrow = { increasing: '↑', decreasing: '↓', stable: '→' };
-  const trendColor = { increasing: 'var(--warn)', decreasing: 'var(--ok)', stable: 'var(--accent)' };
+  const trendColor = { increasing: 'var(--warn-text)', decreasing: 'var(--good-text)', stable: 'var(--accent)' };
   const tDir = tr.trend || 'insufficient_data';
 
   // Velocity color: green < 500 tok/min, amber < 2000, red >= 2000
   const vpm = vel.tokens_per_min || 0;
-  const velColor = vpm >= 2000 ? 'var(--crit)' : vpm >= 500 ? 'var(--warn)' : 'var(--ok)';
+  const velColor = vpm >= 2000 ? 'var(--bad-text)' : vpm >= 500 ? 'var(--warn-text)' : 'var(--good-text)';
 
   // Budget tile (#216) — only when [openclaw].monthly_budget_usd is set.
   const bud = data.budget || {};
   const hasBudget = bud.monthly_budget_usd != null;
   const usedPct = bud.used_pct;
   const budColor = usedPct == null ? 'var(--fg-dim)'
-    : usedPct >= 100 ? 'var(--crit)'
-    : usedPct >= (bud.warning_pct || 80) ? 'var(--warn)' : 'var(--ok)';
+    : usedPct >= 100 ? 'var(--bad-text)'
+    : usedPct >= (bud.warning_pct || 80) ? 'var(--warn-text)' : 'var(--good-text)';
   const budgetTile = hasBudget ? `
       <div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px;">
         <div style="color:var(--fg-muted);font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;">Monthly Budget</div>
@@ -493,7 +493,7 @@ function renderOpcaPredictive(data) {
     <div style="display:grid;grid-template-columns:repeat(${hasBudget ? 4 : 3},1fr);gap:12px;margin-bottom:16px;">
       <div style="background:var(--bg);border:1px solid var(--border);border-radius:6px;padding:12px;">
         <div style="color:var(--fg-muted);font-size:0.75em;text-transform:uppercase;letter-spacing:0.05em;">Monthly Projection</div>
-        <div style="font-size:1.5em;font-weight:600;color:var(--ok);margin:4px 0;">
+        <div style="font-size:1.5em;font-weight:600;color:var(--good-text);margin:4px 0;">
           ${projUsd != null ? '$' + projUsd : (projTokens > 0 ? _opcaFmtN(projTokens) : '—')}
         </div>
         <div style="font-size:0.8em;color:${trendColor[tDir] || 'var(--fg-dim)'};">
@@ -543,7 +543,7 @@ function renderOpcaPredictive(data) {
             <tr style="border-bottom:1px solid var(--bg-card);">
               <td style="padding:5px 8px;color:var(--fg);font-weight:600;">${_esc(a.name)}</td>
               <td style="padding:5px 8px;text-align:right;color:var(--fg);">${avgDay}</td>
-              <td style="padding:5px 8px;text-align:right;color:var(--ok);">$${a.monthly_projection_usd.toFixed(2)}</td>
+              <td style="padding:5px 8px;text-align:right;color:var(--good-text);">$${a.monthly_projection_usd.toFixed(2)}</td>
               <td style="padding:5px 8px;text-align:center;color:${aColor};">${aArrow}</td>
             </tr>`;
         }).join('')}
@@ -575,7 +575,7 @@ function renderOpcaAnomaliesAndTools(anomalies, tools, trends) {
       const parent = aWrap.parentElement;
       if (parent) parent.style.gridTemplateColumns = '1fr 1fr';
       aWrap.innerHTML = `
-        <h3 style="margin-top:0;color:var(--crit);">Cost Anomalies
+        <h3 style="margin-top:0;color:var(--bad-text);">Cost Anomalies
           <span style="font-size:0.75em;font-weight:400;color:var(--fg-muted);">(cost > 2× rolling avg)</span>
         </h3>
         <table style="width:100%;border-collapse:collapse;font-size:0.84em;">
@@ -590,11 +590,11 @@ function renderOpcaAnomaliesAndTools(anomalies, tools, trends) {
           <tbody>
             ${anomalies.map(a => `
               <tr style="border-bottom:1px solid var(--bg-card);">
-                <td style="padding:5px 6px;color:var(--crit);font-family:monospace;font-size:0.88em;"
+                <td style="padding:5px 6px;color:var(--bad-text);font-family:monospace;font-size:0.88em;"
                     title="${_esc(a.session_id)}">${_esc((a.session_id || '').slice(0,8))}…</td>
                 <td style="padding:5px 6px;color:var(--fg);">${_esc(a.agent)}</td>
-                <td style="padding:5px 6px;text-align:right;color:var(--note);">${Number(a.ratio)}×</td>
-                <td style="padding:5px 6px;text-align:right;color:var(--crit);">${_opcaFmtCost(a.cost)}</td>
+                <td style="padding:5px 6px;text-align:right;color:var(--warn-text);">${Number(a.ratio)}×</td>
+                <td style="padding:5px 6px;text-align:right;color:var(--bad-text);">${_opcaFmtCost(a.cost)}</td>
               </tr>`).join('')}
           </tbody>
         </table>`;
@@ -606,10 +606,10 @@ function renderOpcaAnomaliesAndTools(anomalies, tools, trends) {
   function _trendCell(tool) {
     const dir = trends[tool] || 'stable';
     const map = {
-      up:     '<span style="color:var(--ok);" title="More calls vs prior 7d">↑</span>',
-      down:   '<span style="color:var(--crit);" title="Fewer calls vs prior 7d">↓</span>',
+      up:     '<span style="color:var(--good-text);" title="More calls vs prior 7d">↑</span>',
+      down:   '<span style="color:var(--bad-text);" title="Fewer calls vs prior 7d">↓</span>',
       stable: '<span style="color:var(--fg-dim);">→</span>',
-      new:    '<span style="color:var(--note);" title="New in last 7d">✦</span>',
+      new:    '<span style="color:var(--warn-text);" title="New in last 7d">✦</span>',
       gone:   '<span style="color:var(--fg-faint);" title="No calls in last 7d">–</span>',
     };
     return map[dir] || map.stable;

@@ -184,6 +184,9 @@
     return c ? c.querySelector('.mc-name, .mc-rowname .n') : null;
   }
 
+  // Bench column labels, as the list header shows them.
+  const BENCH_LABELS = { offline: 'Offline bench (t/s)', live: 'Live bench (t/s)' };
+
   function row(d) {
     const cfg = (d.specs || []).map(s => `${esc(String(s.k).toLowerCase())} ${esc(s.v)}`).join('<i>·</i>');
     const rstat = (stats, n) => (stats || []).slice(0, n).map(s =>
@@ -379,7 +382,7 @@
 
   const _MC_API = {
     VIEWS, esc, validView, viewOf, age, pill, dot, specsHtml, benchHtml, badgesHtml, tuneTag,
-    card, compact, nameElOf, row, rowHeader, groupRow, groupHeader, actionsHtml, menuHtml,
+    card, compact, nameElOf, row, rowHeader, BENCH_LABELS, groupRow, groupHeader, actionsHtml, menuHtml,
     filterOf, filterMatch, isCollapsed, toggleGroup, isOpen, toggleOpen,
     setBusy, clearBusy, busyOf, setView, syncSeg, initToolbar, bindContainer, closeMenus,
   };

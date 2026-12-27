@@ -209,7 +209,7 @@
     if (!d.enabled) {
       meta.appendChild(document.createTextNode(' · '));
       const off = document.createElement('span');
-      off.style.color = 'var(--warn)';
+      off.style.color = 'var(--warn-text)';
       off.textContent = 'off';
       meta.appendChild(off);
       meta.appendChild(document.createTextNode(` · ${d.keys || 0} API keys`));

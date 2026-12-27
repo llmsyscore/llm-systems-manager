@@ -558,11 +558,11 @@ Backend API endpoints consumed:
     <div class="llm-section-title" onclick="toggleSection('secDownload')">HuggingFace — Downloads &amp; Cache<span class="llm-sec-hint" id="hfCacheHint"></span><span class="llm-collapse-icon">▾</span><span class="llm-drag" title="Drag to reorder" onclick="event.stopPropagation();">⠿</span></div>
     <div class="llm-section-body">
     <div class="dl-row">
-      <div class="form-field" style="flex:0 0 auto;width:360px;min-width:0;">
+      <div class="form-field" style="flex:0 0 auto;width:360px;max-width:100%;min-width:0;">
         <label>HF Repo ID</label>
         <input id="dlRepo" type="text" placeholder="username/repo-name" />
       </div>
-      <div class="form-field" style="flex:0 0 auto;width:220px;min-width:0;">
+      <div class="form-field" style="flex:0 0 auto;width:220px;max-width:100%;min-width:0;">
         <label>Quant filter <span style="color:var(--fg-muted);font-weight:normal;font-size:0.82em;">(comma-separated, e.g. Q4,Q5)</span></label>
         <input id="dlInclude" type="text" placeholder="Q4,Q5" />
       </div>
@@ -1502,7 +1502,7 @@ Measurements are the newest Benchmark · Live run per host. A run older than the
       <div class="llm-section-title" onclick="toggleSection('lmsSecDownload')">Download Model<span class="llm-collapse-icon">▾</span><span class="llm-drag" title="Drag to reorder" onclick="event.stopPropagation();">⠿</span></div>
       <div class="llm-section-body">
         <div class="dl-row">
-          <div class="form-field" style="flex:0 0 auto;width:360px;min-width:0;">
+          <div class="form-field" style="flex:0 0 auto;width:360px;max-width:100%;min-width:0;">
             <label>Model ID <span style="color:var(--fg-muted);font-weight:normal;font-size:0.82em;">(HuggingFace or LM Studio format)</span></label>
             <input id="lmsDlModel" type="text" placeholder="qwen/qwen3.5-9b" />
           </div>

@@ -1800,10 +1800,10 @@ function _accountPasswordDialog() {
       <div style="font-size:1.05em;font-weight:600;margin-bottom:12px;">Change my password</div>
       <label for="apCur" style="${labelCss}">Current password</label>
       <input id="apCur" type="password" autocomplete="current-password" maxlength="64" placeholder="current password" style="${inputCss}">
-      <div id="apCurErr" style="${hintCss}color:var(--crit);"></div>
+      <div id="apCurErr" style="${hintCss}color:var(--bad-text);"></div>
       <label for="apNew" style="${labelCss}">New password</label>
       <input id="apNew" type="password" autocomplete="new-password" maxlength="64" placeholder="${_ACCOUNT_PW_MIN}+ characters" style="${inputCss}">
-      <div id="apHint" style="${hintCss}color:var(--warn);"></div>
+      <div id="apHint" style="${hintCss}color:var(--warn-text);"></div>
       <label class="mc-toggle mc-ckt" style="font-size:0.82em;color:var(--fg-muted,#9aa);margin-bottom:14px;">
         <input type="checkbox" role="switch" id="apShow"><span class="track"></span><span class="tlbl">show passwords</span>
       </label>

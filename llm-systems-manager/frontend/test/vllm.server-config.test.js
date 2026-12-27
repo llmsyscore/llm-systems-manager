@@ -59,7 +59,7 @@ describe('read-only', () => {
   test('stays locked when the command cannot be read, and opens again for the next server', async () => {
     const w = await open({ ok: false, error: "The agent can't read the service file." });
     expect($(w, 'svcConfigStatus').textContent).toContain("The agent can't read the service file.");
-    expect($(w, 'svcConfigStatus').style.color).toBe('var(--crit)');
+    expect($(w, 'svcConfigStatus').style.color).toBe('var(--bad-text)');
     expect($(w, 'svcConfigBinary').textContent).toBe('');
     expect(locked(w)).toBe(true);
     w.__get = OK;
