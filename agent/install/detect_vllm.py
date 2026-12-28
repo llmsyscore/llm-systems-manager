@@ -444,6 +444,9 @@ class _GaveUp(Exception):
 class _ScriptEnv(dict):
     """A script's variables as far as they are known, with _UNKNOWN for the others."""
 
+    # Two are equal when their variables are.
+    __eq__ = dict.__eq__
+
     def __init__(self, env: dict):
         super().__init__((k, v.replace("$", _DOLLAR)) for k, v in env.items())
         self.assigned: set = set()
@@ -1608,10 +1611,13 @@ def read_key(det: Detection, *, proc_root: str = "/proc", run=subprocess.run, re
 def _open_safe(path: str, user: str = ""):
     """open() for a file that only root, this program's user or the given user can change, else OSError."""
     fh = open(path)
-    if _safe_owner(os.fstat(fh.fileno()), user) and _safe_owner(os.stat(os.path.dirname(path)), user):
-        return fh
-    fh.close()
-    raise PermissionError(path)
+    try:
+        if _safe_owner(os.fstat(fh.fileno()), user) and _safe_owner(os.stat(os.path.dirname(path)), user):
+            return fh
+        raise PermissionError(path)
+    except BaseException:
+        fh.close()
+        raise
 
 
 def _container_hides_vllm(args: list) -> bool:

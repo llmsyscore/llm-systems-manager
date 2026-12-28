@@ -840,6 +840,11 @@ def test_an_edit_after_an_applied_set_is_reported(mods, ctx, monkeypatch, disk, 
 
 # ── other edits of the service during the run ──
 
+def _read(path, *_a, **_k):
+    with open(path) as f:
+        return f.read()
+
+
 class _Files:
     """The unit file, a drop-in, the agent's drop-in and an EnvironmentFile, as systemd reports them."""
 
@@ -850,7 +855,7 @@ class _Files:
         self.env.write_text("HF_TOKEN=secret-1\n")
         self.info = {"unit_path": str(self.unit), "drop_ins": [str(self.other)], "load_state": "loaded",
                      "environment": {"HF_TOKEN": "secret-1"}}
-        monkeypatch.setattr(vllm.Path, "read_text", lambda path, *a, **k: open(path).read())
+        monkeypatch.setattr(vllm.Path, "read_text", _read)
         monkeypatch.setattr(vllm, "_agent_dropin", lambda unit: str(self.own))
         monkeypatch.setattr(vllm, "_unit_info", lambda unit: dict(self.info))
 
