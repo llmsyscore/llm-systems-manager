@@ -16,6 +16,12 @@ function _vllmMetricsViewActive() {
   return _activeTab === 'overall' || (_activeTab === 'llm' && !!_subTabState && _subTabState.llm === 'vllm');
 }
 
+// What stands in place of the model name while the server refuses requests; '' when it doesn't.
+function _vllmKeyWord(settings) {
+  const s = settings || {};
+  return s.needs_key !== true ? '' : s.rechecking === true ? 'checking again' : 'needs an API key';
+}
+
 // Header vLLM state pill from a /api/vllm/metrics payload.
 function _updateVllmHeaderPill(d) {
   const vBanner = document.getElementById('vllmStateBanner');
@@ -27,7 +33,7 @@ function _updateVllmHeaderPill(d) {
     vBanner.className = 'state-banner state-unknown';
     vText.textContent = 'VLLM · offline';
   } else if (v.state === 'running') {
-    const what = (v.settings || {}).needs_key === true ? 'needs an API key' : (v.model || '').split('/').pop();
+    const what = _vllmKeyWord(v.settings) || (v.model || '').split('/').pop();
     vBanner.className = 'state-banner state-awake';
     vText.textContent = 'VLLM · Active' + (what && ' · ' + what);
   } else {
@@ -55,13 +61,13 @@ async function fetchVllmMetrics() {
     const online = d.agent_online === true;
     const up     = online && v.state === 'running';
     const state  = online ? v.state : undefined;
-    const named  = state === 'stopped' || state === 'starting';
+    const named  = ['stopped', 'starting', 'stopping'].includes(state);
     const failing = state === 'starting' && (v.settings || {}).start_failing === true;
 
     const srvPill = document.getElementById('vllmSrvPill');
     if (srvPill) {
-      srvPill.className = 'mc-pill ' + (up ? 'p-active' : state === 'starting' ? 'p-busy' : 'p-unloaded') + ' llm-sec-pill';
-      srvPill.textContent = up ? ('Server ON' + (v.port ? ' · port ' + v.port : '')) : state === 'starting' ? (failing ? 'Keeps restarting' : 'Server starting') : 'Server OFF';
+      srvPill.className = 'mc-pill ' + (up ? 'p-active' : state === 'starting' || state === 'stopping' ? 'p-busy' : 'p-unloaded') + ' llm-sec-pill';
+      srvPill.textContent = up ? ('Server ON' + (v.port ? ' · port ' + v.port : '')) : state === 'starting' ? (failing ? 'Keeps restarting' : 'Server starting') : state === 'stopping' ? 'Server stopping' : 'Server OFF';
     }
 
     _vllmLastEmpty = vllmEmptyText(d);
@@ -71,7 +77,7 @@ async function fetchVllmMetrics() {
     const ctrlBadge = document.getElementById('vllmCtrlBadge');
     if (ctrlBadge) {
       const mod = up ? 'ok' : (online ? 'warn' : 'crit');
-      const what = (v.settings || {}).needs_key === true ? 'needs an API key' : v.model || '';
+      const what = _vllmKeyWord(v.settings) || v.model || '';
       const txt = up ? 'running' + (what && ' — ' + what) : (online ? (failing ? 'keeps restarting' : named ? state : 'server down') : 'agent offline');
       ctrlBadge.className = `status status--${mod}`;
       ctrlBadge.innerHTML = `<span class="status__dot"></span><span class="status__txt">${_esc(txt)}</span>`;
@@ -91,11 +97,11 @@ async function fetchVllmMetrics() {
   }
 }
 
-// Enable/disable vLLM server control buttons (Start only when down); hides those the agent cannot carry out.
+// Enable/disable vLLM server control buttons (Start only when down, none while stopping); hides those the agent cannot carry out.
 // settings and state are the agent's block and server state, undefined from an older or offline agent.
 function _setVllmBtns(serverUp, settings, state) {
   const active = serverUp || state === 'starting';
-  const off = { vllmBtnStart: active, vllmBtnStop: !active, vllmBtnRestart: !active, vllmBtnStatus: !active && !(settings && state) };
+  const off = { vllmBtnStart: active || state === 'stopping', vllmBtnStop: !active, vllmBtnRestart: !active, vllmBtnStatus: !active && !(settings && state) };
   Object.keys(off).forEach(id => { const el = document.getElementById(id); if (el) el.disabled = off[id]; });
   const hide = !!settings && settings.controllable === false;
   ['vllmBtnStart', 'vllmBtnStop', 'vllmBtnRestart', 'vllmBtnConfig', 'vllmModelHint'].forEach(id => {
@@ -110,7 +116,7 @@ const [vllmSettingsNotices, renderVllmSettingsNotices, vllmServerStatus, vllmEmp
   const _help = section => `<a class="mcbtn mcbtn-ghost" href="${DOCS}${section}" target="_blank" rel="noopener">Show me how</a>`;
   const NO_SERVICE = 'No vLLM service was found on this computer.';
   const KEY_PLACE = '<code>VLLM_API_KEY</code> in <code>agent_config.yaml</code> (Admin → Agents → ⋯ → Edit agent config…), then restart the agent.';
-  const LOADING = 'Loading a model can take several minutes.';
+  const LOADING = 'Loading a model can take several minutes.', STOPPING = 'This can take up to 3 minutes.', CHECKING = 'The agent is checking the vLLM server again.';
   // Where the reason for a start that keeps failing is.
   const _why = s => (s.container === true ? 'Its log in Docker shows why.' : 'The server log on LLM Control → vLLM shows why.');
   const INSTALLED = { script: 'This agent was installed with the install script. ', package: 'This agent was installed from a package. ' };
@@ -158,13 +164,15 @@ const [vllmSettingsNotices, renderVllmSettingsNotices, vllmServerStatus, vllmEmp
   function notices(settings, state) {
     const s = _obj(settings), out = [];
     if (!('controllable' in s)) return out;
-    out.push(_found(s));
+    if (state !== 'running' || s.rechecking !== true) out.push(_found(s));
     if (state === 'stopped') {
       const facts = _facts([['', s.unit], ['port ', _port(s.api_url)], ['model ', s.model]]);
       out.push({ text: `vLLM is installed but stopped${facts}.${s.controllable === false ? '' : ' Press Start to run it.'}`, buttons: '' });
     } else if (state === 'starting') {
       out.push({ text: s.start_failing === true ? `vLLM has restarted by itself more than once without answering. ${s.container === true ? _why(s) : 'Press Server Log to see why.'}`
         : `vLLM is starting. ${LOADING}`, buttons: '' });
+    } else if (state === 'stopping') {
+      out.push({ text: `vLLM is stopping. ${STOPPING}`, buttons: '' });
     }
     out.push(_control(s, state));
     if (state === 'running' && s.needs_key === true) {
@@ -206,17 +214,20 @@ const [vllmSettingsNotices, renderVllmSettingsNotices, vllmServerStatus, vllmEmp
     }
     _settingsSave.sync(container, 'vllm-settings-save', JSON.stringify([_obj(d).agent_id, v.settings]));
   }
-  // What the tools show for a server that does not answer: {text (HTML), starting, stopped, off, noRun, canStart, where}; null without fresh data.
+  // What the tools show for a server that does not answer: {text (HTML), checking, starting, stopping, stopped, off, noRun, canStart, where}; null without fresh data.
   // off: neither running nor starting. noRun: an agent with the settings block says the server is not running or wants an API key.
   function status(d) {
     const v = _obj(_obj(d).vllm), s = _obj(v.settings);
     if (_obj(d).agent_online !== true || !v.state) return null;
-    const out = { text: '', starting: v.state === 'starting', stopped: v.state === 'stopped', off: v.state === 'stopped' || v.state === 'down',
-      noRun: 'controllable' in s && (['starting', 'stopped', 'down'].includes(v.state) || (v.state === 'running' && s.needs_key === true)), canStart: s.controllable !== false, where: '' };
+    const checking = v.state === 'running' && s.needs_key === true && s.rechecking === true;
+    const out = { text: '', checking, starting: v.state === 'starting', stopping: v.state === 'stopping', stopped: v.state === 'stopped', off: ['stopping', 'stopped', 'down'].includes(v.state),
+      noRun: 'controllable' in s && (['starting', 'stopping', 'stopped', 'down'].includes(v.state) || (v.state === 'running' && s.needs_key === true)), canStart: s.controllable !== false, where: '' };
     if (v.state === 'starting') {
       return { ...out, text: s.start_failing === true ? `<b>vLLM server keeps restarting.</b> ${_why(s)}`
         : `<b>vLLM server is starting.</b> ${LOADING}`, canStart: false };
     }
+    if (out.stopping) return { ...out, text: `<b>vLLM server is stopping.</b> ${STOPPING}`, canStart: false };
+    if (checking) return { ...out, text: `<b>${CHECKING}</b> Try again in a few seconds.`, canStart: false };
     if (v.state === 'running' && s.needs_key === true) {
       return { ...out, text: '<b>vLLM server needs an API key.</b> LLM Control → vLLM shows what to do.', canStart: false };
     }
@@ -229,10 +240,11 @@ const [vllmSettingsNotices, renderVllmSettingsNotices, vllmServerStatus, vllmEmp
     const v = _obj(_obj(d).vllm), s = _obj(v.settings);
     if (_obj(d).agent_online !== true) return NO_MODELS;
     if (v.state === 'running') {
-      return s.needs_key === true ? 'The model shows here once the agent has the right API key.' : 'vLLM is running, but the agent cannot read its model.';
+      return s.needs_key === true && s.rechecking === true ? CHECKING : s.needs_key === true ? 'The model shows here once the agent has the right API key.' : 'vLLM is running, but the agent cannot read its model.';
     }
     if (!('controllable' in s)) return NO_MODELS;
     if (v.state === 'starting') return s.start_failing === true ? 'No models served — vLLM keeps restarting.' : 'No models served yet — vLLM is starting.';
+    if (v.state === 'stopping') return 'No models served — vLLM is stopping.';
     return s.controllable === false ? 'No models served.' : NO_MODELS;
   }
   const FOLLOW_MS = 5000, FOLLOW_READS = 360;
@@ -369,7 +381,7 @@ async function vllmServerAction(action) {
   }
   const statusEl = document.getElementById('vllmCtrlStatus');
   statusEl.style.color = 'var(--warn-text)';
-  statusEl.textContent = action === 'status' ? 'Checking...' : `${action.charAt(0).toUpperCase() + action.slice(1)}ing...`;
+  statusEl.textContent = action === 'status' ? 'Checking...' : `${action.charAt(0).toUpperCase() + action.slice(1).replace(/op$/, 'opp')}ing...`;
   try {
     const r = await fetch(`/api/vllm/server/${action}`, {
       method: action === 'status' ? 'GET' : 'POST'

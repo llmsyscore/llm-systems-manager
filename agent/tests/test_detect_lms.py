@@ -400,3 +400,25 @@ def test_a_port_lm_studio_holds_counts_whatever_it_answers(tmp_path, monkeypatch
             monkeypatch.setattr(dl, "_scan_ps", lambda procs=procs: procs)
             d = dl.detect(agent_user="ana", platform="darwin")
             assert (d.pid, d.port) == (300, port)
+
+
+@pytest.mark.parametrize("error,want", [(PermissionError, None), (FileNotFoundError, set())])
+def test_fd_links_that_cannot_be_read(tmp_path, monkeypatch, error, want):
+    _proc(tmp_path, 300, [_LLMSTER], inodes=(9,))
+
+    def fails(path):
+        raise error(path)
+    monkeypatch.setattr(dl.os, "readlink", fails)
+    assert dl._socket_inodes(str(tmp_path / "300")) == want
+
+
+def test_one_unreadable_fd_link_keeps_the_others(tmp_path, monkeypatch):
+    _proc(tmp_path, 300, [_LLMSTER], inodes=(9,))
+    real = os.readlink
+
+    def some(path):
+        if path.endswith("/0"):
+            raise PermissionError(path)
+        return real(path)
+    monkeypatch.setattr(dl.os, "readlink", some)
+    assert dl._socket_inodes(str(tmp_path / "300")) == {"9"}

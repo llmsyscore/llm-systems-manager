@@ -632,11 +632,12 @@ function _lmsModels(d) {
 }
 function _vllmPanel(d, online) {
   const v = _obj(d.vllm), off = online === false || d.agent_online === false, up = !off && v.state === 'running';
-  const starting = !off && v.state === 'starting', s = _obj(v.settings);
+  const starting = !off && v.state === 'starting', stopping = !off && v.state === 'stopping', s = _obj(v.settings);
   const failing = starting && s.start_failing === true;
   const state = off ? { label: 'Host offline', tone: 'off', detail: '' }
     : up ? { label: 'Server on', tone: 'ok', detail: v.port ? `port ${v.port}` : '' }
     : starting ? { label: failing ? 'Keeps restarting' : 'Server starting', tone: 'warn', detail: '' }
+    : stopping ? { label: 'Server stopping', tone: 'warn', detail: '' }
     : { label: 'Server off', tone: 'off', detail: '' };
   // The server's own state word is in Server details; here the State pill alone shows it.
   const kv = [['Model', up && v.model ? _tail(v.model) : 'none served']];
@@ -646,7 +647,7 @@ function _vllmPanel(d, online) {
     kv.push(['Speed', `${_fix(_num(v.tokens_per_second) || 0, 1)} t/s · prompt ${_fix(_num(v.prompt_tokens_per_second) || 0, 1)} t/s`]);
   }
   return { state, note: '', kv, pills: [], models: [], power: null,
-           hint: up || off ? null : OV.vllmOffHint(starting, s.controllable, s.container === true, failing),
+           hint: up || off ? null : OV.vllmOffHint(starting, s.controllable, s.container === true, failing, stopping),
            table: { cols: ['Field', 'Value'], rows: [['State', state.label]].concat(kv) } };
 }
 

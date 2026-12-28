@@ -335,6 +335,33 @@ describe('BL vLLM target (#894)', () => {
     expect(p.win.__due).toHaveLength(0);
   });
 
+  it('a server being checked again blocks both runs and is followed (#1566)', async () => {
+    const p = await followed('running');
+    p.win.__v = { state: 'running', settings: { controllable: true, needs_key: true, rechecking: true } };
+    await p.win.BL.onOpen(); await p.settle();
+    expect(p.text()).toBe('The agent is checking the vLLM server again. Try again in a few seconds.');
+    expect(p.win.document.getElementById('blVllmRunBtn').disabled).toBe(true);
+    expect(p.win.__due).toHaveLength(1);
+    p.win.__v = { state: 'running', settings: { controllable: true, needs_key: true } };
+    await p.fire();
+    expect(p.text()).toContain('needs an API key');
+    expect(p.win.__due).toHaveLength(0);
+  });
+
+  it('a stopping server blocks both runs and is followed until it has stopped (#1566)', async () => {
+    const p = await followed('stopping');
+    const $ = (id) => p.win.document.getElementById(id);
+    expect(p.text()).toContain('vLLM server is stopping. This can take up to 3 minutes.');
+    expect([$('blRunBtn').disabled, $('blVllmRunBtn').disabled]).toEqual([true, true]);
+    expect([$('blStartBtn').style.display, $('blVllmStartBtn').style.display]).toEqual(['none', 'none']);
+    expect(p.win.__due).toHaveLength(1);
+    p.win.__v = { state: 'stopped', settings: { controllable: true } };
+    await p.fire();
+    expect(p.text()).toContain('vLLM server is stopped.');
+    expect([$('blStartBtn').style.display, $('blStartBtn').disabled]).toEqual(['', false]);
+    expect(p.win.__due).toHaveLength(0);
+  });
+
   it('does not follow a stopped server, except right after Start (#1421)', async () => {
     const p = await followed('stopped');
     expect(p.win.__due).toHaveLength(0);

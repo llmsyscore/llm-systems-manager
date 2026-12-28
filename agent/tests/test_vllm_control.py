@@ -20,6 +20,10 @@ def _act(vllm, action):
     return getattr(vllm, f"vllm_server_{action}_endpoint")()
 
 
+def _save(vllm):
+    return vllm.vllm_svcconfig_post({"binary": "/opt/v/bin/vllm serve org/m", "args": [{"flag": "--port", "value": "8011"}]})
+
+
 def _sudo(host):
     return [r for r in host.runs if r[0] == "sudo"]
 
@@ -198,3 +202,25 @@ def test_container_has_no_log(vllm, host, monkeypatch):
     vllm._log_state.streaming = True
     vllm._vllm_log_streamer()
     assert lines == [text] and vllm._log_state.streaming is False and host.runs == []
+
+
+@pytest.mark.parametrize("act", [*ACTIONS, "save"])
+def test_the_next_tick_searches_again_after_an_action(vllm, host, monkeypatch, act):
+    host.det, host.units = det(running=False, unit_state="inactive"), {"my-vllm.service": ("inactive", DIRECT)}
+    monkeypatch.setattr(vllm._shared, "svcconfig_apply", lambda *_a, **_k: {"ok": True})
+    monkeypatch.setattr(vllm, "edit_refusal", lambda cur: "")
+    vllm.vllm_startup_detect()
+    host.det = det(port=8011, api_url="http://127.0.0.1:8011")
+    vllm.vllm_redetect_tick()
+    assert len(host.detect_calls) == 1 and host.cfg.VLLM_API_URL == "http://127.0.0.1:8001"
+    assert (_save(vllm) if act == "save" else _act(vllm, act))["ok"] is True
+    vllm.vllm_redetect_tick()
+    assert len(host.detect_calls) == 2 and host.cfg.VLLM_API_URL == "http://127.0.0.1:8011"
+
+
+def test_a_failed_start_keeps_the_search_schedule(vllm, host):
+    vllm.vllm_startup_detect()
+    host.op_result, host.sudo = {"ok": False, "error": "no"}, SimpleNamespace(returncode=1, stdout="", stderr="no")
+    assert _act(vllm, "start")["ok"] is False
+    vllm.vllm_redetect_tick()
+    assert len(host.detect_calls) == 1

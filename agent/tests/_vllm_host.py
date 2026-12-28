@@ -21,7 +21,7 @@ def det(**kw):
     d = dict(found=True, running=True, pid=4242, process_user="ana", unit="my-vllm.service",
              unit_path="/etc/systemd/system/my-vllm.service", unit_user="ana", unit_state="active", container=False,
              host="", port=8001, api_url="http://127.0.0.1:8001", stable_url=True, model="org/m", config_file="",
-             needs_key=False, launch="direct", identified=True, trusted=True, candidates=[4242])
+             needs_key=False, launch="direct", identified=True, trusted=True, listen="", holds_port=True, candidates=[4242])
     d.update(kw)
     return SimpleNamespace(**d)
 
@@ -62,6 +62,7 @@ class Host:
         self.restarts = "0"
         self.waits: list = []
         self.got: list = []
+        self.in_background = None
 
     def detect(self, port_hint=None, unit_hint="", **_kw):
         self.detect_calls.append((port_hint, unit_hint))
@@ -118,11 +119,13 @@ def host(mods, tmp_path, monkeypatch):
     llama.set_context(ctx)
     vllm.set_context(ctx)
     for name, value in {"_detected": {}, "_last_det": {}, "_unstable_url": "", "_saved_keys": set(), "_redetect_last": None,
-                        "_here_url": "", "_early_due": False, "_early_last": None,
+                        "_here_url": "", "_early_due": False, "_early_last": None, "_after_loss": False, "_answered": False, "_recheck_since": None, "_recheck_first": 0.0, "_permission_lost": False, "_pass_since": 0.0, "_losses": 0, "_pass_losses": 0, "_refused_since": None,
                         "_auto_enabled": False, "_api_ok": None, "_served_model": "",
-                        "_found_key": None, "_answered_key": None, "_adopted": None, "_silent_seen": ("", 0.0), "_start_seen": ("", 0, False), "_refused_key": None, "_needs_key": None,
+                        "_found_key": None, "_adopted": None, "_silent_seen": ("", 0.0), "_actions": 0, "_start_seen": ("", 0, False), "_refused_key": None, "_needs_key": None,
                         "_seen_keys": deque(maxlen=16)}.items():
         monkeypatch.setattr(vllm, name, value, raising=False)
+    h.in_background = vllm._in_background
+    monkeypatch.setattr(vllm, "_in_background", lambda run: run())
     monkeypatch.setattr(vllm, "_detect_module", lambda: SimpleNamespace(detect=h.detect, read_key=h.read_key))
     monkeypatch.setattr(vllm, "_get_session", lambda: SimpleNamespace(get=h.get, post=h.get))
     monkeypatch.setattr(llama, "_unit_show", h.show)

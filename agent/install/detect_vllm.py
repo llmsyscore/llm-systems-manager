@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Detect a vLLM server, its systemd unit or container, and its settings (stdlib only).
 
-CLI: detect_vllm.py [--port N] [--unit U] [--json | --sh]; always exits 0.
+CLI: detect_vllm.py [--port N] [--unit U] [--json | --sh], or --runs-vllm UNIT; always exits 0.
 """
 from __future__ import annotations
 
@@ -9,12 +9,14 @@ import contextlib
 import dataclasses
 import http.client
 import ipaddress
+import itertools
 import json
 import os
 import pwd
 import re
 import shlex
 import socket
+import stat
 import string
 import subprocess
 import sys
@@ -35,13 +37,32 @@ _LOCALHOST = "127.0.0.1"
 _PASS_SECONDS = 5.0
 _KEY_FLAGS = ("--api-k", "--api-ke")
 _MAX_OTHERS = 20
+_MAX_GUESSES = 10
+_SCRIPT_BYTES = 64 * 1024
+_SEARCH_BYTES = 1024 * 1024
+_MAX_VALUE = 4096
+_MAX_WORDS = 2000
+_MAX_SCRIPT_WORDS = 20000
+_SCRIPT_SECONDS = 0.5
+_SCRIPTS_SECONDS = 2.0
 _AGENT_UNITS = ("llm-systems-agent.service",)
 _VLLM = ("open", "key")
 _WILDCARDS = ("0.0.0.0", "::")
 _SHELLS = ("sh", "bash", "dash", "zsh", "ksh")
 _PASTA = ("pasta", "pasta.avx2")
 _ROOTLESSPORT = "rootlessport"
+_ROOTLESS_PROXY = "rootlesskit-docker-proxy"
+_SLIRP = "slirp4netns"
+_ROOTLESSKIT = "rootlesskit"
 _CONTAINER_CMDS = ("docker", "podman", "nerdctl")
+_CONTAINER_SWITCHES = ("--rm", "--init", "--privileged", "--read-only", "--detach", "--interactive", "--tty",
+                       "--publish-all", "--replace")
+_COMPOSE_CMDS = ("docker-compose", "podman-compose")
+_WRAPPER_CMDS = (
+    "uv", "uvx", "conda", "mamba", "micromamba", "poetry", "pipenv", "pipx", "env", "nohup", "sudo", "doas", "runuser",
+    "su", "gosu", "setpriv", "tini", "dumb-init", "setsid", "nice", "ionice", "chrt", "taskset", "numactl", "stdbuf",
+    "timeout", "systemd-run", "screen", "tmux", "apptainer", "singularity", "eval", ".", "source")
+_INTERPRETER_RE = re.compile(r"(?:python|pypy|perl|ruby|node|nodejs|java|php|lua)[0-9.]*")
 _LIST_FLAGS = (
     "--api-key", "--served-model-name", "--lora-modules", "--logits-processors", "--ignore-patterns",
     "--collect-detailed-traces", "--cudagraph-capture-sizes", "--allowed-media-domains", "--masked-token-ids",
@@ -52,6 +73,22 @@ _SWITCH_RE = re.compile(
 _PYTHON_RE = re.compile(r"python[0-9.]*")
 _OPERATOR_RE = re.compile(r"[();<>|&]+")
 _VAR_RE = re.compile(r"\$(?:\w+|\{\w+\})")
+_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_ASSIGN_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=(.*)", re.S)
+_PARAMETER_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(?:(:?)-(.*))?", re.S)
+_NESTED_RE = re.compile(r"\$(?:([A-Za-z_][A-Za-z0-9_]*)|\{([^{}]*(?:\{[^{}]*\})?)\})")
+_DEFAULT_RE = re.compile(r"([\"']?)([^\"'$`\\]*)\1")
+_RECORD_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)(\+?)=(.*)", re.S)
+_SKIP_RE = re.compile(r"#[^\n]*|[0-9]+(?=[<>])")
+_SHELL_OPERATOR_RE = re.compile(r"&&|\|\||;;&?|;&|\|&|&>>?|<<<|<<-?|<>|>>|[<>]&|>\||[\n;|&()<>]")
+_SHELL_OPENS = ("if", "while", "until", "for", "select", "case", "{")
+_SHELL_CLOSES = ("fi", "done", "esac", "}")
+_SHELL_KEYWORDS = (*_SHELL_OPENS, *_SHELL_CLOSES, "then", "elif", "else", "do", "!", "time")
+_SETS_VARIABLES = (".", "source", "eval", "read", "mapfile", "readarray", "getopts", "let")
+_UNKNOWN = "${_}"
+_MANY = "${__}"
+_DOLLAR = "\ue000"
+_ALL_ARGS = "\ue001"
 _CONTAINER_RE = re.compile(
     r"/(?:docker|libpod|cri-containerd)-[^/]*\.scope(?:/|$)|/libpod-payload-|/docker/", re.M)
 _USER_CGROUP_RE = re.compile(r"/user\.slice/|user@")
@@ -85,14 +122,18 @@ class Detection:
     launch: str = ""
     identified: bool = False
     trusted: bool = False
+    listen: str = ""
+    holds_port: bool = False
     candidates: list = dataclasses.field(default_factory=list)
 
 
 class _UnitLaunch(NamedTuple):
-    """A unit's vLLM start command with variables expanded, its environment and the helper's verdict."""
+    """A unit's expanded vLLM start command, its environment and the helper's verdict.
+    unsure: a script that mentions vLLM could not be followed."""
     argv: list
     env: dict
     direct: bool
+    unsure: bool = False
 
 
 class _Listener(NamedTuple):
@@ -104,7 +145,7 @@ class _Listener(NamedTuple):
 
 
 class _NetHelper(NamedTuple):
-    """A process that forwards host ports to a rootless container: pasta or rootlessport."""
+    """A process that forwards host ports to rootless containers, such as pasta or rootlessport."""
     pid: int
     uid: int
     argv: list
@@ -182,17 +223,16 @@ def _wrapped_args(argv: list) -> Optional[tuple]:
     """(server arguments, in a container) of a vLLM launch anywhere in argv, else None."""
     container = False
     for i, word in enumerate(argv):
-        rest = argv[i + 1:]
-        args = None
-        if _base(word) == "vllm" and rest[:1] == ["serve"]:
-            args = rest[1:]
-        elif word == "-m" and rest:
-            args = _module_args(rest[0], rest[1:])
+        after, start = argv[i + 1:i + 3], None
+        if _base(word) == "vllm" and after[:1] == ["serve"]:
+            start = i + 2
+        elif word == "-m" and after and _module_args(after[0], after[1:]) is not None:
+            start = i + 3 if after[1:] == ["serve"] else i + 2
         elif container and _IMAGE_RE.fullmatch(word):
-            args = rest[1:] if rest[:1] == ["serve"] else rest
-        if args is not None:
-            end = next((n for n, a in enumerate(args) if _OPERATOR_RE.fullmatch(a)), len(args))
-            return args[:end], container
+            start = i + 2 if after[:1] == ["serve"] else i + 1
+        if start is not None:
+            end = next((n for n in range(start, len(argv)) if _OPERATOR_RE.fullmatch(argv[n])), len(argv))
+            return argv[start:end], container
         container = container or _base(word) in _CONTAINER_CMDS
     return None
 
@@ -299,12 +339,348 @@ def _expand(argv: list, env: dict) -> list:
     return out
 
 
+def _start_command(exec_line: str, env: dict) -> list:
+    """The program and arguments of an ExecStart line with variables expanded."""
+    m = re.search(r"argv\[\]=(.*?) ; ignore_errors=", exec_line)
+    path = _exec_path(exec_line).split()[:1]
+    words = _split(m.group(1) if m else _exec_argv(exec_line), bool(path) and _base(path[0]) in _SHELLS)
+    return _expand(path + words[1:] if path else words, env)
+
+
+def _safe_owner(st, user: str) -> bool:
+    """True when only root, the unit's user or this program's user (or their own group) can change the file."""
+    if st.st_mode & stat.S_IWOTH or not (st.st_uid in (0, os.geteuid()) or st.st_uid == _user_uid(user)):
+        return False
+    if not st.st_mode & stat.S_IWGRP or st.st_gid == 0:
+        return True
+    try:
+        return pwd.getpwuid(st.st_uid).pw_gid == st.st_gid
+    except KeyError:
+        return False
+
+
+def _runs_in_shell(first_line: str) -> bool:
+    """True when a script's #! line names a shell, directly or through env."""
+    words = first_line[2:].split()
+    if words and _base(words[0]) == "env":
+        words = [w for w in words[1:] if not w.startswith("-") and "=" not in w]
+    return bool(words) and _base(words[0]) in _SHELLS
+
+
+def _read_script(path: str, user: str, named: bool, folder: str = "") -> str:
+    """Text of a shell script that others cannot change, else ''; OSError when unreadable or over _SEARCH_BYTES.
+    named: a shell was started with it, so it needs no #! line; folder: where a relative path starts."""
+    folders = {folder} if not path.startswith("/") else set()
+    path = os.path.join(folder, path)
+    if not path.startswith("/"):
+        return ""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, "rb", buffering=0) as fh:
+            st = os.fstat(fd)
+            head = fh.read(2) if stat.S_ISREG(st.st_mode) else b""
+            if not head or not (named or head == b"#!"):
+                return ""
+            folders |= {os.path.dirname(path), os.path.dirname(os.path.realpath(path))}
+            if not all(_safe_owner(s, user) for s in (st, *map(os.stat, folders))):
+                return ""
+            text = (head + (fh.read(_SEARCH_BYTES) or b"")).decode("utf-8", "replace")
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return ""
+    if not named and not _runs_in_shell(text.split("\n", 1)[0]):
+        return ""
+    if st.st_size > _SEARCH_BYTES:
+        raise OSError(path)
+    return text
+
+
+def _script_word(args: list) -> int:
+    """Position of the script in a shell's arguments, -1 when they name none."""
+    i = 0
+    while i < len(args) and args[i][:1] in ("-", "+", ""):
+        short = args[i] if re.fullmatch(r"[-+][A-Za-z]+", args[i]) else ""
+        if "c" in short:
+            return -1
+        i += 1 + short.count("o") + short.count("O") + (args[i] in ("--rcfile", "--init-file"))
+    return i if i < len(args) else -1
+
+
+def _script(exec_line: str, props: dict, env: dict) -> tuple:
+    """(text, arguments) of the shell script an ExecStart line of the unit runs, ('', []) when it runs none."""
+    path, args = _exec_path(exec_line), _start_command(exec_line, env)[1:]
+    named = _base(path) in _SHELLS
+    if named:
+        first = _script_word(args)
+        if first < 0:
+            return "", []
+        path, args = args[first], args[first + 1:]
+    text = _read_script(path, props.get("User", ""), named, props.get("WorkingDirectory", "").lstrip("!"))
+    return (text, args) if text else ("", [])
+
+
+class _ScriptClock:
+    """The time one detection run may spend on shell scripts, and the part one script gets."""
+
+    def __init__(self):
+        self.left, self.end, self.unreadable = _SCRIPTS_SECONDS, 0.0, False
+
+    @contextlib.contextmanager
+    def script(self):
+        began = time.monotonic()
+        self.end = began + min(self.left, _SCRIPT_SECONDS)
+        try:
+            yield
+        finally:
+            self.left -= time.monotonic() - began
+
+    def late(self) -> bool:
+        return time.monotonic() >= self.end
+
+
+class _GaveUp(Exception):
+    """A shell script is beyond a limit or has a here-document."""
+
+
+class _ScriptEnv(dict):
+    """A script's variables as far as they are known, with _UNKNOWN for the others."""
+
+    # Two are equal when their variables are.
+    __eq__ = dict.__eq__
+
+    def __init__(self, env: dict):
+        super().__init__((k, v.replace("$", _DOLLAR)) for k, v in env.items())
+        self.assigned: set = set()
+        self.since: Optional[set] = None
+        self.blocks, self.parens, self.chained = 0, 0, False
+
+    def record(self, name: str, value: Optional[str]) -> None:
+        """Set or (None) remove a variable; unknown when that is conditional or changes an earlier assignment."""
+        changed = name in self.assigned and self.get(name) != value
+        self.assigned.add(name)
+        if self.since is not None:
+            self.since.add(name)
+        if self.blocks or self.parens or self.chained or changed or len(value or "") > _MAX_VALUE:
+            self[name] = _UNKNOWN
+        elif value is None:
+            self.pop(name, None)
+        else:
+            self[name] = value
+
+    def end_command(self, command: str, operator: str) -> None:
+        """Follow ( ), && and || after a command."""
+        self.parens = max(0, self.parens + (operator == "(") - (operator == ")"))
+        if operator in ("&&", "||"):
+            self.chained = True
+        elif operator in (";", "&", ")") or (operator == "\n" and command.strip()):
+            self.chained = False
+
+
+def _parameter(body: str, quoted: bool, glued: bool, env: _ScriptEnv) -> str:
+    """A ${...} body as text for _expand, with its default filled in; _UNKNOWN or _MANY for other forms."""
+    m = _PARAMETER_RE.fullmatch(body)
+    if not m:
+        return _MANY if re.search(r"\[[@*]\]|\+", body) else _UNKNOWN
+    name, colon, default = m.groups()
+    if default is not None and env.since is not None and name not in env.since:
+        return _UNKNOWN
+    if default is None or (name in env and (env[name] or not colon)):
+        return "${" + name + "}" if quoted or glued else "$" + name
+    nested = _NESTED_RE.fullmatch(default)
+    if nested:
+        return _parameter(nested.group(1) or nested.group(2), quoted, glued, env)
+    plain = _DEFAULT_RE.fullmatch(default)
+    if not plain:
+        return _UNKNOWN
+    if quoted:
+        return plain.group(2)
+    return shlex.quote(plain.group(2)) if plain.group(1) else " ".join(map(shlex.quote, plain.group(2).split()))
+
+
+def _substitution(text: str, i: int, quoted: bool, env: _ScriptEnv) -> tuple:
+    """(text for _expand, next position) of the $ or ` expression at i."""
+    after = text[i + 1:i + 2]
+    if text[i] == "`":
+        end = text.find("`", i + 1)
+        return _UNKNOWN if quoted else _MANY, end + 1 if end > 0 else len(text)
+    if after and after in "({":
+        depth, closing = 0, {"(": ")", "{": "}"}[after]
+        for n in range(i + 1, len(text)):
+            depth += (text[n] == after) - (text[n] == closing)
+            if not depth:
+                glued = bool(re.match(r"\w", text[n + 1:n + 2]))
+                unknown = _UNKNOWN if quoted else _MANY
+                return (unknown if after == "(" else _parameter(text[i + 2:n], quoted, glued, env)), n + 1
+        return _UNKNOWN, len(text)
+    name = _NAME_RE.match(text, i + 1)
+    if name:
+        return _parameter(name.group(), quoted, False, env), name.end()
+    if after and after in "@*":
+        return _ALL_ARGS, i + 2
+    if after and after in "#?$!-0123456789":
+        return _UNKNOWN, i + 2
+    return (_UNKNOWN, i + 1) if after and after in "\"'" and not quoted else (_DOLLAR, i + 1)
+
+
+def _shell_commands(text: str, env: _ScriptEnv):
+    """(command, operator that ends it) of a shell script, without comments and redirections.
+    Literal $ signs become _DOLLAR; env is read again for every command."""
+    out: list = []
+    quoted, i, target = False, 0, None
+    arithmetic = text.rfind("))")
+    while i < len(text):
+        c, two = text[i], text[i:i + 2]
+        if c == "\\":
+            out.append({"\\\n": "", "\\$": _DOLLAR}.get(two, two))
+            i += 2
+            continue
+        if c in "$`":
+            piece, i = _substitution(text, i, quoted, env)
+            out.append(piece)
+            continue
+        if c == "'" and not quoted:
+            end = text.find("'", i + 1)
+            end = end if end > 0 else len(text)
+            out.append(text[i:end + 1].replace("$", _DOLLAR))
+            i = end + 1
+            continue
+        if c == '"':
+            quoted = not quoted
+        elif not quoted:
+            if not out or out[-1][-1:] in (" ", "\t"):
+                skip = _SKIP_RE.match(text, i)
+                if skip:
+                    i = skip.end()
+                    continue
+            operator = _SHELL_OPERATOR_RE.match(text, i)
+            if target is not None and (operator or c in " \t"):
+                del out[target:]
+                target = None
+            if two == "((" and i + 2 <= arithmetic:
+                out.append(" ")
+                i = text.find("))", i + 2) + 2
+                continue
+            if operator:
+                op, i = operator.group(), operator.end()
+                if op in ("<<", "<<-"):
+                    raise _GaveUp
+                if "<" in op or ">" in op:
+                    out.append(" ")
+                    target, i = len(out), re.compile(r"[ \t]*").match(text, i).end()
+                    continue
+                yield "".join(out), op
+                out = []
+                continue
+        out.append(c)
+        i += 1
+    yield "".join(out[:target]), "\n"
+
+
+def _hide_unknown(word: str) -> str:
+    """The word with a value that has an unresolved part replaced by _UNKNOWN as a whole."""
+    if not _VAR_RE.search(word):
+        return word
+    name, sep, _ = word.partition("=")
+    keep = sep and (name.startswith("-") or _NAME_RE.fullmatch(name)) and not _VAR_RE.search(name)
+    return name + sep + _UNKNOWN if keep else _UNKNOWN
+
+
+def _may_hide_port(args: list) -> bool:
+    """True when server arguments without --port have an unresolved word that could stand for one."""
+    if any(w == "--port" or w.startswith("--port=") for w in args):
+        return False
+    for n, word in enumerate(args):
+        before = args[n - 1] if n else ""
+        value = before.startswith("-") and "=" not in before and not _SWITCH_RE.match(before)
+        if not value and (_MANY in word or (_VAR_RE.fullmatch(word) and (n or not word.startswith("${")))):
+            return True
+    return False
+
+
+def _assign(words: list, env: _ScriptEnv, array: bool) -> bool:
+    """Record the variables a command sets or may set; False when it can also run a program."""
+    declares = words[:1] and words[0] in ("export", "readonly", "declare", "local", "typeset")
+    pairs = [_RECORD_RE.fullmatch(w) for w in words[bool(declares):]]
+    if declares or all(pairs):
+        for m in filter(None, pairs):
+            env.record(m.group(1), _UNKNOWN if m.group(2) or (array and m is pairs[-1]) else m.group(3))
+        return True
+    n = next(n for n, m in enumerate(pairs) if not m)
+    program, rest = words[n], words[n + 1:]
+    if program == "unset":
+        for name in rest:
+            env.record(name, None)
+    if program in _SETS_VARIABLES or (program == "printf" and rest[:1] == ["-v"]):
+        env.since = set()
+        env.update((name, _UNKNOWN) for name in rest if _NAME_RE.fullmatch(name))
+    return program in ("echo", "printf")
+
+
+def _script_commands(text: str, args: Optional[list], env: _ScriptEnv, clock: _ScriptClock):
+    """Words of each command of a shell script that can run a program; assignments go into env.
+    Raises _GaveUp when the script grows or takes too much."""
+    grown = total = 0
+    for command, end in _shell_commands(text, env):
+        grown += sum(len(env.get(name, "")) for name in re.findall(r"\$\{?(\w+)", command))
+        grown += command.count(_ALL_ARGS) * sum(len(a) + 1 for a in args or ())
+        if grown > _SCRIPT_BYTES or clock.late():
+            raise _GaveUp
+        words: list = []
+        for word in _expand(_split(command, shell=True), env):
+            words += args if word == _ALL_ARGS and args is not None else [word.replace(_ALL_ARGS, _MANY)]
+        total += len(words)
+        if len(words) > _MAX_WORDS or total > _MAX_SCRIPT_WORDS:
+            raise _GaveUp
+        words = words[2:] if words[:1] == ["function"] else words
+        while words and words[0] in _SHELL_KEYWORDS:
+            keyword = words.pop(0)
+            env.blocks = max(0, env.blocks + (keyword in _SHELL_OPENS) - (keyword in _SHELL_CLOSES))
+            if keyword in ("for", "select", "case"):
+                env.update((name, _UNKNOWN) for name in words[:1])
+                words = []
+        if words[:1] == ["shift"] or words[:2] == ["set", "--"]:
+            args = None
+        if not _assign(words, env, end == "(" and command.endswith("=")):
+            yield words
+        env.end_command(command, end)
+
+
+def _unsure_launch(env: dict) -> _UnitLaunch:
+    """The launch of a script that mentions vLLM but could not be followed: its settings are unknown."""
+    return _UnitLaunch(["vllm", "serve", "--port", _UNKNOWN], env, False, True)
+
+
+def _script_launch(text: str, args: Optional[list], env: dict, clock: _ScriptClock) -> Optional[_UnitLaunch]:
+    """The first vLLM start command of a shell script, with its variables resolved, or None."""
+    if "vllm" not in text.lower():
+        return None
+    if len(text) > _SCRIPT_BYTES or clock.late():
+        return _unsure_launch(env)
+    known, words, found = _ScriptEnv(env), [], None
+    try:
+        for words in _script_commands(text, args, known, clock):
+            found = _find_args(words)
+            if found:
+                break
+    except _GaveUp:
+        return _unsure_launch(env)
+    if not found:
+        return None
+    head = len(words) - len(found[0])
+    argv = [_hide_unknown(w) if w.startswith("-") or n < head and _ASSIGN_RE.fullmatch(w)
+            else _UNKNOWN if n >= head and _VAR_RE.search(w) else w for n, w in enumerate(words)]
+    argv += ["--port", _UNKNOWN] if _may_hide_port(found[0]) else []
+    if _VAR_RE.search(known.get("VLLM_API_KEY", "")):
+        known["VLLM_API_KEY"] = _UNKNOWN
+    return _UnitLaunch([w.replace(_DOLLAR, "$") for w in argv],
+                       {k: v.replace(_DOLLAR, "$") for k, v in known.items()}, False)
+
+
 def _show(unit: str, run) -> dict:
-    """The unit's properties, with every ExecStart line kept and joined by newlines."""
+    """The unit's properties and WorkingDirectory, with every ExecStart line kept and joined by newlines."""
     texts = []
 
-    def keep(*args, **kwargs):
-        res = run(*args, **kwargs)
+    def keep(cmd, **kwargs):
+        res = run([*cmd[:-1], cmd[-1] + ",WorkingDirectory"], **kwargs)
         texts.append(getattr(res, "stdout", "") or "")
         return res
 
@@ -315,20 +691,35 @@ def _show(unit: str, run) -> dict:
     return props
 
 
-def _unit_launch(props: dict, read=open) -> Optional[_UnitLaunch]:
-    """The unit's first start command that runs a vLLM server, or None."""
+def _follow_script(line: str, props: dict, env: dict, clock: _ScriptClock) -> Optional[_UnitLaunch]:
+    """The vLLM launch in the shell script an ExecStart line runs, or None; never raises."""
+    with clock.script():
+        try:
+            text, args = _script(line, props, env)
+        except Exception:
+            clock.unreadable = True
+            return None
+        try:
+            return _script_launch(text, args, env, clock)
+        except Exception:
+            return _unsure_launch(env)
+
+
+def _unit_launch(props: dict, read=open, clock: Optional[_ScriptClock] = None) -> Optional[_UnitLaunch]:
+    """The unit's first start command that runs a vLLM server, itself or in its shell script, or None."""
     exec_start = props.get("ExecStart", "")
-    if props.get("LoadState") != "loaded" or "vllm" not in exec_start.lower():
+    if props.get("LoadState") != "loaded":
         return None
-    env = _unit_env(props, read)
+    env, clock, unsure = _unit_env(props, read), clock or _ScriptClock(), None
     for line in exec_start.splitlines():
-        m = re.search(r"argv\[\]=(.*?) ; ignore_errors=", line)
-        path = _exec_path(line).split()[:1]
-        words = _split(m.group(1) if m else _exec_argv(line), bool(path) and _base(path[0]) in _SHELLS)
-        argv = _expand(path + words[1:] if path else words, env)
+        argv = _start_command(line, env)
         if _find_args(argv):
             return _UnitLaunch(argv, env, _helper_accepts(exec_start))
-    return None
+        launch = _follow_script(line, props, env, clock)
+        if launch and not launch.unsure:
+            return launch
+        unsure = unsure or launch
+    return unsure
 
 
 def _systemctl(args: list, run) -> str:
@@ -340,7 +731,7 @@ def _systemctl(args: list, run) -> str:
 
 
 def _vllm_unit_names(run) -> list:
-    """Services whose start command mentions vllm, from unit files and units in memory."""
+    """Services whose start command or shell script mentions vllm, from unit files and units in memory."""
     listed = _systemctl(["list-unit-files", "--type=service", "--no-legend", "--plain"], run)
     listed += "\n" + _systemctl(["list-units", "--all", "--type=service", "--no-legend", "--plain"], run)
     words = [ln.split()[0] for ln in listed.splitlines() if ln.split()]
@@ -348,10 +739,17 @@ def _vllm_unit_names(run) -> list:
     if not names:
         return []
     out = []
-    for block in _systemctl(["show", "-p", "Id,ExecStart", "--", *names], run).split("\n\n"):
-        m = re.search(r"^Id=(.+)$", block, re.M)
-        if m and re.search(r"^ExecStart=.*vllm", block, re.M | re.I):
-            out.append(m.group(1))
+    for block in _systemctl(["show", "-p", "Id,ExecStart,User,Environment,WorkingDirectory", "--", *names],
+                            run).split("\n\n"):
+        props = dict(re.findall(r"^(\w+)=(.*)$", block, re.M))
+        env = _unit_env({"Environment": props.get("Environment", "")})
+        for line in re.findall(r"^ExecStart=(.+)$", block, re.M):
+            named = "vllm" in line.lower()
+            if not named:
+                with contextlib.suppress(Exception):
+                    named = "vllm" in _script(line, props, env)[0].lower()
+            if named and props.get("Id"):
+                out.append(props["Id"])
     return list(dict.fromkeys(out))
 
 
@@ -414,11 +812,15 @@ def _belongs(status: str, pid: int, main_pid: str, user: str) -> bool:
     return main_pid not in ("", "0") and main_pid in (str(pid), parent.group(1) if parent else "")
 
 
+def _has_own_network(proc_root: str, pid: int, cgroup: str) -> bool:
+    """True for a process outside any service whose network is not this machine's: a container without a cgroup."""
+    mine, host = (_file_id(os.path.join(proc_root, p, "net", "tcp")) for p in (str(pid), ""))
+    return bool(mine and host and mine != host) and not re.search(r"\.service\s*$", cgroup, re.M)
+
+
 def _read_proc(proc_root: str, pid: int, argv: list, show, want: str, given: bool) -> Optional[tuple]:
     """(the process, whether it was renamed) for a vLLM server's process, else None.
-
-    own_unit is set when its unit's start command runs vLLM or the unit is the given one.
-    """
+    own_unit: its unit's start command surely runs vLLM, or the unit is the given one."""
     was_renamed = argv[0].startswith("VLLM::")
     if not was_renamed and _server_args(argv) is None:
         return None
@@ -429,12 +831,14 @@ def _read_proc(proc_root: str, pid: int, argv: list, show, want: str, given: boo
     if was_renamed and not launch:
         return None
     status = _read(os.path.join(proc_root, str(pid), "status"))
-    own_unit = bool(launch or (unit == want and given))
+    own_unit = bool((launch and not launch.unsure) or (unit == want and given))
     if props.get("LoadState") != "loaded" or unit in _AGENT_UNITS or not (
-            own_unit or _belongs(status, pid, main_pid, props.get("User", ""))):
+            launch or own_unit or _belongs(status, pid, main_pid, props.get("User", ""))):
         unit, props, unit_env = "", {}, {}
     uid = _uid(status)
-    rootless = container and bool(_USER_CGROUP_RE.search(cgroup))
+    own_net = not container and not unit and _has_own_network(proc_root, pid, cgroup)
+    rootless = own_net or (container and bool(_USER_CGROUP_RE.search(cgroup)))
+    container = container or own_net
     owner = _USER_UID_RE.search(cgroup) if rootless else None
     direct = bool(launch and launch.direct) if unit else is_direct_launch(argv)
     own_unit = own_unit and bool(unit)
@@ -445,25 +849,23 @@ def _read_proc(proc_root: str, pid: int, argv: list, show, want: str, given: boo
                  direct, trusted, own_unit), was_renamed
 
 
-def _scan(proc_root: str, run, read, want: str, given: bool) -> tuple:
+def _scan(proc_root: str, run, read, want: str, given: bool, clock: _ScriptClock) -> tuple:
     """(vLLM server processes by pid, root's docker-proxy command lines, rootless network helpers).
-
-    Processes outside a service or system container stop being collected after _MAX_OTHERS.
-    """
+    No process environment is read here."""
     try:
         pids = sorted(int(n) for n in os.listdir(proc_root) if re.fullmatch(r"[0-9]+", n))
     except OSError:
         return [], [], []
     procs, renamed, proxies, helpers, shown = [], [], [], [], {}
-    others = 0
 
     def show(unit):
         if unit not in shown:
             props = _show(unit, run)
-            launch = _unit_launch(props, read)
+            launch = _unit_launch(props, read, _ScriptClock() if unit == want else clock)
             main = "" if launch else _systemctl(["show", "-p", "MainPID", "--", unit], run)
             m = re.search(r"^MainPID=(\d+)$", main, re.M)
-            shown[unit] = (props, launch, _unit_env(props, read), m.group(1) if m else "")
+            env = launch.env if launch else _unit_env(props, read)
+            shown[unit] = (props, launch, env, m.group(1) if m else "")
         return shown[unit]
 
     for pid in pids:
@@ -473,7 +875,7 @@ def _scan(proc_root: str, run, read, want: str, given: bool) -> tuple:
                 if re.search(r"^Uid:\s+0\s", _read(os.path.join(proc_root, str(pid), "status")), re.M):
                     proxies.append(argv)
                 continue
-            if argv and _base(argv[0]) in (*_PASTA, _ROOTLESSPORT):
+            if argv and _base(argv[0]) in (*_PASTA, _ROOTLESSPORT, _ROOTLESS_PROXY, _SLIRP, _ROOTLESSKIT):
                 uid = _uid(_read(os.path.join(proc_root, str(pid), "status")))
                 helpers.append(_NetHelper(pid, uid, argv))
                 continue
@@ -483,11 +885,6 @@ def _scan(proc_root: str, run, read, want: str, given: bool) -> tuple:
         if not found:
             continue
         proc, was_renamed = found
-        if not proc.unit and (proc.rootless or not proc.container):
-            others += 1
-            if others > _MAX_OTHERS:
-                continue
-        proc = proc._replace(env=dict(proc.env, **_environ(proc_root, pid)))
         (renamed if was_renamed else procs).append(proc)
     units = {p.unit for p in procs}
     for proc in renamed:
@@ -735,11 +1132,19 @@ class _Pass:
     def __init__(self, hint: Optional[int], proxies: list, helpers: list, proc_root: str, probe):
         self.hint, self.proxies, self.proc_root, self.probe = hint, proxies, proc_root, probe
         self.pastas = [h for h in helpers if _base(h.argv[0]) in _PASTA]
+        self.rootless_proxies = [h for h in helpers if _base(h.argv[0]) == _ROOTLESS_PROXY]
+        self.slirps = [h for h in helpers if _base(h.argv[0]) == _SLIRP]
+        self.rootlesskits = [h for h in helpers if _base(h.argv[0]) == _ROOTLESSKIT]
         self.rootless: list = []
+        self.plain: dict = {}
+        self.nets: dict = {}
         self.rootlessports = [h for h in helpers if _base(h.argv[0]) == _ROOTLESSPORT]
         self.answers: dict = {}
         self.seen: dict = {}
         self.gone: set = set()
+        self.clock = _ScriptClock()
+        self.fds: dict = {}
+        self.below: Optional[dict] = None
         net = os.path.join(proc_root, "net")
         self.listeners, self.ips, self.routes = _listeners(net), _own_ips(net), _routes(net)
         self.end = time.monotonic() + _PASS_SECONDS
@@ -773,13 +1178,68 @@ class _Pass:
         """Who would answer there: 'ok' (one of these uids), 'bad', 'none', or '' when unknown."""
         if self.listeners is None:
             return ""
-        here = [li for li in self.listeners if li.port == port]
+        rows = self.answering(port, address)
+        if not rows:
+            return "none"
+        return "ok" if all(li.uid in uids for li in rows) else "bad"
+
+    def answering(self, port: Optional[int], address: str) -> list:
+        """The listeners that get a connection to this address and port."""
+        here = [li for li in self.listeners or () if li.port == port]
         wild = _WILDCARDS[1:] if ":" in address else _WILDCARDS
-        for ip in (address, *wild):
-            uid_list = [li.uid for li in here if li.ip == ip]
-            if uid_list:
-                return "ok" if all(u in uids for u in uid_list) else "bad"
-        return "none"
+        return next((rows for rows in ([li for li in here if li.ip == ip] for ip in (address, *wild)) if rows), [])
+
+    def inodes(self, pid) -> Optional[set]:
+        """Socket inodes a process holds, None when they cannot be read; read once per run."""
+        if pid not in self.fds:
+            self.fds[pid] = _socket_inodes(os.path.join(self.proc_root, str(pid)))
+        return self.fds[pid]
+
+    def descendants(self, pid: int) -> list:
+        """Every process below this one."""
+        if self.below is None:
+            self.below = {}
+            for name in os.listdir(self.proc_root):
+                status = _read(os.path.join(self.proc_root, name, "status")) if name.isdigit() else ""
+                m = re.search(r"^PPid:\s+(\d+)", status, re.M)
+                if m:
+                    self.below.setdefault(int(m.group(1)), []).append(int(name))
+        out, seen = [pid], {pid}
+        for parent in out:
+            new = [p for p in self.below.get(parent, ()) if p not in seen]
+            seen.update(new)
+            out += new
+        return out[1:]
+
+    def held(self, proc: _Proc, rows: list) -> list:
+        """Those listeners that the process or its descendants hold, by user when its sockets cannot be read."""
+        inodes = self.inodes(proc.pid)
+        if inodes is None:
+            return [li for li in rows if li.uid == proc.uid]
+        if any(li.inode not in inodes for li in rows):
+            inodes = inodes.union(*(self.inodes(p) or () for p in self.descendants(proc.pid)))
+        return [li for li in rows if li.inode in inodes]
+
+    def bound(self, port: Optional[int], address: str, held) -> str:
+        """The widest address of the port's listeners that held() keeps, the used one before other single ones."""
+        ips = {li.ip for li in held([li for li in self.listeners or () if li.port == port])}
+        return next((ip for ip in ("::", "0.0.0.0", address, *sorted(ips)) if ip in ips), "")
+
+    def choose(self, procs: list) -> list:
+        """The processes to examine, with VLLM_API_KEY; at most _MAX_OTHERS outside a service or system container.
+        Those on the saved port come first, then trusted ones, then listening ones."""
+        others = [p for p in procs if not p.unit and (p.rootless or not p.container)]
+
+        def rank(proc):
+            inodes = None if proc.container else self.inodes(proc.pid)
+            ports = {li.port for li in self.listeners or ()
+                     if (li.uid == proc.uid if inodes is None else li.inode in inodes)}
+            return self.hint not in ports, not proc.trusted, not ports, proc.pid
+
+        if len(others) > _MAX_OTHERS:
+            dropped = {p.pid for p in sorted(others, key=rank)[_MAX_OTHERS:]}
+            procs = [p for p in procs if p.pid not in dropped]
+        return [p._replace(env=dict(p.env, **_environ(self.proc_root, p.pid))) for p in procs]
 
     def forwarded(self, address: str) -> set:
         """Host ports that docker-proxy holds at this address."""
@@ -788,9 +1248,9 @@ class _Pass:
 
     def own_ports(self, proc: _Proc) -> Optional[list]:
         """TCP ports the process listens on (a container's in its own network), or None when unreadable."""
-        base = os.path.join(self.proc_root, str(proc.pid))
-        inodes = _socket_inodes(base)
-        table = _listeners(os.path.join(base, "net")) if proc.container else self.listeners
+        inodes = self.inodes(proc.pid)
+        net = os.path.join(self.proc_root, str(proc.pid), "net")
+        table = _listeners(net) if proc.container else self.listeners
         if inodes is None or table is None:
             return None
         return sorted({li.port for li in table if li.inode in inodes})
@@ -830,17 +1290,24 @@ class _Pass:
                 return pid
         return ""
 
-    def crowded(self, proc: _Proc, port: Optional[int]) -> bool:
-        """True when several rootless containers of the same user serve on the same container port."""
+    def crowded(self, proc: _Proc, port: Optional[int], any_port: bool = False) -> bool:
+        """True when several rootless containers of the same user serve on the same (or any) container port."""
         host, nets = self.net_id(), set()
         for other in self.rootless:
-            if other.uid == proc.uid and launch_settings(other.argv, other.env)["port"] == port:
+            if other.uid == proc.uid and (any_port or launch_settings(other.argv, other.env)["port"] == port):
                 nets.add(self.net_id(other.pid))
         return len(nets - {None, host}) > 1
 
-    def tied(self, proc: _Proc, pasta: _NetHelper) -> Optional[bool]:
-        """Whether a pasta process serves this container's network, None when that cannot be read."""
-        path = flag_value(pasta.argv, "--netns")
+    def container_ips(self, proc: _Proc) -> set:
+        """The addresses in a container's network; read once per run."""
+        if proc.pid not in self.nets:
+            self.nets[proc.pid] = _own_ips(os.path.join(self.proc_root, str(proc.pid), "net"))
+        return self.nets[proc.pid]
+
+    def tied(self, proc: _Proc, helper: _NetHelper) -> Optional[bool]:
+        """Whether a pasta or slirp4netns process serves this container's network, None when that cannot be read."""
+        slirp = _base(helper.argv[0]) == _SLIRP
+        path = "".join(helper.argv[-2:-1]) if slirp else flag_value(helper.argv, "--netns")
         outside = self.outer_parent(proc)
         if not outside or not path.startswith("/"):
             return None
@@ -849,14 +1316,23 @@ class _Pass:
         return mine == served if mine and served and mine[0] == served[0] else None
 
     def held_by(self, helper: _NetHelper) -> list:
-        """This machine's listeners that a rootlessport process holds, empty when unreadable."""
-        inodes = _socket_inodes(os.path.join(self.proc_root, str(helper.pid))) or ()
+        """This machine's listeners that a rootlessport or slirp4netns process holds, empty when unreadable."""
+        inodes = self.inodes(helper.pid) or ()
         return [li for li in self.listeners or () if li.inode in inodes]
 
     def rootless_ports(self, proc: _Proc, port: Optional[int]) -> tuple:
         """Host ports forwarded to a rootless container: (all, those likely to lead to port, exact source)."""
+        ips = self.container_ips(proc)
+        proxies = [h.argv for h in self.rootless_proxies if h.uid == proc.uid and ips]
+        pairs = self.reachable(_published_ports(proxies, port, ips))
+        if pairs:
+            return pairs, pairs, _ROOTLESS_PROXY
         net = self.net_id(proc.pid)
         ports = [h for h in self.rootlessports if h.uid == proc.uid and net and self.net_id(h.pid) == net]
+        slirp = [h for h in self.slirps if h.uid == proc.uid and self.inodes(h.pid) is not None and self.tied(proc, h)]
+        if slirp and not ports and not any(self.held_by(h) for h in slirp):
+            return [], [], _SLIRP
+        ports = ports or slirp
         if ports:
             pairs = []
             for li in (li for h in ports for li in self.held_by(h)):
@@ -879,20 +1355,48 @@ class _Pass:
             return pairs, pairs, _PASTA[0] if mine else ""
         return [], [], _PASTA[0] if mine else ""
 
-    def rootless_held(self, port: Optional[int], uid: int) -> bool:
-        """True when a pasta or rootlessport process of this user is known to hold the host port."""
+    def plain_held(self, port: Optional[int]) -> bool:
+        """True when a vLLM outside any container was started for this port and holds it."""
+        rows = [li for li in self.listeners or () if li.port == port]
+        return bool(rows) and any(self.held(p, rows) for p in self.plain.get(port, ()))
+
+    def rootless_held(self, port: Optional[int], proc: _Proc) -> bool:
+        """True when the host port is known to lead to another container of this user."""
+        uid, ips = proc.uid, {str(ip) for ip in self.container_ips(proc)}
+        if any(_port(flag_value(h.argv, "-host-port")) == port and flag_value(h.argv, "-container-ip") not in ips
+               for h in self.rootless_proxies if h.uid == uid):
+            return True
+        others = [h for h in self.slirps if h.uid == uid and self.tied(proc, h) is False]
         return any(port and first <= port <= last for h in self.pastas if h.uid == uid
                    for _, first, last, target in _pasta_maps(h.argv) if (first, last, target) != _EVERY_PORT) \
-            or any(li.port == port for h in self.rootlessports if h.uid == uid for li in self.held_by(h))
+            or any(li.port == port for h in (*self.rootlessports, *others) if h.uid == uid for li in self.held_by(h))
+
+    def guessed_ports(self, proc: _Proc) -> list:
+        """(address, port) of up to _MAX_GUESSES ports of a rootless container's user, when its helper is unreadable."""
+        net = self.net_id(proc.pid)
+        mine = [h for h in (*self.rootlesskits, *self.rootlessports, *self.pastas, *self.slirps) if h.uid == proc.uid]
+        hidden = any(
+            h in self.rootlesskits
+            or (h in self.rootlessports and self.net_id(h.pid) in (net, None) and self.inodes(h.pid) is None)
+            or (h in self.pastas and self.tied(proc, h) is None)
+            or (h in self.slirps and self.tied(proc, h) is not False)
+            for h in mine)
+        places: dict = {}
+        for li in sorted(self.listeners or (), key=lambda li: li.port) if hidden else ():
+            address = _address(li.ip, self.ips)
+            if li.uid != proc.uid or li.port in self.forwarded(address) or self.rootless_held(li.port, proc):
+                continue
+            if li.port not in places and len(places) == _MAX_GUESSES:
+                break
+            places.setdefault(li.port, []).extend((address, "::1") if li.ip == "::" else (address,))
+        return [(address, port) for port, addresses in places.items() for address in dict.fromkeys(addresses)]
 
     def pick_port(self, proc: _Proc, settings: dict, tls: bool) -> tuple:
-        """(address, port, answer, tied): where this vLLM answers, else its configured port, None if not its own.
-
-        tied is False when the answer may come from another container of the same user.
-        """
+        """(address, port, answer, tied, holds): where this vLLM answers, else its configured port, None if not its own.
+        tied is False when another container of the same user may have answered; holds is Detection.holds_port."""
         port = settings["port"]
         own = None if proc.container and not proc.rootless else self.own_ports(proc)
-        ips = _own_ips(os.path.join(self.proc_root, str(proc.pid), "net")) if proc.container else set()
+        ips = self.container_ips(proc) if proc.container else set()
         isolated = self.isolated(proc, ips)
         address = _LOCALHOST if isolated else _address(settings["host"], self.ips)
         published, likely, exact = [], [], ""
@@ -904,8 +1408,8 @@ class _Pass:
         if proc.rootless and isolated and not published and not exact and self.crowded(proc, port):
             ok = self.hint not in self.forwarded(address) and self.holder(self.hint, address, uids) in ("ok", "")
             answer = self.ask(self.hint, address, tls) if ok else ""
-            return address, self.hint if answer else None, answer, False
-        known = not isolated or exact == _PASTA[0] or (bool(published) and not proc.rootless)
+            return address, self.hint if answer else None, answer, False, False
+        known = not isolated or exact in (_PASTA[0], _ROOTLESS_PROXY) or (bool(published) and not proc.rootless)
         places = list(published)
         if not published and not exact:
             places = likely = [(address, port)]
@@ -915,11 +1419,23 @@ class _Pass:
             places += [(address, p) for p in own]
         if likely and not published and (port is None or settings["config_file"] or proc.container):
             places.append((address, self.hint))
+        guesses = self.guessed_ports(proc) if proc.rootless and isolated and not published and not exact else []
+        guesses = [at for at in guesses if at not in places]
+        places += guesses
+
+        def holds(at, answered):
+            if proc.rootless and isolated:
+                return self.holder(at[1], at[0], (proc.uid,)) == "ok"
+            if isolated:
+                return (answered or at in published) and self.holder(at[1], at[0], (0,)) == "ok"
+            rows = self.answering(at[1], at[0])
+            return bool(rows) and self.held(proc, rows) == rows
 
         def state(at):
             if at in published and not proc.rootless:
                 return "ok"
-            other = proc.rootless and at not in published and self.rootless_held(at[1], proc.uid)
+            other = proc.rootless and at not in published and (
+                self.rootless_held(at[1], proc) or (isolated and self.plain_held(at[1])))
             if other or at[1] in self.forwarded(at[0]):
                 return "bad"
             return self.holder(at[1], at[0], uids)
@@ -931,18 +1447,19 @@ class _Pass:
         for at in [] if foreign else places:
             answer = self.ask(at[1], at[0], tls) if state(at) in ("ok", "") else ""
             if answer:
-                return at[0], at[1], answer, True
+                tied = at not in guesses or not self.crowded(proc, port, any_port=True)
+                return at[0], at[1], answer, tied, tied and holds(at, True)
         if isolated and not proc.rootless and not published:
             for ip in sorted((i for i in ips - self.ips if not i.is_loopback), key=lambda i: (i.version, i)):
                 usable = not ip.is_link_local and _attached(ip, self.routes)
                 answer = self.ask(port, str(ip), tls) if usable else ""
                 if answer:
-                    return str(ip), port, answer, True
+                    return str(ip), port, answer, True, True
         found = state(likely[0]) if likely else "bad"
         refused = likely and any(self.denied(p, a, tls, known) for a, p in places if p == likely[0][1])
         if found == "bad" or refused or (isolated and not exact and (foreign or found == "none")):
-            return address, None, "", True
-        return likely[0][0], likely[0][1], "", True
+            return address, None, "", True, False
+        return likely[0][0], likely[0][1], "", True, holds(likely[0], False)
 
     def from_proc(self, proc: _Proc) -> tuple:
         """(detection, answer) for one process."""
@@ -950,15 +1467,19 @@ class _Pass:
             return self.seen[proc.pid]
         settings = launch_settings(proc.argv, proc.env)
         tls = _uses_tls(proc.argv)
-        address, port, answer, tied = self.pick_port(proc, settings, tls)
+        address, port, answer, tied, holds = self.pick_port(proc, settings, tls)
+        if not _cmdline(self.proc_root, proc.pid):
+            raise ProcessLookupError(proc.pid)
         if not tied:
             det = Detection(found=True, running=True, container=True, port=port, needs_key=answer == "key",
                             api_url=_api_url(address, port, tls), stable_url=port is not None,
-                            identified=bool(answer), trusted=proc.trusted)
+                            identified=bool(answer))
             self.seen[proc.pid] = det, answer
             return det, answer
         det = _detection(settings, port, answer, address, tls, proc.container, proc.direct)
-        det.running, det.pid, det.trusted = True, proc.pid, proc.trusted
+        det.running, det.pid, det.holds_port, det.trusted = True, proc.pid, holds, proc.trusted and holds
+        if not proc.container:
+            det.listen = self.bound(port, address, lambda rows: self.held(proc, rows))
         det.stable_url = bool(det.api_url) and _address(address, self.ips) == address
         det.process_user = _process_user(_read(os.path.join(self.proc_root, str(proc.pid), "status")))
         if proc.unit:
@@ -991,12 +1512,13 @@ class _Pass:
         kept = det and det.identified and det.port == self.hint
         return None if rival and not (kept and rival.port != self.hint) else det
 
-    def from_unit(self, name: str, run, read) -> Optional[Detection]:
-        """A detection from a unit's start command alone; an active unit counts as running."""
+    def from_unit(self, name: str, run, read, given: Optional[bool] = None) -> Optional[Detection]:
+        """A detection from a unit's start command alone; an active unit counts as running.
+        given is None unless it is the configured unit; an unsure start command counts only for that one."""
         try:
             props = _show(name, run)
-            launch = _unit_launch(props, read)
-            if not launch:
+            launch = _unit_launch(props, read, self.clock if given is None else _ScriptClock())
+            if not launch or (launch.unsure and given is None):
                 return None
             settings = launch_settings(launch.argv, launch.env)
             container = _find_args(launch.argv)[1]
@@ -1007,14 +1529,19 @@ class _Pass:
             tls = _uses_tls(launch.argv)
             running = props.get("ActiveState") in ("active", "reloading")
             taken = not container and port in self.forwarded(address)
-            state = "bad" if taken else self.holder(port, address, (0, _user_uid(props.get("User", ""))))
+            uid = _user_uid(props.get("User", ""))
+            state = "bad" if taken else self.holder(port, address, (0, uid))
             answer = self.ask(port, address, tls) if running and state in ("ok", "") else ""
             port = None if state == "bad" or self.denied(port, address, tls, True) else port
             det = _detection(settings, port, answer, address, tls, container, launch.direct)
+            det.holds_port = running and self.holder(port, address, (uid,)) == "ok"
+            if running and not container:
+                det.listen = self.bound(port, address, lambda rows: [li for li in rows if li.uid == uid])
         except Exception:
             return None
         _set_unit(det, name, props)
-        det.process_user, det.running, det.trusted = det.unit_user, running, True
+        det.process_user, det.running, det.trusted = det.unit_user, running, det.holds_port or not running
+        det.trusted = det.trusted and (bool(given) or not launch.unsure)
         return det
 
     def any_unit(self, run, read) -> Optional[Detection]:
@@ -1040,16 +1567,21 @@ def detect(port_hint: Optional[int] = None, unit_hint: str = "", *, proc_root: s
     unit_given is False for a unit_hint that an earlier detection found, not the operator.
     """
     want = _unit_name(unit_hint)
-    procs, proxies, helpers = _scan(proc_root, run, read, want, unit_given)
+    clock = _ScriptClock()
+    procs, proxies, helpers = _scan(proc_root, run, read, want, unit_given, clock)
     now = _Pass(_port(str(port_hint)), proxies, helpers, proc_root, probe)
+    now.clock = clock
     now.rootless = [p for p in procs if p.rootless]
+    for proc in (p for p in procs if not p.container):
+        now.plain.setdefault(launch_settings(proc.argv, proc.env)["port"], []).append(proc)
+    procs = now.choose(procs)
     services = sorted((p for p in procs if p.own_unit), key=lambda p: p.unit != want)
     system = [p for p in procs if p.container and not p.rootless]
     others = [p for p in procs if not p.unit and p not in system]
     det = (now.best(services, want) or now.best(system, identified=True)
            or now.started([p for p in procs if p.unit and not p.own_unit], others))
     if not det and want:
-        det = now.from_unit(want, run, read)
+        det = now.from_unit(want, run, read, unit_given)
         if det and det.unit_state not in ("active", "reloading", "activating"):
             det = now.best(system) or det
     det = (det
@@ -1074,6 +1606,101 @@ def read_key(det: Detection, *, proc_root: str = "/proc", run=subprocess.run, re
     props = _show(det.unit, run)
     launch = _unit_launch(props, read)
     return find_key(launch.argv, launch.env) if launch else find_key([], _unit_env(props, read))
+
+
+def _open_safe(path: str, user: str = ""):
+    """open() for a file that only root, this program's user or the given user can change, else OSError."""
+    fh = open(path)
+    try:
+        if _safe_owner(os.fstat(fh.fileno()), user) and _safe_owner(os.stat(os.path.dirname(path)), user):
+            return fh
+        raise PermissionError(path)
+    except BaseException:
+        fh.close()
+        raise
+
+
+def _container_hides_vllm(args: list) -> bool:
+    """True when a docker, podman or nerdctl command names no image, or one that may be vLLM's."""
+    start = next((n for n, w in enumerate(args) if w in ("run", "create")), None)
+    if start is None:
+        return True
+    for n in range(start + 1, len(args)):
+        before = args[n - 1]
+        switch = n == start + 1 or not before.startswith("-") or "=" in before or before in _CONTAINER_SWITCHES \
+            or re.fullmatch(r"-[ditP]+", before)
+        if switch and not args[n].startswith("-"):
+            return "vllm" in args[n].lower() or bool(_VAR_RE.search(args[n]))
+    return True
+
+
+def _command_hides_vllm(argv: list, user: str, in_script: bool) -> bool:
+    """True when a command may start vLLM in a way that cannot be seen: a container tool, wrapper or interpreter."""
+    argv = list(itertools.dropwhile(lambda w: _ASSIGN_RE.fullmatch(w) or w in ("exec", "command"), argv))
+    name = _base(argv[0]) if argv else ""
+    if name in _CONTAINER_CMDS:
+        return _container_hides_vllm(argv[1:])
+    if name in (*_COMPOSE_CMDS, *_WRAPPER_CMDS) or _INTERPRETER_RE.fullmatch(name):
+        return True
+    if argv and _VAR_RE.search(argv[0]):
+        return True
+    if in_script and name in _SHELLS:
+        return True
+    first = ""
+    if argv and argv[0].startswith("/") and os.path.isfile(argv[0]):
+        with contextlib.suppress(OSError, UnicodeDecodeError), _open_safe(argv[0], user) as fh:
+            first = fh.readline(256)
+    return first.startswith("#!") and (in_script or not _runs_in_shell(first))
+
+
+def _hides_vllm(props: dict, clock: _ScriptClock) -> bool:
+    """True when a unit's start command, or its shell script, may start vLLM in a way that cannot be seen."""
+    env, user = _unit_env(props, _open_safe), props.get("User", "")
+    for line in props.get("ExecStart", "").splitlines():
+        argv = _start_command(line, env)
+        if _command_hides_vllm(argv, user, False):
+            return True
+        inline = next((n for n, w in enumerate(argv) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w)), 0)
+        text, args = " ".join(argv[inline + 1:]) if inline and _base(argv[0]) in _SHELLS else "", []
+        with clock.script():
+            text, args = (text, args) if text else _script(line, props, env)
+            commands = _script_commands(text, args, _ScriptEnv(env), clock)
+            if any(_command_hides_vllm(words, user, True) for words in commands):
+                return True
+    return False
+
+
+def runs_vllm(unit: str, *, proc_root: str = "/proc", run=subprocess.run) -> str:
+    """'yes' when a loaded service's command, script, main process or its direct child is vLLM, else 'no'.
+    'unknown' when systemd gives no answer or the command or script may hide vLLM."""
+    name = unit if unit.endswith(".service") else unit + ".service"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service", name) or "@." in name or name in _AGENT_UNITS:
+        return "no"
+    try:
+        props = _show(name, run)
+        if not props.get("LoadState"):
+            return "unknown"
+        if props["LoadState"] != "loaded":
+            return "no"
+        clock = _ScriptClock()
+        launch = _unit_launch(props, _open_safe, clock)
+        if launch and not launch.unsure:
+            return "yes"
+        m = re.search(r"^MainPID=(\d+)$", _systemctl(["show", "-p", "MainPID", "--", name], run), re.M)
+        if not m:
+            return "unknown"
+        user = props.get("User", "")
+        allowed = {0, _user_uid(user)}
+        for pid in os.listdir(proc_root) if m.group(1) != "0" else ():
+            status = _read(os.path.join(proc_root, pid, "status")) if pid.isdigit() else ""
+            ids = re.search(r"^Uid:((?:\s+\d+)+)", status, re.M)
+            if ids and {int(u) for u in ids.group(1).split()} <= allowed \
+                    and _belongs(status, int(pid), m.group(1), user) \
+                    and _server_args(_cmdline(proc_root, pid)) is not None:
+                return "yes"
+        return "unknown" if launch or clock.unreadable or _hides_vllm(props, clock) else "no"
+    except Exception:
+        return "unknown"
 
 
 # ---- command line ----
@@ -1102,6 +1729,9 @@ def _run(raw: list) -> Detection:
 
 def main(argv=None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
+    if raw and raw[0].split("=", 1)[0] == "--runs-vllm":
+        print(runs_vllm(flag_value(raw, "--runs-vllm")), flush=True)
+        return 0
     try:
         det = _run(raw)
     except Exception:

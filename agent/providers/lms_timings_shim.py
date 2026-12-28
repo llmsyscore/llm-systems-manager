@@ -178,8 +178,33 @@ def _proc_address(ip: str, port: int, v6: bool) -> str:
     return "".join(f"{int.from_bytes(raw[n:n + 4], sys.byteorder):08X}" for n in range(0, len(raw), 4)) + f":{port:04X}"
 
 
+def _peer_by_process(peer: tuple, local: tuple) -> Optional[int]:
+    """This agent's uid when one of its user's processes is the other end of the connection, else -1; None without psutil."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    me, want = os.geteuid(), [tuple(peer[:2]), tuple(local[:2])]
+    for proc in psutil.process_iter(["uids"]):
+        uids = proc.info.get("uids")
+        if not uids or uids.effective != me:
+            continue
+        try:
+            # psutil before 6.0 calls the method connections().
+            rows = (proc.net_connections if hasattr(proc, "net_connections") else proc.connections)(kind="tcp")
+        except (psutil.Error, OSError) as e:
+            log.debug("shim peer lookup: %s", type(e).__name__)
+            continue
+        if any([(str(end[0]).removeprefix("::ffff:"), end[1]) for end in (c.laddr, c.raddr) if end] == want for c in rows):
+            return me
+    return -1
+
+
 def peer_uid(peer: tuple, local: tuple, net: str = "/proc/net") -> Optional[int]:
-    """The uid of the local process at the other end of a connection; -1 when it isn't listed, None without /proc."""
+    """The uid of the local process at the other end of a connection; -1 when it isn't listed, None when unknown.
+    Without /proc only processes of the agent's own user are searched."""
+    if not os.path.isdir(net):
+        return _peer_by_process(peer, local)
     readable = False
     for name, v6 in (("tcp", False), ("tcp6", True)):
         want = [_proc_address(*peer[:2], v6), _proc_address(*local[:2], v6), "01"]
@@ -234,11 +259,13 @@ class _Handler(BaseHTTPRequestHandler):
         payload["stream"] = True
         opts = payload.get("stream_options") if isinstance(payload.get("stream_options"), dict) else {}
         payload["stream_options"] = dict(opts, include_usage=True)
+        auth = server.auth()
         t_start = time.perf_counter()
         try:
             resp = server.session.post(server.upstream + CHAT_PATH, json=payload, stream=True, timeout=(10, STREAM_TIMEOUT_S),
-                                       **server.auth())
+                                       **auth)
         except requests.RequestException as e:
+            server.on_error(e)
             self._send(502, {"error": {"message": f"{server.label} unreachable: {e}"[:300]}})
             return
         if resp.status_code != 200:
@@ -251,6 +278,7 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             out = collect_stream(resp.iter_lines(), t_start)
         except requests.RequestException as e:
+            server.on_error(e)
             self._send(502, {"error": {"message": f"{server.label} stream failed: {e}"[:300]}})
             return
         finally:
@@ -288,6 +316,7 @@ class Shim:
         self.label = label
         self._headers = headers        # sent upstream; a callable is asked for them on each request
         self.extra: "dict[str, Any]" = {}      # more requests arguments for each upstream call
+        self.on_error: "Callable[[Exception], None]" = lambda _e: None      # told about a failed upstream chat
         self.session = requests.Session()
         self._srv: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None

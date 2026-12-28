@@ -84,7 +84,7 @@ describe('vLLM header pill off-view', () => {
     window._vllmMetricsViewActive = () => false;
     window._fetchT = vi.fn(() => Promise.resolve({ json: async () => ({
       agent_online: true, vllm: { state: 'running', model: 'org/mistral-small-24b' } }) }));
-    load(vllmSrc, ['_updateVllmHeaderPill', 'fetchVllmMetrics']);
+    load(vllmSrc, ['_vllmKeyWord', '_updateVllmHeaderPill', 'fetchVllmMetrics']);
   });
 
   test('four off-view ticks fetch nothing; the fifth refreshes only the pill', async () => {
@@ -125,7 +125,7 @@ describe('host pages fetch only the light pill payload', () => {
     view(vllmSrc, '_vllmMetricsViewActive');
     window._vllmPillTick = 0;
     window._fetchT = vi.fn(() => Promise.resolve({ json: async () => ({ agent_online: true, vllm: {} }) }));
-    load(vllmSrc, ['_updateVllmHeaderPill', 'fetchVllmMetrics']);
+    load(vllmSrc, ['_vllmKeyWord', '_updateVllmHeaderPill', 'fetchVllmMetrics']);
     window._activeTab = 'dashboard';
     window._subTabState = { dashboard: 'vllm', llm: 'vllm' };
     for (let i = 0; i < 5; i++) await window.fetchVllmMetrics();

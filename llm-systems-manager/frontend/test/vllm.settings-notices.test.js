@@ -234,6 +234,42 @@ describe('the page', () => {
     expect(['vllmBtnStart', 'vllmBtnStop', 'vllmBtnRestart', 'vllmBtnStatus'].map(id => $(w, id).disabled)).toEqual([true, false, false, false]);
     expect($(w, 'vllmModelCards').textContent).not.toContain('start the vLLM unit');
   });
+  test('checked again after a lost connection: no Save and nothing about a key', async () => {
+    const s = { ...base, settings_source: 'detected', needs_key: true, key_note: 'The agent is checking the vLLM server again. Try again in a few seconds.' };
+    const w = await shown(payload({ ...s, rechecking: true }, 'running', { model: null, models: [] }));
+    expect(notes(w)).toEqual([s.key_note]);
+    expect(w.document.querySelector('#vllmSettingsBanner button')).toBeNull();
+    expect($(w, 'vllmCtrlBadge').textContent).toBe('running — checking again');
+    expect($(w, 'vllmStateText').textContent).toBe('VLLM · Active · checking again');
+    expect($(w, 'vllmModelCards').textContent).toBe('The agent is checking the vLLM server again.');
+    expect(w.eval('vllmServerStatus')(w.__d)).toMatchObject({ checking: true, noRun: true, canStart: false,
+      text: '<b>The agent is checking the vLLM server again.</b> Try again in a few seconds.' });
+    expect(w.document.body.textContent).not.toMatch(/VLLM_API_KEY|needs an API key/);
+    // Not confirmed: today's texts, with Save.
+    w.__d = payload({ ...s, key_note: 'Press Save to use the key with this server.' }, 'running', { model: null, models: [] });
+    await w.fetchVllmMetrics();
+    expect(notes(w)).toEqual([expect.stringContaining('Found vLLM on this computer'), 'Press Save to use the key with this server.']);
+    expect($(w, 'vllmCtrlBadge').textContent).toBe('running — needs an API key');
+    expect(w.eval('vllmServerStatus')(w.__d).checking).toBe(false);
+  });
+  test('a server that does not run keeps its Save notice while a check is waiting', () => {
+    expect(texts({ ...base, settings_source: 'detected', rechecking: true }, 'stopped')[0]).toBe(FOUND_TEXT);
+  });
+  test('stopping: badge, pills, notice, and no Start, Stop or Restart', async () => {
+    const w = await shown(payload(base, 'stopping'));
+    expect(notes(w)).toEqual(['vLLM is stopping. This can take up to 3 minutes.']);
+    expect($(w, 'vllmCtrlBadge').textContent).toBe('stopping');
+    expect($(w, 'vllmSrvPill').textContent).toBe('Server stopping');
+    expect($(w, 'vllmSrvPill').className).toContain('p-busy');
+    expect($(w, 'vllmStateText').textContent).toBe('VLLM · stopping');
+    expect(['vllmBtnStart', 'vllmBtnStop', 'vllmBtnRestart', 'vllmBtnStatus'].map(id => $(w, id).disabled)).toEqual([true, true, true, false]);
+    expect($(w, 'vllmModelCards').textContent).toBe('No models served — vLLM is stopping.');
+    expect(w.eval('vllmServerStatus')(payload(base, 'stopping')))
+      .toMatchObject({ stopping: true, off: true, noRun: true, canStart: false, text: '<b>vLLM server is stopping.</b> This can take up to 3 minutes.' });
+    w.__d = payload(base, 'stopped');
+    await w.fetchVllmMetrics();
+    expect($(w, 'vllmBtnStart').disabled).toBe(false);
+  });
   test('container: the buttons that cannot work are hidden, Status stays', async () => {
     const w = await shown(payload({ ...base, container: true, unit: '', ...NO_CONTROL }));
     expect(hidden(w)).toEqual([true, true, true, true]);
@@ -281,6 +317,18 @@ describe('the page', () => {
     expect(ban.parentElement.id).toBe('llm-vllm');
     expect(ban.compareDocumentPosition(DOC.getElementById('vllmSecModels')) & 4).toBe(4);
   });
+});
+
+test('the text of a running action is spelled right for every provider', async () => {
+  for (const [file, fn, id] of [['llmcontrol', 'serverAction', 'serverCtrlStatus'], ['lmstudio', 'lmsServerAction', 'lmsCtrlStatus'], ['vllm', 'vllmServerAction', 'vllmCtrlStatus']]) {
+    const w = runHarness({ sources: ["window._themedConfirm = () => Promise.resolve(true); window.fetch = () => new Promise(() => {});", fnSrc(srcFile(`js/${file}.js`), fn)],
+                           bodyHtml: `<span id="${id}"></span>` });
+    for (const [action, text] of [['start', 'Starting...'], ['stop', 'Stopping...'], ['restart', 'Restarting...']]) {
+      w[fn](action);
+      await flush();
+      expect(w.document.getElementById(id).textContent).toBe(text);
+    }
+  }
 });
 
 describe('badge and pill', () => {

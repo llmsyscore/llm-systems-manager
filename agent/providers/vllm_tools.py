@@ -130,7 +130,7 @@ def _bench_leaves_server(tokens: list) -> bool:
 
 def _bench_env(cmd: list, url: str) -> dict:
     """Popen arguments with the API key in the child's environment; {} without a key for this run."""
-    key = _v.auth_headers(url).get("Authorization", "").partition(" ")[2]
+    key = _v.request_headers(url).get("Authorization", "").partition(" ")[2]
     if not key or _bench_leaves_server(cmd[cmd.index("--result-filename") + 2:]):
         return {}
     env = {**os.environ, "OPENAI_API_KEY": key}
@@ -275,11 +275,12 @@ def _claim(kind: str = "live") -> Optional[dict]:
 
 def _open_shim(url: str) -> "_shim.Shim":
     """The timings shim in front of vLLM, with vLLM's key and certificate rule for its calls."""
-    headers = _v.auth_headers(url)
-    keyed: "dict[str, Any]" = {"headers": lambda: _v.auth_headers(url)} if headers else {}
+    headers = _v.request_headers(url)
+    keyed: "dict[str, Any]" = {"headers": lambda: _v.request_headers(url)} if headers else {}
     sh = _shim.Shim(url, native=False, label="vLLM", **keyed)
     sh.extra = {**_shared.key_args(headers, _v._is_here(url)), **_v.tls_args(url)}
     if keyed:
+        sh.on_error = _v.note_error
         sh.session.hooks["response"].append(lambda r, *_a, **_k: _v.note_answer(r.status_code, r.request.headers))
     if _v.tls_args(url):
         sh.session.verify = False
@@ -739,8 +740,8 @@ def _shown_args(args: list) -> str:
     return _v.hide_secrets(" ".join(run_conditions.redact_args(_shared.build_svcconfig_tokens([], args))))
 
 
-_EDITED_ERR = ("The start command was changed during the run. The change was kept and auto-tune stopped. "
-               "Restart the vLLM server to use it.")
+_EDITED_ERR = "The vLLM service was changed during the run. The change was kept and auto-tune stopped."
+_RESTART_HINT = " Restart the vLLM server to use it."
 
 
 def _edited(unit: str, known: tuple) -> bool:
@@ -762,7 +763,9 @@ class _VllmBackend:
         self.orig = _shared.build_svcconfig_tokens(self.head_tokens, self.orig_args)
         self.wrote: "Optional[list]" = None
         self.left: "Optional[list]" = None
-        self.edited = False
+        self.edited = ""
+        self.service: Any = None
+        self.restore_due = False
 
     def drafts(self) -> list:
         return []
@@ -786,9 +789,12 @@ class _VllmBackend:
             args = _vat.args_with_config(self.orig_args, config)
         except ValueError as e:
             return {"ok": False, "rejected": True, "error": str(e)}
-        if _edited(self.unit, (self.orig, self.wrote, self.left)):
-            self.edited = True
-            raise RuntimeError(_EDITED_ERR)
+        command = _edited(self.unit, (self.orig, self.wrote, self.left))
+        if command or _v.service_changed(self.service, self.unit):
+            # True when the original start command is put back at the end, with a restart.
+            restarts = not command and (self.dirty or self.restore_due)
+            self.edited = _EDITED_ERR + ("" if restarts else _RESTART_HINT)
+            raise RuntimeError(self.edited)
         _ll._autotune_put({"type": "line", "model_id": self.model_id,
                            "text": "[autotune] restart with " + _shown_args(args)})
         before = _v.read_exec(self.unit)["tokens"]
@@ -852,9 +858,9 @@ def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
     dirty = False
     had_none = False
     wrote = left = None
-    edited = False
+    edited = ""
     try:
-        had_none = _v.no_agent_dropin(unit)
+        had_none, service = _v.no_agent_dropin(unit), _v.service_snapshot(unit)
         with _open_shim(_url()) as sh:
             rt = _ll._bench_live_runtime()
             env = {"run_id": run_id, "runtime": bool(rt["python"] and rt["script"]), "provider": "vllm"}
@@ -863,7 +869,8 @@ def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
                     if _ll._autotune_cancel_event.is_set():
                         break
                     backend = _VllmBackend(mid, run_id, unit, head_tokens, orig_args, sh.url, req["load_timeout_s"])
-                    backend.wrote, backend.left = wrote, left
+                    backend.wrote, backend.left, backend.service = wrote, left, service
+                    backend.restore_due = dirty
                     cond = None
                     with best_effort("vllm autotune: conditions start", log=log):
                         cond = run_conditions.start(conditions_facts(mid), *run_conditions.samples())
@@ -905,7 +912,7 @@ def _autotune_run_all(req: dict, head_tokens: list, orig_args: list) -> None:
                     _ll._autotune_cancel_event.set()
         cancelled = _ll._autotune_cancel_event.is_set()
         _ll._autotune_put({"type": "done", "ok": not cancelled and not edited, "cancelled": cancelled,
-                           "count": len(req["model_ids"]), **({"error": _EDITED_ERR} if edited else {})})
+                           "count": len(req["model_ids"]), **({"error": edited} if edited else {})})
     except Exception as e:
         log.error("vllm autotune run error: %s", e, exc_info=True)
         _ll._autotune_put({"type": "done", "ok": False, "error": str(e)})

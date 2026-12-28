@@ -522,13 +522,13 @@
   // keep the banner up after a stop.
   const RT_MISSING = '<b>Bench runtime missing.</b> Measured stages will be skipped; install it to tune speed.';
   function runtimeMissing() { return !!(_pre && _pre.runtime && _pre.runtime.ok === false); }
-  // Keeps the banner in step with a vLLM server that is loading, and reopens the page once it answers.
+  // Keeps the banner in step with a vLLM server that is loading, stopping or being checked again, and reopens the page once it answers.
   let _vllmSt = null, _opens = 0;
   const hostKey = () => prov() + '|' + (tagent() || '');
   // Returns a check that is true once the page was opened again for another host.
   function hostWatch() { const n = _opens, key = hostKey(); return () => n !== _opens && key !== hostKey(); }
   const _follow = typeof vllmFollow === 'function' ? vllmFollow({
-    mod: 'toolsModAt', idle: () => !running(), want: () => !!(_vllmSt && _vllmSt.starting),
+    mod: 'toolsModAt', idle: () => !running(), want: () => !!(_vllmSt && (_vllmSt.starting || _vllmSt.stopping || _vllmSt.checking)),
     read: async () => {
       if (await checkServer()) { await onOpen(); return true; }
       return !!_vllmSt;

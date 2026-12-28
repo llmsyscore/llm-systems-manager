@@ -96,7 +96,7 @@ _TAKEN = {
     ("default", "inactive"): ("A", "UA", "A", "A"),
     ("default", "active"): ("A", "UA", "A", "A"),
     ("default", "not loaded"): ("A", "UA", "A", "A"),
-    ("saved", "inactive"): ("A", "-", "A", "-"),
+    ("saved", "inactive"): ("A", "-", "-", "-"),
     ("saved", "active"): ("A", "-", "A", "A"),
     ("saved", "not loaded"): ("A", "UA", "A", "A"),
 }
@@ -161,7 +161,7 @@ def test_where_a_detected_key_may_go(vllm, host, monkeypatch, url, api_url, list
 
 @pytest.mark.parametrize("kw,listen", [
     ({"host": "0.0.0.0"}, "0.0.0.0"), ({"host": "::"}, "::"), ({}, ""), ({"host": "127.0.0.1"}, "127.0.0.1"),
-    ({**CONTAINER, "host": "0.0.0.0"}, "")])
+    ({**CONTAINER, "host": "0.0.0.0"}, ""), ({"listen": "0.0.0.0"}, "0.0.0.0"), ({"listen": "::", "host": "127.0.0.1"}, "::")])
 def test_the_detection_keeps_a_listening_address_it_knows(vllm, host, kw, listen):
     host.det = det(**kw)
     vllm.vllm_startup_detect()
@@ -214,6 +214,18 @@ def test_active_service_beside_a_silent_container_follows_the_service(vllm, host
     host.units, host.det = {"vllm.service": ("active", DIRECT)}, det(**SILENT)
     vllm.vllm_startup_detect()
     assert vllm.collect_vllm_for_metrics()["state"] == "starting" and vllm.control_state()["controllable"] is True
+
+
+@pytest.mark.parametrize("kw", [CONTAINER, SILENT], ids=["answers", "loading"])
+@pytest.mark.parametrize("state", ["inactive", "failed"])
+def test_a_saved_stopped_service_keeps_the_page_beside_a_container(vllm, host, kw, state):
+    host.cfg.VLLM_SYSTEMD_UNIT, host.cfg._explicit_keys = "vllm.service", {"VLLM_SYSTEMD_UNIT"}
+    host.units, host.det = {"vllm.service": (state, DIRECT)}, det(**kw)
+    vllm.vllm_startup_detect()
+    assert host.cfg.VLLM_API_URL == "http://localhost:8000" and vllm.collect_vllm_for_metrics()["state"] == "stopped"
+    block = vllm.vllm_settings_block()
+    assert (block["container"], block["controllable"], block["unit"]) == (False, True, "vllm.service")
+    assert vllm.vllm_server_start_endpoint()["ok"] is True
 
 
 # ── the API stops answering ──
@@ -535,7 +547,7 @@ def _failing(vllm, host, restarts):
     """One collector pass 11 s later with this restart count: what the settings block says."""
     host.restarts = restarts
     host.clock[0] += 11
-    assert _collect(vllm)["state"] in ("starting", "stopped", "running")
+    assert _collect(vllm)["state"] in ("starting", "stopping", "stopped", "running")
     return vllm.vllm_settings_block()["start_failing"]
 
 
@@ -588,6 +600,51 @@ def test_a_server_on_its_way_down_keeps_the_count(vllm, host):
     assert [_failing(vllm, host, n) for n in ("0", "2")] == [False, True]
     host.units["my-vllm.service"] = ("deactivating", DIRECT)
     assert _failing(vllm, host, "2") is True
+
+
+def test_a_slow_stop_is_stopping_until_it_ends(vllm, host, monkeypatch):
+    host.cfg.VLLM_SYSTEMD_UNIT = "my-vllm.service"
+    assert _collect(vllm)["state"] == "starting"
+    seen = []
+
+    def stop(*_a, **_k):
+        host.units["my-vllm.service"] = ("deactivating", DIRECT)
+        seen.append(_collect(vllm)["state"])
+        host.models = ["org/m"]
+        seen.append(_collect(vllm)["state"])
+        host.models = None
+        host.units["my-vllm.service"] = ("inactive", DIRECT)
+        return {"ok": True}
+    monkeypatch.setattr(vllm._shared, "svcconfig_op", stop)
+    assert vllm.vllm_server_stop_endpoint()["ok"] is True
+    assert seen == ["stopping", "running"] and _collect(vllm)["state"] == "stopped"
+    assert vllm.vllm_settings_block()["unit_state"] == "inactive"
+
+
+@pytest.mark.parametrize("how", ["stop", "save and restart"])
+def test_no_old_word_while_the_agent_acts(vllm, host, mods, monkeypatch, how):
+    host.cfg.VLLM_SYSTEMD_UNIT, cache, seen = "my-vllm.service", {}, []
+
+    def show(unit, force=False):
+        if force or not cache:
+            cache.update(host.show(unit))
+        return dict(cache)
+    monkeypatch.setattr(mods[0], "_unit_show", show)
+    monkeypatch.setattr(mods[0], "_unit_info_invalidate", cache.clear)
+
+    def act(*_a, **_k):
+        for state in ("active", "deactivating"):
+            host.units["my-vllm.service"] = (state, DIRECT)
+            seen.append(_collect(vllm)["state"])
+        host.units["my-vllm.service"] = ("inactive", DIRECT)
+        return {"ok": True}
+    monkeypatch.setattr(vllm._shared, "svcconfig_op", act)
+    monkeypatch.setattr(vllm._shared, "svcconfig_apply", act)
+    if how == "stop":
+        assert vllm.vllm_server_stop_endpoint()["ok"] is True
+    else:
+        assert vllm._svcconfig_write(["/opt/v/bin/vllm", "serve", "org/m"], [], restart=True)["ok"] is True
+    assert seen == ["starting", "stopping"] and _collect(vllm)["state"] == "stopped" and vllm._actions == 0
 
 
 def test_an_action_during_the_count_wins(vllm, host, monkeypatch):

@@ -227,7 +227,7 @@
     setup.className = missing ? 'mcbtn mcbtn-pri' : 'mcbtn mcbtn-ghost';
     setup.textContent = 'Install bench runtime';
   }
-  // Preflight, plus what the agent last reported about a vLLM server (starting, stopped, can it be started).
+  // Preflight, plus what the agent last reported about a vLLM server (starting, stopping, stopped, can it be started).
   let _vllmStatus = null, _preRead = null, _preSeq = 0, _started = { host: '', at: 0 }, _starting = false, _statusHost = '', _wasNoRun = false;
   const hostKey = () => prov() + '|' + (tagent() || '');
   async function fetchPreflight() {
@@ -248,7 +248,7 @@
       try { got = await _preRead; } catch (e) { if (seq === _preSeq) { _vllmStatus = null; throw e; } }
     } while (seq !== _preSeq);
     _vllmStatus = got.status; _statusHost = hostKey();
-    if (_started.host === _statusHost && (((got.pre || {}).server || {}).up || (_vllmStatus && !_vllmStatus.off))) _started.at = 0;
+    if (_started.host === _statusHost && (((got.pre || {}).server || {}).up || (_vllmStatus && (!_vllmStatus.off || _vllmStatus.stopping)))) _started.at = 0;
     return got.pre;
   }
   // True for up to a minute after an accepted Start of this vLLM server, until its reported state changes.
@@ -266,11 +266,11 @@
     if (live) live.disabled = (_busyOn && !_attached) || !!(_slot && _slot.queued()) || (no && !fleetOn());
     if (off) off.disabled = _vllmBusyOn || !!(_vllmSlot && _vllmSlot.queued()) || no;
   }
-  // Keeps the page in step with a vLLM server that is loading, or was started here within the last minute.
+  // Keeps the page in step with a vLLM server that is loading, stopping or being checked again, or was started here within the last minute.
   const _follow = typeof vllmFollow === 'function' ? vllmFollow({
     mod: 'toolsModBench', idle: () => !running() && !_busyOn && !_vllmBusyOn,
     want: () => { const s = _vllmStatus; return !!s && !((_pre || {}).server || {}).up
-      && (s.starting || startPending()); },
+      && (s.starting || s.stopping || s.checking || startPending()); },
     read: async () => {
       _pre = await readPreflight();
       const had = _model;

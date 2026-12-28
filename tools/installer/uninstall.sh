@@ -189,6 +189,11 @@ if [[ "$OS" == "linux" ]]; then
   fi
   [[ -f /etc/sudoers.d/llm-systems-agent ]]   && FOUND_FILES+=("/etc/sudoers.d/llm-systems-agent")
   [[ -f /etc/sudoers.d/llm-systems-manager ]] && FOUND_FILES+=("/etc/sudoers.d/llm-systems-manager")
+  # The agent's root helpers, only when they carry the installer's marker line.
+  for f in /usr/local/sbin/llm-{,vllm-}svcconfig-apply{,.llmsys-old}; do
+    [[ -f "$f" && ! -L "$f" ]] && grep -q '^# Managed by llm-systems-agent installer' "$f" 2>/dev/null \
+      && FOUND_FILES+=("$f")
+  done
   [[ -d /var/log/llm-systems-manager ]]       && FOUND_CACHES+=("/var/log/llm-systems-manager")
 fi
 

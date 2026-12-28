@@ -262,6 +262,14 @@ describe('vLLM starting and stopped on Overall (#1421)', () => {
     expect(panel(agg({ state: 'stopped', start_failing: true })).state.label).toBe('Server off');
     expect(panel(agg({ state: 'stopped', start_failing: true }, { state: 'starting' })).state.label).toBe('Server starting');
   });
+  it('a stopping server says so, and a loading or answering one comes first', () => {
+    expect(OV.agentRows([null, null, agg({ state: 'stopping' })], {})[0].provs[0].detail).toBe('stopping');
+    const p = panel(agg({ state: 'stopping', controllable: true }, { state: 'stopped' }));
+    expect(p.state).toMatchObject({ label: 'Server stopping', tone: 'warn' });
+    expect(p.hint).toBe('This can take up to 3 minutes.');
+    expect(panel(agg({ state: 'stopping' }, { state: 'starting' })).state.label).toBe('Server starting');
+    expect(panel({ ...agg({ state: 'stopping' }), server_on_count: 1 }).state.label).toBe('Server on');
+  });
   it('a server in a container is started with Docker', () => {
     const box = { state: 'down', controllable: false, container: true };
     expect(panel(agg(box)).hint).toBe('Start the server with Docker to see its requests and cache here.');

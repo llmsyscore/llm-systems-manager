@@ -13,9 +13,15 @@ LLMSYS_AGENT_MARKER="$LLMSYS_AGENT_DIR/.llmsys-package-state"
 LLMSYS_AGENT_PREV_VER="$LLMSYS_AGENT_DIR/.llmsys-prev-version"
 LLMSYS_SUDOERS_FILE="$LLMSYS_TEST_ROOT/etc/sudoers.d/llm-systems-agent"
 LLMSYS_WRAPPER_FILE="$LLMSYS_TEST_ROOT/usr/local/sbin/llm-svcconfig-apply"
+LLMSYS_VLLM_WRAPPER_FILE="$LLMSYS_TEST_ROOT/usr/local/sbin/llm-vllm-svcconfig-apply"
 LLMSYS_UNIT_ETC="$LLMSYS_TEST_ROOT/etc/systemd/system"
 LLMSYS_DROPIN_FILE="$LLMSYS_UNIT_ETC/llm-systems-agent.service.d/user.conf"
 LLMSYS_PRIV_MARKER="Managed by llm-systems-agent installer"
+# How this run's vLLM search ended: empty (not run yet), ok, none (no detector), failed or warned (failed and said so).
+LLMSYS_VLLM_SEARCH=""
+# The vLLM service in a config this run wrote itself, and the one the agent may start and stop.
+LLMSYS_VLLM_NEW_UNIT=""
+LLMSYS_VLLM_RIGHTS=""
 
 # Script-installer (venv) state this package must not silently shadow (#416).
 # A bare tarball install (binary + config, no unit/venv) is adoptable instead.
@@ -222,6 +228,7 @@ llmsys_agent_write_config() {
   done < "$LLMSYS_AGENT_DIR/agent_config.yaml.example" > "$LLMSYS_AGENT_CFG"
   chown "$LLMSYS_RUN_USER:$(id -gn "$LLMSYS_RUN_USER")" "$LLMSYS_AGENT_CFG"
   chmod 0640 "$LLMSYS_AGENT_CFG"
+  LLMSYS_VLLM_NEW_UNIT="$(llmsys_agent_cfg_value VLLM_SYSTEMD_UNIT)"
 }
 
 # Runs the packaged llama-server detector and fills any LLMSYS_CFG_LLAMA_*
@@ -303,12 +310,81 @@ llmsys_agent_vllm_summary() {
   fi
 }
 
-# Runs the packaged vLLM detector for at most 30 s and evals its lines; 1 when it gave no result.
+# Prints a top-level value of the agent config, without quotes or a trailing comment. Args: KEY.
+llmsys_agent_cfg_value() {
+  grep -E "^$1:" "$LLMSYS_AGENT_CFG" 2>/dev/null | head -1 \
+    | sed -E "s/^$1:[[:space:]]*//; /^[\"']/!s/(^|[[:space:]]+)#.*\$//; s/^\"([^\"]*)\".*\$/\\1/; s/^'([^']*)'.*\$/\\1/; s/[[:space:]]*\$//"
+}
+
+# True when the config has vLLM turned on.
+llmsys_agent_vllm_on() {
+  grep -qiE "^VLLM_ENABLED:[[:space:]]*[\"']?true[\"']?([[:space:]]|\$)" "$LLMSYS_AGENT_CFG" 2>/dev/null
+}
+
+# True when the config has VLLM_AUTODETECT turned off.
+llmsys_agent_vllm_search_off() {
+  grep -qiE "^VLLM_AUTODETECT:[[:space:]]*[\"']?(false|no|off)[\"']?([[:space:]]|\$)" "$LLMSYS_AGENT_CFG" 2>/dev/null
+}
+
+# Prints the vLLM service: the one in the config, else the one found outside a container,
+# else $1, else vllm.service. The name is not checked here.
+llmsys_agent_vllm_unit() {
+  local u
+  u="$(llmsys_agent_cfg_value VLLM_SYSTEMD_UNIT)"
+  if [ -z "$u" ] && [ "${VLLM_DETECTED_CONTAINER:-}" != true ]; then u="${VLLM_DETECTED_UNIT:-}"; fi
+  [ -n "$u" ] || u="${1:-vllm.service}"
+  case "$u" in *.service) ;; *) u="$u.service" ;; esac
+  printf '%s' "$u"
+}
+
+# True when $1 is a plain service name, safe to put in sudoers.
+llmsys_agent_service_name_ok() {
+  local LC_ALL=C
+  [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service$ ]]
+}
+
+# Runs the packaged vLLM detector for at most 30 s, with the saved service and port as hints,
+# and evals its lines; 1 when it gave no result.
 llmsys_agent_run_detect_vllm() {
-  local out
+  local out unit port=8000 url
+  LLMSYS_VLLM_SEARCH=none
+  [ -f "$LLMSYS_AGENT_DIR/install/detect_vllm.py" ] && command -v python3 >/dev/null 2>&1 || return 1
+  LLMSYS_VLLM_SEARCH=failed
+  VLLM_DETECTED_FOUND="" VLLM_DETECTED_UNIT="" VLLM_DETECTED_CONTAINER=""
+  unit="$(llmsys_agent_vllm_unit)"
+  llmsys_agent_service_name_ok "$unit" || unit=vllm.service
+  url="$(llmsys_agent_cfg_value VLLM_API_URL)"
+  if [[ "$url" =~ ^([A-Za-z]+://)?[^/]*:([0-9]+)(/.*)?$ ]]; then port="${BASH_REMATCH[2]}"; fi
   out="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_DIR/install/detect_vllm.py" \
-         --port 8000 --unit vllm.service --sh 2>/dev/null </dev/null)" || return 1
+         --port "$port" --unit "$unit" --sh 2>/dev/null </dev/null)" || return 1
   case "$out" in *VLLM_DETECTED_FOUND=*) eval "$out" ;; *) return 1 ;; esac
+  LLMSYS_VLLM_SEARCH=ok
+}
+
+# Searches for vLLM unless this run already did; true when there is a result.
+llmsys_agent_find_vllm() {
+  [ -n "$LLMSYS_VLLM_SEARCH" ] || llmsys_agent_run_detect_vllm || return 1
+  [ "$LLMSYS_VLLM_SEARCH" = ok ]
+}
+
+# Prints yes, no or unknown: whether service $1 runs vLLM. Unknown without asking when the search failed.
+llmsys_agent_runs_vllm() {
+  local said=""
+  case "$LLMSYS_VLLM_SEARCH" in
+    failed|warned) ;;
+    *) said="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_DIR/install/detect_vllm.py" \
+               --runs-vllm "$1" 2>/dev/null </dev/null)" || said="" ;;
+  esac
+  case "$said" in yes|no) printf '%s' "$said" ;; *) printf unknown ;; esac
+}
+
+# True when service $1 needs no check: vllm.service, one from a config this run wrote, or one
+# the detector found while the config names none.
+llmsys_agent_vllm_unit_trusted() {
+  [ "$1" = vllm.service ] && return 0
+  if [ -n "$LLMSYS_VLLM_NEW_UNIT" ] && [ "$1" = "${LLMSYS_VLLM_NEW_UNIT%.service}.service" ]; then return 0; fi
+  [ -z "$(llmsys_agent_cfg_value VLLM_SYSTEMD_UNIT)" ] && [ "${VLLM_DETECTED_CONTAINER:-}" != true ] \
+    && [ "$1" = "${VLLM_DETECTED_UNIT:-}" ]
 }
 
 # True when the detector found a vLLM service, a container, or a process that answered as vLLM.
@@ -320,9 +396,22 @@ llmsys_agent_vllm_detected() {
 
 # True when a vLLM service is named in the config, was detected outside a container, or is vllm.service.
 llmsys_agent_vllm_has_service() {
-  grep -qE "^VLLM_SYSTEMD_UNIT:[[:space:]]*[\"']?[A-Za-z0-9_]" "$LLMSYS_AGENT_CFG" 2>/dev/null && return 0
+  [ -n "$(llmsys_agent_cfg_value VLLM_SYSTEMD_UNIT)" ] && return 0
   [ -n "${VLLM_DETECTED_UNIT:-}" ] && [ "${VLLM_DETECTED_CONTAINER:-}" != true ] && return 0
   systemctl cat vllm.service >/dev/null 2>&1
+}
+
+# True when a vLLM service here gets Start, Stop and log access: vLLM is on in the config, or it is
+# found and VLLM_AUTODETECT isn't off, and it has a service.
+llmsys_agent_vllm_grant_wanted() {
+  local found=""
+  if ! llmsys_agent_vllm_search_off \
+     && { ! llmsys_agent_vllm_on || [ -z "$(llmsys_agent_cfg_value VLLM_SYSTEMD_UNIT)" ]; } \
+     && llmsys_agent_find_vllm && llmsys_agent_vllm_detected; then
+    found=1
+  fi
+  if [ -z "$found" ] && ! llmsys_agent_vllm_on; then return 1; fi
+  llmsys_agent_vllm_has_service
 }
 
 # Without a config yet: runs the packaged vLLM detector, fills any empty LLMSYS_CFG_VLLM_*
@@ -332,6 +421,7 @@ llmsys_agent_detect_vllm() {
   [ ! -f "$LLMSYS_AGENT_CFG" ] || return 0
   [ -f "$py" ] && command -v python3 >/dev/null 2>&1 || return 0
   if ! llmsys_agent_run_detect_vllm; then
+    LLMSYS_VLLM_SEARCH=warned
     echo "llm-systems-agent: vLLM could not be checked; the agent looks for it again once it runs." >&2
     return 0
   fi
@@ -357,17 +447,9 @@ llmsys_agent_detect_vllm() {
   export LLMSYS_CFG_VLLM_ENABLED LLMSYS_CFG_VLLM_API_URL LLMSYS_CFG_VLLM_SYSTEMD_UNIT LLMSYS_RUN_USER_DEFAULT
 }
 
-# Lets the agent read the log (journald) of a vLLM service when the config has vLLM turned on. On an
-# upgrade ($1 not empty) also when the detector finds one and VLLM_AUTODETECT isn't off.
+# Lets the agent read the log (journald) of a vLLM service, under the same condition as Start and Stop.
 llmsys_agent_journal_access() {
-  if ! grep -qiE "^VLLM_ENABLED:[[:space:]]*[\"']?true[\"']?([[:space:]]|\$)" "$LLMSYS_AGENT_CFG" 2>/dev/null \
-     || ! llmsys_agent_vllm_has_service; then
-    [ -n "${1:-}" ] || return 0
-    ! grep -qiE "^VLLM_AUTODETECT:[[:space:]]*[\"']?(false|no|off)[\"']?([[:space:]]|\$)" \
-      "$LLMSYS_AGENT_CFG" 2>/dev/null || return 0
-    llmsys_agent_run_detect_vllm || return 0
-    llmsys_agent_vllm_detected && llmsys_agent_vllm_has_service || return 0
-  fi
+  llmsys_agent_vllm_grant_wanted || return 0
   getent group systemd-journal >/dev/null 2>&1 || return 0
   usermod -aG systemd-journal "$LLMSYS_RUN_USER" 2>/dev/null \
     || echo "llm-systems-agent: WARNING — could not add $LLMSYS_RUN_USER to the systemd-journal group; the vLLM log will not show." >&2
@@ -377,7 +459,8 @@ llmsys_agent_journal_access() {
 # split-and-join (never sed). Args: TEMPLATE [TOKEN VALUE]...
 llmsys_subst_tokens() {
   local text token val out
-  text="$(<"$1")"; shift
+  text="$(<"$1")" || return 1
+  shift
   while [ "$#" -ge 2 ]; do
     token="$1"; val="$2"; shift 2
     out=""
@@ -396,10 +479,116 @@ llmsys_agent_file_ours() {
   [ ! -e "$1" ] || grep -q "^# $LLMSYS_PRIV_MARKER" "$1" 2>/dev/null
 }
 
-# Installs the sudoers fragment and the root svcconfig wrapper for the
-# configured llama unit, or for llama_server.service when none is configured.
+# Prints the vLLM service the installed sudoers fragment allows; nothing when it has no vLLM rule.
+llmsys_agent_granted_vllm_unit() {
+  local u
+  grep -q 'LSA_VLLM' "$LLMSYS_SUDOERS_FILE" 2>/dev/null || return 0
+  u="$(sed -n 's|^Cmnd_Alias LSA_VLLM .*/systemctl start \([^, ]*\),.*|\1|p' "$LLMSYS_SUDOERS_FILE" | head -1)"
+  llmsys_agent_service_name_ok "$u" || u=vllm.service
+  printf '%s' "$u"
+}
+
+# Sets LLMSYS_VLLM_RIGHTS to the vLLM service the agent may start and stop, empty for none.
+# A service named by the config or by an earlier rule counts only when it runs vLLM.
+llmsys_agent_choose_vllm_rights() {
+  local name="" kept u last="" unknown=""
+  LLMSYS_VLLM_RIGHTS=""
+  kept="$(llmsys_agent_granted_vllm_unit)"
+  if llmsys_agent_vllm_grant_wanted; then
+    name="$(llmsys_agent_vllm_unit "$kept")"
+    if ! llmsys_agent_service_name_ok "$name"; then
+      echo "llm-systems-agent: WARNING — vLLM service '$(llmsys_agent_printable "$name")' is not a plain service name; the agent can't start or stop it." >&2
+      name=""
+    fi
+  fi
+  for u in "$name" "$kept"; do
+    if [ -z "$u" ] || [ "$u" = "$last" ]; then continue; fi
+    last="$u"
+    if llmsys_agent_vllm_unit_trusted "$u"; then LLMSYS_VLLM_RIGHTS="$u"; break; fi
+    case "$(llmsys_agent_runs_vllm "$u")" in
+      yes) LLMSYS_VLLM_RIGHTS="$u"; break ;;
+      no) echo "llm-systems-agent: WARNING — service $u does not run vLLM; the agent can't start or stop it." >&2 ;;
+      *) unknown=1
+         if [ "$u" = "$kept" ]; then LLMSYS_VLLM_RIGHTS="$u"; break; fi ;;
+    esac
+  done
+  if [ "$LLMSYS_VLLM_SEARCH" = failed ] || { [ -n "$unknown" ] && [ "$LLMSYS_VLLM_SEARCH" != warned ]; }; then
+    LLMSYS_VLLM_SEARCH=warned
+    echo "llm-systems-agent: WARNING — vLLM could not be checked; what the agent may start and stop stays as it was." >&2
+  fi
+}
+
+# Gives the staged file $1 mode $2 and root ownership and moves it over $3.
+llmsys_agent_place_file() {
+  chmod "$2" "$1" && { [ "$(id -u)" != 0 ] || chown root:root "$1"; } && mv -f "$1" "$3"
+}
+
+# Installs the root helper for service $1 as $2; on a failure warns, leaves $2 as it was and returns 1.
+llmsys_agent_install_helper() {
+  local new=""
+  if new="$(mktemp "$2.XXXXXX")" \
+     && llmsys_subst_tokens "$LLMSYS_AGENT_DIR/install/llm-svcconfig-apply.sh.tmpl" \
+          '__UNIT_PATH__' "$LLMSYS_UNIT_ETC/$1" '__SYSTEMCTL__' /usr/bin/systemctl \
+          '__ETC__' "$LLMSYS_UNIT_ETC" > "$new" \
+     && llmsys_agent_place_file "$new" 0755 "$2"; then
+    return 0
+  fi
+  [ -z "$new" ] || rm -f "$new"
+  echo "llm-systems-agent: WARNING — could not install $2." >&2
+  return 1
+}
+
+# Writes the sudo rules for llama service $1 and vLLM service $2 (empty = no vLLM rule) to $3
+# and validates them; on a failure warns and returns 1.
+llmsys_agent_render_sudoers() {
+  local _vout=""
+  # shellcheck disable=SC2016  # the ${...} tokens are literal template placeholders
+  if ! llmsys_subst_tokens "$LLMSYS_AGENT_DIR/install/llm-systems-agent.sudoers.tmpl" \
+         '${AGENT_USER}' "$LLMSYS_RUN_USER" '${LLAMA_UNIT}' "$1" \
+         '${VLLM_UNIT}' "${2:-vllm.service}" > "$3" \
+     || { [ -z "$2" ] \
+          && ! sed -i -e '/^Cmnd_Alias LSA_VLLM/,/llm-vllm-svcconfig-apply ""$/d' \
+                      -e 's/, LSA_VLLM$//' "$3"; }; then
+    echo "llm-systems-agent: WARNING — could not write the sudo rules; not installed." >&2
+    return 1
+  fi
+  if ! _vout="$(visudo -cf "$3" 2>&1)"; then
+    echo "llm-systems-agent: WARNING — rendered sudoers failed validation; sudo rules not installed." >&2
+    printf '%s\n' "$_vout" | sed 's/^/    visudo: /' >&2
+    return 1
+  fi
+}
+
+# Copies both root helpers aside ($1 = save), puts them back as they were (restore; a helper
+# that wasn't there is removed), or deletes the copies (drop).
+llmsys_agent_helpers_copy() {
+  local f old
+  for f in "$LLMSYS_WRAPPER_FILE" "$LLMSYS_VLLM_WRAPPER_FILE"; do
+    old="$f.llmsys-old"
+    if [ "$1" = restore ] && ! cmp -s "$old" "$f"; then
+      if [ -e "$old" ]; then mv -f "$old" "$f" || true; else rm -f "$f" || true; fi
+    fi
+    rm -f "$old" || true
+    if [ "$1" = save ] && [ -e "$f" ]; then cp -a "$f" "$old" || return 1; fi
+  done
+}
+
+# Puts the finished sudo rules $1 in place, staged under a name with a dot; on a failure the old ones stay.
+llmsys_agent_place_sudoers() {
+  local new=""
+  if new="$(mktemp "$LLMSYS_SUDOERS_FILE.XXXXXX")" && cat "$1" > "$new" \
+     && llmsys_agent_place_file "$new" 0440 "$LLMSYS_SUDOERS_FILE"; then
+    return 0
+  fi
+  [ -z "$new" ] || rm -f "$new"
+  echo "llm-systems-agent: WARNING — could not install the sudo rules." >&2
+  return 1
+}
+
+# Installs the sudoers fragment and the root helper for the configured llama unit (else
+# llama_server.service), and the same for the vLLM service on computers that have one.
 llmsys_agent_install_privileges() {
-  local unit="" tdir="$LLMSYS_AGENT_DIR/install" tmp own="" _vout=""
+  local unit="" tdir="$LLMSYS_AGENT_DIR/install" tmp="" vunit=""
   if [ -f "$LLMSYS_AGENT_CFG" ]; then
     unit="$(sed -n 's/^LLAMA_SYSTEMD_UNIT: *"\(.*\)" *$/\1/p' "$LLMSYS_AGENT_CFG" | head -1)"
   fi
@@ -420,40 +609,47 @@ llmsys_agent_install_privileges() {
     echo "llm-systems-agent: WARNING — visudo not found; sudo rules not installed." >&2
     return 0
   fi
-  [ "$(id -u)" = 0 ] && own="-o root -g root"
-  tmp="$(mktemp)"
-  # shellcheck disable=SC2016  # the ${...} tokens are literal template placeholders
-  llmsys_subst_tokens "$tdir/llm-systems-agent.sudoers.tmpl" \
-    '${AGENT_USER}' "$LLMSYS_RUN_USER" '${LLAMA_UNIT}' "$unit" \
-    '${VLLM_UNIT}' vllm.service > "$tmp"
-  # Drops the vLLM sudoers alias unless the installed fragment already grants it.
-  if ! { [ -f "$LLMSYS_SUDOERS_FILE" ] && grep -q 'LSA_VLLM' "$LLMSYS_SUDOERS_FILE"; }; then
-    sed -i -e '/^Cmnd_Alias LSA_VLLM/,/llm-vllm-svcconfig-apply ""$/d' \
-           -e 's/, LSA_VLLM$//' "$tmp"
+  llmsys_agent_choose_vllm_rights
+  vunit="$LLMSYS_VLLM_RIGHTS"
+  if [ -n "$vunit" ] && ! llmsys_agent_file_ours "$LLMSYS_VLLM_WRAPPER_FILE"; then
+    echo "llm-systems-agent: WARNING — $LLMSYS_VLLM_WRAPPER_FILE is not managed by this package; left untouched, the agent can't start or stop vLLM." >&2
+    vunit=""
   fi
-  chmod 0440 "$tmp"
-  if ! _vout="$(visudo -cf "$tmp" 2>&1)"; then
-    echo "llm-systems-agent: WARNING — rendered sudoers failed validation; sudo rules not installed." >&2
-    printf '%s\n' "$_vout" | sed 's/^/    visudo: /' >&2
+  if ! mkdir -p "$(dirname "$LLMSYS_SUDOERS_FILE")" "$(dirname "$LLMSYS_WRAPPER_FILE")" || ! tmp="$(mktemp)"; then
+    echo "llm-systems-agent: WARNING — could not write the sudo rules; not installed." >&2
+    return 0
+  fi
+  if ! llmsys_agent_render_sudoers "$unit" "$vunit" "$tmp"; then rm -f "$tmp"; return 0; fi
+  if ! llmsys_agent_helpers_copy save; then
+    echo "llm-systems-agent: WARNING — could not copy the root helpers; sudo rules not installed." >&2
+    llmsys_agent_helpers_copy drop
     rm -f "$tmp"; return 0
   fi
-  chmod 0644 "$tmp"
-  mkdir -p "$(dirname "$LLMSYS_SUDOERS_FILE")" "$(dirname "$LLMSYS_WRAPPER_FILE")"
-  # shellcheck disable=SC2086  # $own is an intentional option list
-  install -m 0440 $own "$tmp" "$LLMSYS_SUDOERS_FILE"
-  llmsys_subst_tokens "$tdir/llm-svcconfig-apply.sh.tmpl" \
-    '__UNIT_PATH__' "$LLMSYS_UNIT_ETC/$unit" '__SYSTEMCTL__' /usr/bin/systemctl \
-    '__ETC__' "$LLMSYS_UNIT_ETC" > "$tmp"
-  # shellcheck disable=SC2086
-  install -m 0755 $own "$tmp" "$LLMSYS_WRAPPER_FILE"
+  if [ -n "$vunit" ] && ! llmsys_agent_install_helper "$vunit" "$LLMSYS_VLLM_WRAPPER_FILE"; then
+    vunit=""
+    if ! llmsys_agent_render_sudoers "$unit" "" "$tmp"; then
+      llmsys_agent_helpers_copy restore
+      rm -f "$tmp"; return 0
+    fi
+  fi
+  if ! llmsys_agent_install_helper "$unit" "$LLMSYS_WRAPPER_FILE" || ! llmsys_agent_place_sudoers "$tmp"; then
+    llmsys_agent_helpers_copy restore
+    rm -f "$tmp"; return 0
+  fi
+  llmsys_agent_helpers_copy drop
   rm -f "$tmp"
+  # Without a vLLM rule, a vLLM helper of ours is removed.
+  if [ -z "$vunit" ] && [ -f "$LLMSYS_VLLM_WRAPPER_FILE" ] && llmsys_agent_file_ours "$LLMSYS_VLLM_WRAPPER_FILE"; then
+    rm -f "$LLMSYS_VLLM_WRAPPER_FILE" || true
+  fi
 }
 
-# Removes the sudoers fragment, wrapper and user drop-in, each only when it
+# Removes the sudoers fragment, both helpers and the user drop-in, each only when it
 # carries the installer marker comment.
 llmsys_agent_remove_privileges() {
   local f
-  for f in "$LLMSYS_SUDOERS_FILE" "$LLMSYS_WRAPPER_FILE" "$LLMSYS_DROPIN_FILE"; do
+  for f in "$LLMSYS_SUDOERS_FILE" "$LLMSYS_WRAPPER_FILE" "$LLMSYS_VLLM_WRAPPER_FILE" "$LLMSYS_DROPIN_FILE" \
+           "$LLMSYS_WRAPPER_FILE.llmsys-old" "$LLMSYS_VLLM_WRAPPER_FILE.llmsys-old"; do
     if [ -f "$f" ] && grep -q "$LLMSYS_PRIV_MARKER" "$f" 2>/dev/null; then
       rm -f "$f"
     fi
@@ -510,7 +706,7 @@ llmsys_agent_configure() {
   # Templates rendered into root-owned files stay root-owned, not agent-writable.
   [ ! -d "$LLMSYS_AGENT_DIR/install" ] || chown -R root:root "$LLMSYS_AGENT_DIR/install"
   llmsys_agent_write_config
-  llmsys_agent_journal_access "$upgrade"
+  llmsys_agent_journal_access
   llmsys_agent_install_privileges
   llmsys_agent_write_enrollment_secret
   llmsys_agent_write_marker "$adopt"

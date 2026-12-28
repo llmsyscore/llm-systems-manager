@@ -593,6 +593,12 @@ describe('vLLM server states (#1421)', () => {
     expect(p.state).toMatchObject({ label: 'Keeps restarting', tone: 'warn' });
     expect(p.hint).toBe('vLLM has restarted by itself more than once without answering. The server log on LLM Control shows why.');
   });
+  it('a stopping server reads as stopping', () => {
+    const p = panel('stopping', { controllable: true });
+    expect(p.state).toMatchObject({ label: 'Server stopping', tone: 'warn' });
+    expect(p.hint).toBe('This can take up to 3 minutes.');
+    expect(HP.serverPanel('vllm', live('stopping'), null, false).state.label).toBe('Host offline');
+  });
   it('a stopped server reads as off and says where it can be started', () => {
     expect(panel('stopped', { controllable: true }).state.label).toBe('Server off');
     expect(panel('stopped', { controllable: true }).hint).toContain('from LLM Control');

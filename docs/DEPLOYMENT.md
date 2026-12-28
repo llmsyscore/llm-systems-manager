@@ -1053,17 +1053,19 @@ The agent looks for a vLLM server that is already on the computer and fills in i
 
 ### What the agent finds
 
-- **A vLLM service** (a systemd unit), under any name. It is found when its start command runs vLLM.
+- **A vLLM service** (a systemd unit), under any name. It is found when its start command, or the shell script it starts, runs vLLM.
 - **A server you started by hand**, with `vllm serve` or `python -m vllm`.
 - **A Docker or Podman container** that runs vLLM.
 
-It reads the port, the model and the service name. When the agent is left to find servers by itself (the default), a server you add later is noticed within about 5 minutes. The agent works with one vLLM server on each computer.
+It reads the port, the model and the service name. When the agent is left to find servers by itself (the default), a server you add later is noticed within about 5 minutes. The agent also looks again when you press **Start**, **Stop** or **Restart**, or save a new start command. The agent works with one vLLM server on each computer.
 
 **LLM Control → vLLM** shows what was found. When there is something new, press **Save** to write the settings to the agent config (admins only). A saved setting is kept: if you later move vLLM to another port, change or remove `VLLM_API_URL`.
 
 ### A server that is stopped or starting
 
-A stopped vLLM service shows as **stopped**, with its service name, port and model. Press **Start** to run it. A stopped service that starts vLLM through a shell script is not found by its command; if its name is not `vllm.service`, set `VLLM_SYSTEMD_UNIT` to it. While vLLM loads its model the page shows **starting**; this can take several minutes.
+A stopped vLLM service shows as **stopped**, with its service name, port and model. Press **Start** to run it. While vLLM loads its model the page shows **starting**; this can take several minutes. While it shuts down the page shows **stopping**, for up to 3 minutes.
+
+The agent reads a start script only when it is safe to trust: the script and its folder belong to root, to the service's user or to the agent's user, and not everyone can change them. If a stopped service with a script is not found, set `VLLM_SYSTEMD_UNIT` to its name. When the script sets its port in a way the agent cannot follow, the port shows as unknown until the server runs.
 
 A server that does not run as a service shows its models and answers chat, but the dashboard cannot start, stop or change it.
 
@@ -1071,13 +1073,17 @@ A server that does not run as a service shows its models and answers chat, but t
 
 Models and chat work from the dashboard. Start and stop the container with Docker (or Podman). Container logs do not show on the dashboard.
 
-When the container publishes a port, the agent uses it. When it does not, the agent uses the container's own address. That address is not saved, because it can change; the agent looks for it again each time it restarts.
+When the container publishes a port, the agent uses it. When it does not, the agent uses the container's own address. It also uses the container's own address when Podman runs as root and publishes vLLM on a different port number. That address is not saved, because it can change; the agent looks for it again each time it restarts.
+
+Docker and Podman also work when they run without root. Such a container needs a published port (`-p`), because its own address cannot be reached from the computer.
+
+If you saved a vLLM service and it is stopped, the page stays on that service, even when a second vLLM runs in a container on another port.
 
 ### A server that needs an API key
 
 If vLLM was started with a key, set the same key as `VLLM_API_KEY` in **Admin → Agents → ⋯ → Edit agent config…**, then restart the agent.
 
-The agent sends this key to the address in its config. It also sends it to a vLLM server it found by itself when that server is a system service whose start command runs vLLM, is the service set as `VLLM_SYSTEMD_UNIT`, runs in a container started by root, or runs as root or as the agent's own user. For any other server the page asks you to press **Save** first; the key is used from then on. If the page asks you to set `VLLM_API_URL` instead, enter the address it shows and restart the agent.
+The agent sends this key to the address in its config. It also sends it to a vLLM server it found by itself when that server is a system service whose start command runs vLLM, is the service set as `VLLM_SYSTEMD_UNIT`, runs in a container started by root, or runs as root or as the agent's own user. In each case the agent first checks that this server, or its user, is what holds the port. For any other server the page asks you to press **Save** first; the key is used from then on. After the connection to a server it found is lost, the agent sends no key until it has checked the server again, usually within a few seconds. If the page asks you to set `VLLM_API_URL` instead, enter the address it shows and restart the agent.
 
 When `VLLM_API_KEY` is blank, the agent uses the key it can read from vLLM's own start command (`--api-key`) or service settings (`VLLM_API_KEY`). A key found this way is kept in memory only and is sent to the port vLLM was found on. If the agent cannot read it, or you set `VLLM_API_URL` to a different address than the one it found, set `VLLM_API_KEY` yourself.
 
@@ -1087,8 +1093,10 @@ The buttons are hidden when the agent cannot control the server, and the page sa
 
 - vLLM runs in a container, including a service that uses `docker run`.
 - vLLM does not run as a service.
-- The service does not run vLLM directly: it starts it through a shell script, `uv run`, `conda run` or `python -u -m vllm`. If you installed the agent with the install script and it set up this service, start and stop still work. On a .deb or .rpm install they do not. Use `systemctl` on that computer.
+- The service does not run vLLM directly: it starts it through a shell script, `uv run`, `conda run` or `python -u -m vllm`. Start and stop still work when the install script or the .deb/.rpm package allowed them for this service (see below).
 - The agent's helper needs a one-time root update (below).
+
+The install script and the packages allow start and stop for one vLLM service: the one in the agent config, or the one they find. They do this when you install or update. A service named in the agent config must really run vLLM; when it does not, the installer shows a warning and does not allow it. With the install script you can name the service yourself: `--vllm-unit my-vllm.service`. If you added the service later, run the [one-time root update](#the-one-time-root-update).
 
 ### Changing the start command
 
@@ -1120,7 +1128,7 @@ The agent uses a small program owned by root to start, stop and change services.
 
 ### Setting the address by hand
 
-Set `VLLM_API_URL` (for example `http://localhost:8001`) and `VLLM_ENABLED: true` when the server is not found: for example when it runs in rootless Podman under another user than the agent, or listens somewhere unusual. If the dashboard should control a service, also set `VLLM_SYSTEMD_UNIT` to its name.
+Set `VLLM_API_URL` (for example `http://localhost:8001`) and `VLLM_ENABLED: true` when the server is not found: for example when it listens somewhere unusual. If the dashboard should control a service, also set `VLLM_SYSTEMD_UNIT` to its name.
 
 ### Turning detection off
 
