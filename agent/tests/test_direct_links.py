@@ -131,7 +131,9 @@ def test_older_than_ends_what_was_opened_before(pool, check, monkeypatch):
         assert await anext(s_new) == 0
         clock[0] += 10
         assert pool.LINKS.end({}, older_than_s=50) == 2
-        assert [[x async for x in s] for s in streams] == [[], []] and await anext(s_new) == 1
+        for s in streams:
+            assert [x async for x in s] == []
+        assert await anext(s_new) == 1
         await s_new.aclose()
     asyncio.run(run())
     for t in (old, seen):
