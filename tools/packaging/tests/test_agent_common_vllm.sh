@@ -10,10 +10,12 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 
 export LLMSYS_TEST_ROOT="$T/root"
-mkdir -p "$T/root/opt/llm-systems-agent/install" "$T/root/etc/sudoers.d" "$T/root/usr/local/sbin"
+mkdir -p "$T/root/opt/llm-systems-agent" "$T/root/usr/share/llm-systems-agent" "$T/root/run" "$T/root/etc/sudoers.d" "$T/root/usr/local/sbin"
 A="$T/root/opt/llm-systems-agent"
+S="$T/root/usr/share/llm-systems-agent"
 cp "$REPO/agent/agent_config.yaml.example" "$A/"
-cp "$REPO/agent/install/llm-svcconfig-apply.sh.tmpl" "$REPO/agent/install/llm-systems-agent.sudoers.tmpl" "$A/install/"
+cp "$REPO/agent/agent_config.yaml.example" "$S/"
+cp "$REPO/agent/install/llm-svcconfig-apply.sh.tmpl" "$REPO/agent/install/llm-systems-agent.sudoers.tmpl" "$S/"
 # shellcheck source=../agent/scripts/common.sh
 . "$REPO/tools/packaging/agent/scripts/common.sh"
 set +e
@@ -44,7 +46,7 @@ print("\n".join(dv._sh_lines(dv.Detection(**fields))))
 if said is not None:
     print("VLLM_DETECTED_IDENTIFIED=" + str(said).lower())
 PY
-  cat > "$A/install/detect_vllm.py" <<PY
+  cat > "$S/detect_vllm.py" <<PY
 import sys
 print(*sys.argv[1:], file=open('$T/args', "a"))
 said = dict(ln.rsplit(" ", 1) for ln in open('$T/runs').read().splitlines())
@@ -160,12 +162,12 @@ hostile_values_run_nothing() {
 failed_detection_never_fails() {
   local body
   for body in 'import nope' 'def f(:' '' 'import time; time.sleep(60)' 'print("VLLM_DETECTED_FOUND=true"); raise SystemExit(3)'; do
-    printf '%s\n' "$body" > "$A/install/detect_vllm.py"
+    printf '%s\n' "$body" > "$S/detect_vllm.py"
     rm -f "$LLMSYS_AGENT_CFG"
     ( set -e; LLMSYS_CFG_VLLM_ENABLED=""; llmsys_agent_detect_vllm; echo "enabled=$LLMSYS_CFG_VLLM_ENABLED" ) > "$T/msg" 2>&1 || return 1
     [ "$(wc -l < "$T/msg")" = 2 ] && grep -q 'vLLM could not be checked' "$T/msg" && grep -q '^enabled=$' "$T/msg" || return 1
   done
-  rm -f "$A/install/detect_vllm.py"
+  rm -f "$S/detect_vllm.py"
   ( set -e; LLMSYS_CFG_VLLM_ENABLED=""; llmsys_agent_detect_vllm ) > "$T/msg" 2>&1 && [ ! -s "$T/msg" ]
 }
 
@@ -240,7 +242,7 @@ CASES
   rm -f "$T/calls"
   fake_detector "dict()"
   llmsys_agent_journal_access
-  printf 'import time; time.sleep(60)\n' > "$A/install/detect_vllm.py"
+  printf 'import time; time.sleep(60)\n' > "$S/detect_vllm.py"
   LLMSYS_VLLM_SEARCH=""
   ( set -e; llmsys_agent_journal_access ) > "$T/msg" 2>&1 || return 1
   [ ! -e "$T/calls" ] && [ ! -s "$T/msg" ]
@@ -248,15 +250,15 @@ CASES
 
 # llama.cpp and LM Studio detection: a hang ends as nothing found, a numeric service user is not used.
 other_detectors_are_limited() {
-  printf 'import time; print("LLAMA_DETECTED_FOUND=true", flush=True); time.sleep(60)\n' > "$A/install/detect_llama.py"
-  printf 'import time; print("LMS_DETECTED_FOUND=true", flush=True); time.sleep(60)\n' > "$A/install/detect_lms.py"
+  printf 'import time; print("LLAMA_DETECTED_FOUND=true", flush=True); time.sleep(60)\n' > "$S/detect_llama.py"
+  printf 'import time; print("LMS_DETECTED_FOUND=true", flush=True); time.sleep(60)\n' > "$S/detect_lms.py"
   LLMSYS_CFG_LLAMA_ENABLED="" LLMSYS_CFG_LMS_ENABLED=""
   llmsys_agent_detect_llama; llmsys_agent_detect_lms
   [ -z "$LLMSYS_CFG_LLAMA_ENABLED$LLMSYS_CFG_LMS_ENABLED" ] || return 1
-  printf 'print("LLAMA_DETECTED_FOUND=true\\nLLAMA_DETECTED_UNIT_USER=1000")\n' > "$A/install/detect_llama.py"
+  printf 'print("LLAMA_DETECTED_FOUND=true\\nLLAMA_DETECTED_UNIT_USER=1000")\n' > "$S/detect_llama.py"
   llmsys_agent_detect_llama
   [ "$LLMSYS_CFG_LLAMA_ENABLED" = true ] && [ -z "$LLMSYS_RUN_USER_DEFAULT" ] \
-    && [ "$(grep -c 'timeout -k 5 30 python3 -I' "$REPO/tools/packaging/agent/scripts/common.sh")" = 4 ]
+    && [ "$(grep -c 'timeout -k 5 30 python3 -I' "$REPO/tools/packaging/agent/scripts/common.sh")" = 5 ]
 }
 
 # Both ways the debconf script runs the llama.cpp detector have the limit.
@@ -451,7 +453,7 @@ bad_service_names_give_nothing() {
 # Writes the sudoers fragment of an earlier install that allows vLLM service $1.
 installed_grant() {
   rm -f "$LLMSYS_SUDOERS_FILE"
-  llmsys_subst_tokens "$A/install/llm-systems-agent.sudoers.tmpl" \
+  llmsys_subst_tokens "$S/llm-systems-agent.sudoers.tmpl" \
     '${AGENT_USER}' svcuser '${LLAMA_UNIT}' llama_server.service '${VLLM_UNIT}' "$1" > "$LLMSYS_SUDOERS_FILE"
 }
 
@@ -526,7 +528,7 @@ CASES
   package_run && rights_are "" || return 1
   # No detector: nothing new, one warning.
   clean_host
-  rm -f "$A/install/detect_vllm.py"
+  rm -f "$S/detect_vllm.py"
   printf 'VLLM_ENABLED: true\nVLLM_SYSTEMD_UNIT: "ssh.service"\n' > "$LLMSYS_AGENT_CFG"
   package_run && rights_are "" && [ "$(grep -c WARNING "$T/msg")" = 1 ]
 }
@@ -537,7 +539,7 @@ failed_search_warns_once() {
   for body in 'import time; time.sleep(60)' 'import nope'; do
     for fresh in '' 1; do
       clean_host
-      printf '%s\n' "$body" > "$A/install/detect_vllm.py"
+      printf '%s\n' "$body" > "$S/detect_vllm.py"
       [ -n "$fresh" ] || { printf 'VLLM_ENABLED: false\n' > "$LLMSYS_AGENT_CFG"; installed_grant my-vllm.service; }
       # shellcheck disable=SC2317  # called by the package functions
       ( timeout() { shift 3; command timeout -k 1 1 "$@"; }; package_run ) \
@@ -633,7 +635,7 @@ CASES
 # shellcheck disable=SC2317  # the stubs are called by the package functions
 privileges_never_fail_the_package() {
   clean_host
-  rm -f "$A/install/detect_vllm.py"
+  rm -f "$S/detect_vllm.py"
   package_run && no_vllm_grant && [ ! -s "$T/msg" ] || return 1
   printf 'VLLM_ENABLED: true\n' > "$LLMSYS_AGENT_CFG"
   ( systemctl() { return 127; }; package_run ) && no_vllm_grant || return 1
@@ -649,9 +651,9 @@ privileges_never_fail_the_package() {
 
 # The real detector, run the way the package runs it, leaves no files behind.
 real_detector_leaves_no_bytecode() {
-  cp "$REPO/agent/install"/detect_*.py "$A/install/"
+  cp "$REPO/agent/install"/detect_*.py "$S/"
   detect
-  [ ! -e "$A/install/__pycache__" ] && ! grep -q 'could not be checked' "$T/msg"
+  [ ! -e "$S/__pycache__" ] && ! grep -q 'could not be checked' "$T/msg"
 }
 
 for t in write_config_sets_vllm_keys detect_vllm_keeps_llama_user detect_vllm_never_proposes_root \

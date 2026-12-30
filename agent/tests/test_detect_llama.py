@@ -298,3 +298,18 @@ def test_custom_slice_system_unit_is_managed(tmp_path):
     (tmp_path / "cg.txt").write_text("0::/llama.slice/llama-server.service\n")
     assert dl._unit_from_cgroup("0::/llama.slice/llama-server.service\n") == "llama-server.service"
     assert dl._unit_from_cgroup("0::/user.slice/user-1000.slice/user@1000.service/app.slice/x.service\n") == ""
+
+
+def test_a_server_the_agent_started_itself_has_no_service(tmp_path):
+    _proc(tmp_path, 100, ["llama-server", "--port", "9931"], cgroup="cgroup_service.txt")
+    (tmp_path / "100" / "cgroup").write_text("0::/system.slice/llm-systems-agent.service\n")
+    d = dl.detect(proc_root=str(tmp_path), run=_run())
+    assert (d.found, d.running, d.port, d.unit, d.managed) == (True, True, 9931, "", False)
+    # Beside a server with a service of its own, that one is reported.
+    _proc(tmp_path, 200, ["llama-server", "--port", "8080"], cgroup="cgroup_service.txt")
+    assert dl.detect(proc_root=str(tmp_path), run=_run()).unit == "llama-server.service"
+
+
+def test_the_agents_own_service_is_never_the_stopped_one(tmp_path):
+    d = dl.detect(proc_root=str(tmp_path), run=_run(), cfg_unit="llm-systems-agent.service")
+    assert (d.found, d.unit) == (False, "")

@@ -598,13 +598,11 @@ if $HAVE_MANAGER && ! $HAVE_AE; then
 fi
 
 # Pick the default backup root now that HAVE_* are known. On DB-only or
-# agent-only hosts the only thing the updater touches is the agent, so
-# anchor backups inside AGENT_INSTALL_DIR rather than carving out an
-# /opt/llm-systems-manager/backups/ tree on a host that otherwise has
-# no manager install at all.
+# agent-only hosts there is no manager tree to hold backups, so they go
+# to /var/backups.
 if (( BACKUP_ROOT_DEFAULT )); then
   if ! $HAVE_MANAGER && ! $HAVE_AE && $HAVE_AGENT; then
-    BACKUP_ROOT="$AGENT_INSTALL_DIR/backups/update-$STAMP"
+    BACKUP_ROOT="/var/backups/llm-systems-agent/update-$STAMP"
   else
     BACKUP_ROOT="$LLMSYS_INSTALL_DIR/backups/update-$STAMP"
   fi
@@ -992,23 +990,17 @@ if $HAVE_AGENT && component_wanted "agent"; then
   else
     log "Local agent: $AGT_V_OLD  →  $AGT_V_NEW (files changed)"
     if (( DRY_RUN )); then
-      echo "  [dry-run] would stage $REPO_SRC/agent → $AGENT_INSTALL_DIR/src/agent"
-      echo "  [dry-run] would run: bash $AGENT_INSTALL_DIR/src/agent/install/install.sh --update --no-pull --skip-service-restart"
+      echo "  [dry-run] would run: bash $REPO_SRC/agent/install/install.sh --update --own-source --skip-service-restart"
     elif prompt_yn "Re-run agent installer in --update mode?" "y"; then
-      _agent_run_user="$(stat -c %U "$AGENT_INSTALL_DIR" 2>/dev/null \
-                         || echo "$LLMSYS_RUN_USER")"
-      $SUDO mkdir -p "$AGENT_INSTALL_DIR/src"
-      $SUDO rm -rf "$AGENT_INSTALL_DIR/src/agent"
-      $SUDO cp -a "$REPO_SRC/agent" "$AGENT_INSTALL_DIR/src/agent"
-      $SUDO chown -R "$_agent_run_user:$_agent_run_user" "$AGENT_INSTALL_DIR/src"
+      # The installer runs from the source tree and hands the agent's user the code beside it.
       # Pass --skip-service-restart so the sub-installer doesn't restart
       # mid-run; we queue the agent on RESTART_UNITS so the unified end-of-run
       # restart loop handles it (with the same prompt + journalctl-on-fail
       # diagnostics the manager/AE get). Previously a non-zero exit anywhere
       # in the sub-installer bypassed its tail-end systemctl restart and the
       # caller never noticed.
-      if bash "$AGENT_INSTALL_DIR/src/agent/install/install.sh" \
-            --update --no-pull --skip-service-restart; then
+      if bash "$REPO_SRC/agent/install/install.sh" \
+            --update --own-source --skip-service-restart; then
         UPDATED_COMPONENTS+=("Local agent")
         RESTART_UNITS+=("llm-systems-agent.service")
       else
@@ -1293,7 +1285,7 @@ _probe_version_match() {
                           | sed "s/^/      /"
     return
   fi
-  reported="$(printf '%s' "$body" | python3 -c '
+  reported="$(printf '%s' "$body" | python3 -I -c '
 import json, sys
 try:
     print(json.load(sys.stdin).get("version", ""))

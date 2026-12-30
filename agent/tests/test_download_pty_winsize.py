@@ -43,7 +43,10 @@ def _load_llama():
     def _be(*a, **k):
         yield
     _stub("_best_effort", best_effort=_be)
-    _stub("_bench_replay", BenchReplayBuffer=lambda *a, **k: object(), AUTOTUNE_KEEP_TYPES=frozenset())
+    # The real replay buffer, from its file: another test may have left a stub under this name.
+    spec = importlib.util.spec_from_file_location("_bench_replay", _AGENT_ROOT / "_bench_replay.py")
+    sys.modules["_bench_replay"] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sys.modules["_bench_replay"])
     _stub("collectors")
     _stub("collectors.gpu", collect_gpu=lambda *a, **k: {})
 
@@ -73,13 +76,8 @@ def llama():
             sys.modules[n] = m
 
 
-def _drain(q):
-    out = []
-    while True:
-        try:
-            out.append(q.get_nowait())
-        except Exception:
-            return out
+def _events(llama):
+    return [r["event"] for r in llama._dl_replay.records_after_seq(0)]
 
 
 def _lines(msgs):
@@ -91,7 +89,7 @@ def test_pty_child_sees_configured_terminal_size(llama):
         sys.executable, "-c",
         "import os; ws = os.get_terminal_size(1); print('WS', ws.columns, ws.lines)",
     ])
-    ws = [t for t in _lines(_drain(llama._dl_queue)) if t.startswith("WS ")]
+    ws = [t for t in _lines(_events(llama)) if t.startswith("WS ")]
     assert ws, "no WS line in stream"
     _, cols, rows = ws[0].split()
     assert int(cols) == llama._DL_PTY_COLS and int(rows) == llama._DL_PTY_ROWS
@@ -102,7 +100,7 @@ def test_pty_child_sees_matching_columns_env(llama):
         sys.executable, "-c",
         "import os; print('ENV', os.environ.get('COLUMNS'), os.environ.get('LINES'))",
     ])
-    env = [t for t in _lines(_drain(llama._dl_queue)) if t.startswith("ENV")]
+    env = [t for t in _lines(_events(llama)) if t.startswith("ENV")]
     assert env, "no ENV line in stream"
     parts = env[0].split()
     assert parts[1] == str(llama._DL_PTY_COLS) and parts[2] == str(llama._DL_PTY_ROWS)
@@ -118,7 +116,7 @@ w = sys.stdout.write
 w('done\\n')
 """
     llama._llama_run_command([sys.executable, "-c", script])
-    msgs = _drain(llama._dl_queue)
+    msgs = _events(llama)
     lines = _lines(msgs)
     prog = [t for t in lines if t.startswith("PROG")]
     assert "done" in lines
@@ -143,7 +141,7 @@ for i in range(40):
 w('path: /tmp/somewhere\\n')
 """
     llama._llama_run_command([sys.executable, "-c", script])
-    msgs = _drain(llama._dl_queue)
+    msgs = _events(llama)
     lines = [m for m in msgs if m.get("type") == "line"]
     bars = [m for m in lines if m["text"].startswith(("Downloading", "Fetching"))]
     assert bars and len(bars) <= 8, f"expected throttled bar lines, got {len(bars)}"
@@ -166,7 +164,7 @@ time.sleep(1.2)
 w('done\\n')
 """
     llama._llama_run_command([sys.executable, "-c", script])
-    lines = _lines(_drain(llama._dl_queue))
+    lines = _lines(_events(llama))
     assert lines.count("BAR: 50%| | 5MB") == 1, lines
     assert "done" in lines
 
@@ -182,6 +180,36 @@ for i in range(30):
 w('done\\n')
 """
     llama._llama_run_command([sys.executable, "-c", script])
-    lines = _lines(_drain(llama._dl_queue))
+    lines = _lines(_events(llama))
     assert "Down: 29" in lines and "Recon: 29" in lines
     assert "done" in lines
+
+
+def _watch(llama, sent, active):
+    """What one viewer of the download is sent, as decoded events."""
+    import json
+    spec = importlib.util.spec_from_file_location("providers._shared_real", _AGENT_ROOT / "providers" / "_shared.py")
+    shared = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(shared)
+    for frame in shared.bench_replay_iter(llama._dl_replay, llama._dl_cond, lambda: active, None, wait_timeout=0.01):
+        event = json.loads(frame.decode().split("data: ", 1)[1])
+        if event["type"] == "keepalive":
+            break
+        sent.append(event)
+    return sent
+
+
+def test_every_viewer_gets_every_line_and_the_end(llama):
+    llama._dl_replay.start_run("r1")
+    llama._llama_run_command(["sh", "-c", "echo one; echo two"])
+    first, second = _watch(llama, [], False), _watch(llama, [], False)
+    assert first == second and first[0]["type"] == "start" and first[-1]["type"] == "done"
+    assert {"one", "two"} <= set(_lines(first))
+
+
+def test_a_new_download_starts_without_the_last_ones_lines(llama, monkeypatch):
+    monkeypatch.setattr(llama.threading, "Thread", lambda **_k: types.SimpleNamespace(start=lambda: None))
+    llama._dl_replay.start_run("r1")
+    llama._dl_put({"type": "line", "text": "old"})
+    assert llama._llama_queue_command(["true"]) and not llama._llama_queue_command(["true"])
+    assert _events(llama) == []

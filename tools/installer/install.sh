@@ -53,7 +53,7 @@ unset LLMSYS_UPSTREAM_TMP _upstream_re
 # substantive change to this file. The self-update trampoline only re-execs
 # when the upstream copy carries a STRICTLY GREATER number, so locally-
 # modified scripts (or unpushed commits) are never silently downgraded.
-_INSTALL_SH_REVISION=20261201001
+_INSTALL_SH_REVISION=20261229001
 
 # Fallback bootstrap helpers — used until we source lib-common.sh.
 # TTY-aware colors so OK/WARN/ERR markers stand out in interactive runs and
@@ -457,7 +457,7 @@ NEEDED=()
 have() { command -v "$1" >/dev/null 2>&1; }
 
 if ! have python3; then NEEDED+=(python3 python3-venv); fi
-if have python3 && ! python3 -m venv --help >/dev/null 2>&1; then NEEDED+=(python3-venv); fi
+if have python3 && ! python3 -I -m venv --help >/dev/null 2>&1; then NEEDED+=(python3-venv); fi
 # The offline path (--source local) never clones or falls back to git.
 if ! have git && [[ "$LLMSYS_SOURCE" != "local" ]]; then NEEDED+=(git); fi
 if ! have jq;   then NEEDED+=(jq);   fi
@@ -529,7 +529,7 @@ fi
 _b_ok "prerequisites present"
 
 # Python version check
-if ! python3 - <<'PY' >/dev/null 2>&1
+if ! python3 -I - <<'PY' >/dev/null 2>&1
 import sys
 sys.exit(0 if sys.version_info >= (3, 11) else 1)
 PY
@@ -835,7 +835,7 @@ if [[ "$UPDATE" != "1" && "$UNINSTALL" != "1" ]]; then
       LLMSYS_TELEMETRY_LLAMA_INSTALL=prebuilt LLMSYS_TELEMETRY_LLAMA_BACKEND=vulkan \
       LLMSYS_TELEMETRY_APPROVED=yes LLMSYS_TELEMETRY_MODELS=1; fi
     telemetry_payload install script "$MODE" ok "$_tele_preview_dir" "$_TELEMETRY_VERSION" "$REPO_SRC" 2>/dev/null \
-    | python3 -c 'import json,sys; p=json.load(sys.stdin); p.pop("install_id", None); print(json.dumps(p, indent=1))' 2>/dev/null || true)"
+    | python3 -I -c 'import json,sys; p=json.load(sys.stdin); p.pop("install_id", None); print(json.dumps(p, indent=1))' 2>/dev/null || true)"
   rm -rf "$_tele_preview_dir"
   export LLMSYS_TELEMETRY_PREVIEW
   telemetry_consent
@@ -992,7 +992,8 @@ export LLMSYS_INSTALL_MODE="$MODE"
 # cleanup trap before either mktemp so a mid-sequence failure still cleans up.
 LLMSYS_INFLUXDB_TOKEN_FILE=""
 export LLMSYS_INFLUXDB_TOKEN_FILE LLMSYS_APT_STAMP
-trap '_telemetry_on_exit; rm -f "${LLMSYS_INFLUXDB_TOKEN_FILE:-}" "${LLMSYS_APT_STAMP:-}"' EXIT
+_AGENT_SRC_COPY=""   # set by stage_agent_installer
+trap '_telemetry_on_exit; rm -f "${LLMSYS_INFLUXDB_TOKEN_FILE:-}" "${LLMSYS_APT_STAMP:-}"; [[ "${_AGENT_SRC_COPY:-}" != /tmp/llmsys-agent-src.* ]] || rm -rf "$_AGENT_SRC_COPY"' EXIT
 trap 'LLMSYS_STAGE=cancelled; exit 130' INT
 LLMSYS_INFLUXDB_TOKEN_FILE="$(mktemp -t llmsys-influxdb-tokens.XXXXXX.env)"
 chmod 0600 "$LLMSYS_INFLUXDB_TOKEN_FILE"
@@ -1162,13 +1163,32 @@ agent_enrollment_handoff() {
   return 0
 }
 
+# Copies agent/ from the source tree to a folder that only this run can change and the
+# agent's user can read, and points AGENT_INSTALL_BIN at the installer in it.
+AGENT_INSTALL_BIN=""
+stage_agent_installer() {
+  _AGENT_SRC_COPY="$(mktemp -d /tmp/llmsys-agent-src.XXXXXX)"
+  tar -C "$REPO_SRC" --exclude=agent/venv --exclude=agent/data --exclude=agent/logs --exclude=agent/state \
+      --exclude=agent/agent_config.yaml --exclude=__pycache__ -cf - agent \
+    | tar -C "$_AGENT_SRC_COPY" --no-same-owner -xf -
+  chmod -R a+rX,go-w "$_AGENT_SRC_COPY"
+  AGENT_INSTALL_BIN="$_AGENT_SRC_COPY/agent/install/install.sh"
+}
+
+# offline_agent_hint MANAGER_URL — with --source local, names the agent installer that needs no internet.
+offline_agent_hint() {
+  [[ "${LLMSYS_SOURCE:-}" == local ]] || return 0
+  warn "Without internet, run instead: sudo bash $REPO_SRC/agent/install/install.sh --manager-url $1"
+}
+
 # ── Mode 1: install the local agent now that the manager is up ─────────────
 case "$MODE" in
 1)
   banner "Mode 1 — Local agent"
   if [[ "$STARTED_SERVICES" != "1" ]]; then
     warn "Skipping agent install — manager wasn't started, agent registration would fail."
-    warn "After you start the manager, run: bash $LLMSYS_INSTALL_DIR/agent/install/install.sh --manager-url $_LOCAL_MGR_URL"
+    warn "After you start the manager, run: bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --manager-url $_LOCAL_MGR_URL"
+    offline_agent_hint "$_LOCAL_MGR_URL"
   else
     log "waiting for the manager to accept connections on http://127.0.0.1:5000"
     MANAGER_UP=0
@@ -1182,7 +1202,8 @@ case "$MODE" in
     if [[ "$MANAGER_UP" != "1" ]]; then
       warn "manager never came up on http://127.0.0.1:5000 — skipping agent install"
       warn "Diagnose with: sudo journalctl -u llm-systems-manager -n 100 --no-pager"
-      warn "After fixing, run: sudo bash $LLMSYS_INSTALL_DIR/agent/install/install.sh --manager-url $_LOCAL_MGR_URL"
+      warn "After fixing, run: bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --manager-url $_LOCAL_MGR_URL"
+      offline_agent_hint "$_LOCAL_MGR_URL"
       MANAGER_UP_AGENT_INSTALL=0
     else
       MANAGER_UP_AGENT_INSTALL=1
@@ -1192,7 +1213,8 @@ case "$MODE" in
     # prompt below is the authoritative start gate; otherwise the
     # service was racing the prompt and starting before the operator
     # answered.
-    AGENT_CMD=(bash "$LLMSYS_INSTALL_DIR/agent/install/install.sh"
+    stage_agent_installer
+    AGENT_CMD=(bash "$AGENT_INSTALL_BIN"
                --manager-url "$_LOCAL_MGR_URL"
                --no-start)
     # Mode 1 installs everything on this host; if --user was passed to the
@@ -1221,7 +1243,8 @@ case "$MODE" in
           ;;
       esac
     elif [[ "$MANAGER_UP_AGENT_INSTALL" == "1" ]]; then
-      warn "Agent install failed — re-run manually with: bash $LLMSYS_INSTALL_DIR/agent/install/install.sh --manager-url $_LOCAL_MGR_URL"
+      warn "Agent install failed — re-run manually with: bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --manager-url $_LOCAL_MGR_URL"
+      offline_agent_hint "$_LOCAL_MGR_URL"
     fi
   fi
   ;;
@@ -1349,10 +1372,7 @@ if (( _OFFER_AGENT )); then
     if $SUDO test -f "$_live_toml" 2>/dev/null; then
       AGENT_AE_URL="$(read_toml_key alarm_engine_url "$_live_toml")"
     fi
-    # Prefer the deployed installer (so re-runs work after Mode 1/2/3/4),
-    # fall back to the staging tree (Mode 6 doesn't deploy agent/).
-    AGENT_INSTALL_BIN="$LLMSYS_INSTALL_DIR/agent/install/install.sh"
-    [[ -f "$AGENT_INSTALL_BIN" ]] || AGENT_INSTALL_BIN="$REPO_SRC/agent/install/install.sh"
+    stage_agent_installer
     AGENT_CMD=(bash "$AGENT_INSTALL_BIN" --manager-url "$AGENT_MGR_URL")
     [[ -n "$AGENT_AE_URL" ]] && AGENT_CMD+=(--alarm-engine-url "$AGENT_AE_URL")
     # Same as Mode 1: when --user was given to the outer installer, the local
@@ -1378,7 +1398,8 @@ if (( _OFFER_AGENT )); then
     fi
   else
     log "skipped agent install — to install later:"
-    log "  sudo bash $LLMSYS_INSTALL_DIR/agent/install/install.sh --manager-url ${AGENT_MGR_URL:-http://<manager-host>:5000}"
+    log "  bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --manager-url ${AGENT_MGR_URL:-http://<manager-host>:5000}"
+    offline_agent_hint "${AGENT_MGR_URL:-http://<manager-host>:5000}"
   fi
 fi
 
@@ -1437,14 +1458,17 @@ if (( FAIL == 0 )); then
   # Belt-and-suspenders: scrub any dev artifacts that might still be under
   # the deployed tree (rsync excludes should already have stripped these,
   # but a stale earlier install could have leaked them). Includes the agent
-  # install dir for Mode 1 / Mode 5 paths.
+  # install dir for Mode 1 / Mode 5 paths, cleaned as the user who owns it.
   for tree in "$LLMSYS_INSTALL_DIR" /opt/llm-systems-agent; do
     [[ -d "$tree" ]] || continue
     for art in .git .github .claude .gitignore .gitattributes; do
-      if $SUDO test -e "$tree/$art"; then
+      $SUDO test -e "$tree/$art" || continue
+      if [[ "$tree" == "$LLMSYS_INSTALL_DIR" ]]; then
         $SUDO rm -rf "$tree/$art"
-        ok "scrubbed $tree/$art"
+      else
+        LLMSYS_RUN_USER="$(stat -c %U "$tree")" as_run_user rm -rf "$tree/$art" || continue
       fi
+      ok "scrubbed $tree/$art"
     done
   done
 else

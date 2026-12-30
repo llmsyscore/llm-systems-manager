@@ -326,6 +326,18 @@ def test_pinned_import_error_does_not_fall_back(cfg, monkeypatch):
     assert used == []
 
 
+def test_pinned_session_sends_the_product_user_agent(cfg, monkeypatch):
+    from tests.conftest import REAL_TELEMETRY_POST
+    monkeypatch.setattr(telemetry, "_post", REAL_TELEMETRY_POST)
+    seen = []
+    session = SimpleNamespace(post=lambda _u, headers, **_k: seen.append(headers) or SimpleNamespace(status_code=204),
+                              close=lambda: None)
+    monkeypatch.setitem(sys.modules, "companion", SimpleNamespace(_push_session=lambda _u: session))
+    p = telemetry.build_payload("install", data_dir=cfg, version="v1", channel="script")
+    assert telemetry.send(p, "https://telemetry.example.test/v1/event") is True
+    assert seen[0].get("User-Agent") == "llm-systems-manager"
+
+
 def test_urllib_fallback_sets_product_user_agent(cfg, monkeypatch):
     import urllib.request
     from tests.conftest import REAL_TELEMETRY_POST

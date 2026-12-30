@@ -159,7 +159,7 @@ Run this once on that machine, then try again:
 bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update
 ```
 
-For a .deb install run `sudo dpkg-reconfigure llm-systems-agent`; for an .rpm install run `sudo dnf reinstall llm-systems-agent`. See [Updating the agent's helper](DEPLOYMENT.md#updating-the-agents-helper).
+For a .deb install run `sudo dpkg-reconfigure llm-systems-agent`; for an .rpm install run `sudo bash -c "$(rpm -q --qf '%{POSTIN}' llm-systems-agent)" update 2`. See [Updating the agent's helper](DEPLOYMENT.md#updating-the-agents-helper).
 
 **Update llama.cpp refuses and nothing changes.**
 The `llama-server` came from a package (`apt`, `dnf`), from Homebrew, or sits in a folder the agent's user cannot write to. Update it the same way you installed it, for example `sudo apt upgrade` or `brew upgrade llama.cpp`.

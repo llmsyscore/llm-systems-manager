@@ -883,3 +883,15 @@ llama-b12774-ui.tar.gz""".split()
 def test_select_asset_on_a_recorded_release(os_tok, arch, backend, want):
     dl = li._select_asset(_assets(*_B12774), [os_tok, arch], li._RELEASE_VARIANT[backend])
     assert dl == (f"https://example.com/{want}" if want else None)
+
+
+@pytest.mark.parametrize("step,line,told", [
+    (["sudo", "-n", "/usr/local/llama-server/build-llama-cpp.sh"], "sudo: a password is required\n", True),
+    (["sudo", "-n", "/x/build.sh"], "Sorry\n", False),
+    (["cmake"], "sudo: a password is required\n", False),
+])
+def test_a_build_script_sudo_refuses_is_explained(step, line, told):
+    popen, _state = _scripted_popen([([line], 1)])
+    seen = []
+    assert li.run_install(_plan([step]), emit=seen.append, popen=popen) == (1, None)
+    assert any("one-time root update" in s for s in seen) is told

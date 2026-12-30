@@ -469,10 +469,8 @@ def test_root_update_cmd_deb(env, monkeypatch, tmp_path):
 
 def test_root_update_cmd_rpm(env, monkeypatch, tmp_path):
     _pkg_install(env, monkeypatch, tmp_path, marker=True, dpkg=False)
-    monkeypatch.setattr(llama.shutil, "which", lambda n: "/usr/bin/dnf" if n == "dnf" else None)
-    assert llama._root_update_cmd() == "sudo dnf reinstall llm-systems-agent"
-    monkeypatch.setattr(llama.shutil, "which", lambda n: None)
-    assert llama._root_update_cmd() == "sudo yum reinstall llm-systems-agent"
+    assert llama._root_update_cmd() == \
+        "sudo bash -c \"$(rpm -q --qf '%{POSTIN}' llm-systems-agent)\" update 2"
 
 
 def test_root_update_cmd_script_install(env, monkeypatch, tmp_path):

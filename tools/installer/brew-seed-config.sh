@@ -51,7 +51,7 @@ find_python() {
   local here cand
   here="$(cd "$(dirname "$0")" && pwd)"
   for cand in "$here/../../venv/bin/python3" python3; do
-    if "$cand" -c 'import tomllib' >/dev/null 2>&1; then printf '%s\n' "$cand"; return 0; fi
+    if "$cand" -I -c 'import tomllib' >/dev/null 2>&1; then printf '%s\n' "$cand"; return 0; fi
   done
   return 1
 }

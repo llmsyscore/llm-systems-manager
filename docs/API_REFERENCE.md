@@ -1064,7 +1064,7 @@ Delivers a signed TLS certificate bundle to an approved agent. Called automatica
 ---
 
 ### `POST /api/agents/<agent_id>/stream-token`
-Issues a short-lived HMAC token that allows the browser to open an SSE stream directly to the agent. EventSource connections cannot carry custom headers, so this token is appended as a query parameter instead.
+Issues a short-lived HMAC token that allows the browser to open an SSE stream directly to the agent. EventSource connections cannot carry custom headers, so this token is appended as a query parameter instead. With agent v2026.12.29-1 or later, the stream ends and its link stops working when the user's password is reset, the account is disabled or deleted, or the manager restarts.
 
 **Access:** Admin-gated. Issues a short-lived authentication token for SSE streams.
 

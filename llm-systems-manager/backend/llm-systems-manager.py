@@ -183,7 +183,7 @@ def _local_hostname() -> str:
 # banner reads it. Bump suffix (-1, -2, …) for same-day iterations; roll
 # the date for a new day's first change.
 # ---------------------------------------------------------------------------
-__version__ = "v2026.12.27-3"
+__version__ = "v2026.12.29-1"
 
 # Wall-clock at first import (Cheroot main process); the shutdown banner
 # reads it for the uptime line.
@@ -6841,6 +6841,7 @@ agent_registry.set_deps(
 )
 agent_registry.register_routes(app)
 import open_connections  # type: ignore[import-not-found]  # sibling; #1555
+import direct_streams  # type: ignore[import-not-found]  # sibling; #1561
 import terminal  # type: ignore[import-not-found]  # sibling; PR M3
 terminal.register_routes(app, ctx)
 proxies.register_routes(
@@ -8157,6 +8158,7 @@ manager_users.init(
     duration_s=settings.manager.auth.lockout_duration_s,
 )
 manager_users.STORE.on_save = open_connections.user_saved
+agent_registry.stream_links = direct_streams
 # Seed the first admin from a provisioned credential, then retire the old shipped password.
 # Skipped under pytest so the eager test import never writes the live store.
 if "pytest" not in sys.modules:
@@ -11419,6 +11421,10 @@ if __name__ == "__main__":
         log.warning("forecast startup failed: %s", _e)
 
     open_connections.start(lambda: _shutting_down)
+    try:
+        direct_streams.end_earlier()
+    except Exception as _e:
+        log.warning("ending earlier direct streams failed: %s", _e)
 
     # Audit log retention purge (#794): at start, then every 24 h.
     _start_audit_purge_thread()

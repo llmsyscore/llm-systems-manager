@@ -80,7 +80,7 @@ except ImportError:
             os.fsync(fh.fileno())
         tmp.replace(p)
 
-VERSION = "v2026.12.27-4"
+VERSION = "v2026.12.29-1"
 
 # LMS ps busy-status substrings, mirroring manager energy.LMS_BUSY_MARKERS;
 # transitional states (LOADING/UNLOADING/DOWNLOADING) are not busy (#619).
@@ -2593,8 +2593,7 @@ def registry_register_blocking() -> None:
                                 "registration BLOCKED: the manager requires an enrollment secret and this "
                                 "agent's copy is missing or wrong.\n"
                                 "      Copy the current secret from Admin › Agents (Manage ▾ → Enrollment) and run:\n"
-                                "        sudo bash install.sh --mode 5 -- --update --no-pull --enrollment-secret <secret>\n"
-                                "      (run it from a copy of the manager's tools/installer/install.sh)\n"
+                                "        bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update --enrollment-secret <secret>\n"
                                 "      Will keep retrying every 15s; next reminder in 5 min."
                             )
                             time.sleep(15)
@@ -2742,6 +2741,8 @@ def heartbeat_loop() -> None:
                 "providers": _provider_specs(),
                 "gpu_cards": collectors.gpu.gpu_cards(),
                 "gpu_device": CONFIG.GPU_DEVICE,
+                "boot": stream_pool.LINKS.boot,
+                "open_links": stream_pool.LINKS.open_ids(),
             }
             # Wall clock stamped last, right before the POST (#1091).
             body["ts"] = _now_iso()
@@ -3490,9 +3491,12 @@ def _check_stream_auth(
     authorization: Optional[str], token_q: Optional[str], path: str,
 ) -> None:
     """Either-or SSE auth: bearer header OR stream token in ?token= (EventSource can't set headers)."""
+    if not stream_pool.LINKS.admit(token_q if _state.get("auth_disabled_global")
+                                   or (token_q and _verify_stream_token(token_q, path)) else None):
+        raise HTTPException(status_code=401, detail="this stream was ended")
     if _state.get("auth_disabled_global"):
         return
-    if token_q and _verify_stream_token(token_q, path):
+    if stream_pool.LINKS.current():
         return
     if authorization:
         _check_bearer(authorization)
@@ -3504,7 +3508,7 @@ def _public_endpoint_map() -> dict[str, list[str]]:
     return {
         "agent": ["/health", "/identify", "/status", "/config", "/config/reload",
                   "/agent/restart", "/agent/collection", "/agent/self-update",
-                  "/agent/gpu-device", "/metrics"],
+                  "/agent/gpu-device", "/streams/end", "/metrics"],
         "lms": [
             "/lms/server/status", "/lms/server/start", "/lms/server/stop",
             "/lms/server/restart", "/lms/server/log",
@@ -4415,6 +4419,16 @@ async def agent_collection(
     CONFIG.COLLECTION_ENABLED = enabled
     logger.info("COLLECTION_ENABLED=%s (set via /agent/collection)", enabled)
     return {"ok": True, "collection_enabled": enabled}
+
+
+@app.post("/streams/end")
+def streams_end(body: dict, authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:
+    """Ends direct browser streams by link id and refuses their links; the jobs behind them keep running."""
+    _check_bearer(authorization)
+    links, older = body.get("links") or {}, body.get("older_than_s")
+    if not isinstance(links, dict) or not (older is None or type(older) in (int, float)):
+        raise HTTPException(status_code=400, detail="links must be an object and older_than_s a number")
+    return {"ok": True, "ended": stream_pool.LINKS.end(links, older)}
 
 
 @app.get("/metrics")

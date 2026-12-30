@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Detect a vLLM server, its systemd unit or container, and its settings (stdlib only).
 
-CLI: detect_vllm.py [--port N] [--unit U] [--json | --sh], or --runs-vllm UNIT; always exits 0.
+CLI: detect_vllm.py [--port N] [--unit U] [--json | --sh], or --runs-vllm UNIT or --runs-llama UNIT; always exits 0.
 """
 from __future__ import annotations
 
@@ -22,14 +22,15 @@ import subprocess
 import sys
 import threading
 import time
-from typing import NamedTuple, Optional
+from typing import Any, NamedTuple, Optional
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
 from detect_llama import (  # noqa: E402
-    _exec_argv, _exec_path, _process_user, _read, _systemctl_show, _unit_env, _unit_from_cgroup, flag_value)
+    _AGENT_UNITS, _exec_argv, _exec_path, _process_user, _read, _systemctl_show, _unit_env, _unit_from_cgroup,
+    flag_value)
 from detect_lms import _Parser, _socket_inodes  # noqa: E402
 
 _DEFAULT_PORT = 8000
@@ -45,8 +46,8 @@ _MAX_WORDS = 2000
 _MAX_SCRIPT_WORDS = 20000
 _SCRIPT_SECONDS = 0.5
 _SCRIPTS_SECONDS = 2.0
-_AGENT_UNITS = ("llm-systems-agent.service",)
 _VLLM = ("open", "key")
+_LLAMA = "llama-server"
 _WILDCARDS = ("0.0.0.0", "::")
 _SHELLS = ("sh", "bash", "dash", "zsh", "ksh")
 _PASTA = ("pasta", "pasta.avx2")
@@ -62,6 +63,15 @@ _WRAPPER_CMDS = (
     "uv", "uvx", "conda", "mamba", "micromamba", "poetry", "pipenv", "pipx", "env", "nohup", "sudo", "doas", "runuser",
     "su", "gosu", "setpriv", "tini", "dumb-init", "setsid", "nice", "ionice", "chrt", "taskset", "numactl", "stdbuf",
     "timeout", "systemd-run", "screen", "tmux", "apptainer", "singularity", "eval", ".", "source")
+# Commands that only start another program: options with a value, options that make them do something else, own arguments.
+_LAUNCHERS = {
+    "exec": (("-a",), (), 0), "command": ((), ("-v", "-V"), 0), "nohup": ((), (), 0), "setsid": ((), (), 0),
+    "env": (("-u", "--unset", "-C", "--chdir"), ("-S", "--split-string"), 0),
+    "nice": (("-n", "--adjustment"), (), 0), "ionice": (("-c", "--class", "-n", "--classdata"), (), 0),
+    "stdbuf": (("-i", "--input", "-o", "--output", "-e", "--error"), (), 0),
+    "taskset": ((), (), 1), "chrt": (("-T", "-P", "-D"), (), 1),
+    "numactl": (("-i", "--interleave", "-w", "--weighted-interleave", "-p", "--preferred", "-P", "--preferred-many", "-m",
+                 "--membind", "-N", "--cpunodebind", "-C", "--physcpubind"), (), 0)}
 _INTERPRETER_RE = re.compile(r"(?:python|pypy|perl|ruby|node|nodejs|java|php|lua)[0-9.]*")
 _LIST_FLAGS = (
     "--api-key", "--served-model-name", "--lora-modules", "--logits-processors", "--ignore-patterns",
@@ -243,6 +253,59 @@ def _find_args(argv: list) -> Optional[tuple]:
     return (args, False) if args is not None else _wrapped_args(argv)
 
 
+def _program(argv: list) -> str:
+    """The program a command starts, past variable settings and launchers such as env or nice; '' when it starts none."""
+    launcher, values, stops, own = "", (), (), 0
+    words = iter(argv)
+    for word in words:
+        if launcher and word.startswith("-"):
+            if word.split("=", 1)[0] in stops:
+                return ""
+            if word in values:
+                next(words, "")
+        elif own:
+            own -= 1
+        elif _base(word) in _LAUNCHERS:
+            launcher = _base(word)
+            values, stops, own = _LAUNCHERS[launcher]
+        elif not _ASSIGN_RE.fullmatch(word):
+            return word
+    return ""
+
+
+def _inline_commands(argv: list) -> list:
+    """The commands in the text of a shell's -c option, each as words without redirections."""
+    at = next((n for n, w in enumerate(argv) if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", w)), 0)
+    if not at or _script_word(argv[1:]) >= 0:
+        return []
+    out: list = [[]]
+    words = iter(_split(" ".join(argv[at + 1:]), True))
+    for word in words:
+        if not _OPERATOR_RE.fullmatch(word):
+            out[-1].append(word)
+        elif "<" in word or ">" in word:
+            next(words, "")
+        else:
+            out.append([])
+    return out
+
+
+def _llama_args(argv: list) -> Optional[tuple]:
+    """(arguments, False) when a command, or a shell's -c text, starts a program named llama-server, else None."""
+    commands = _inline_commands(argv) if argv and _base(argv[0]) in _SHELLS else [argv]
+    return (argv[1:], False) if any(_base(_program(words)) == _LLAMA for words in commands) else None
+
+
+class _Server(NamedTuple):
+    """How a server is recognized: a word its scripts hold, and what finds its launch in a command line."""
+    word: str
+    find: Any
+
+
+_VLLM_SERVER = _Server("vllm", _find_args)
+_LLAMA_SERVER = _Server(_LLAMA, _llama_args)
+
+
 def _flag_words(argv: list) -> list:
     """The launch's server arguments with flag names in their full, dashed form."""
     found = _find_args(argv)
@@ -422,7 +485,7 @@ class _ScriptClock:
     """The time one detection run may spend on shell scripts, and the part one script gets."""
 
     def __init__(self):
-        self.left, self.end, self.unreadable = _SCRIPTS_SECONDS, 0.0, False
+        self.left, self.end, self.unreadable, self.ran_out = _SCRIPTS_SECONDS, 0.0, False, False
 
     @contextlib.contextmanager
     def script(self):
@@ -434,7 +497,9 @@ class _ScriptClock:
             self.left -= time.monotonic() - began
 
     def late(self) -> bool:
-        return time.monotonic() >= self.end
+        late = time.monotonic() >= self.end
+        self.ran_out = self.ran_out or late
+        return late
 
 
 class _GaveUp(Exception):
@@ -645,20 +710,21 @@ def _script_commands(text: str, args: Optional[list], env: _ScriptEnv, clock: _S
 
 
 def _unsure_launch(env: dict) -> _UnitLaunch:
-    """The launch of a script that mentions vLLM but could not be followed: its settings are unknown."""
+    """The launch of a script that mentions the server but could not be followed: its settings are unknown."""
     return _UnitLaunch(["vllm", "serve", "--port", _UNKNOWN], env, False, True)
 
 
-def _script_launch(text: str, args: Optional[list], env: dict, clock: _ScriptClock) -> Optional[_UnitLaunch]:
-    """The first vLLM start command of a shell script, with its variables resolved, or None."""
-    if "vllm" not in text.lower():
+def _script_launch(text: str, args: Optional[list], env: dict, clock: _ScriptClock,
+                   server: _Server = _VLLM_SERVER) -> Optional[_UnitLaunch]:
+    """The server's first start command in a shell script, with its variables resolved, or None."""
+    if server.word not in text.lower():
         return None
     if len(text) > _SCRIPT_BYTES or clock.late():
         return _unsure_launch(env)
     known, words, found = _ScriptEnv(env), [], None
     try:
         for words in _script_commands(text, args, known, clock):
-            found = _find_args(words)
+            found = server.find(words)
             if found:
                 break
     except _GaveUp:
@@ -691,8 +757,9 @@ def _show(unit: str, run) -> dict:
     return props
 
 
-def _follow_script(line: str, props: dict, env: dict, clock: _ScriptClock) -> Optional[_UnitLaunch]:
-    """The vLLM launch in the shell script an ExecStart line runs, or None; never raises."""
+def _follow_script(line: str, props: dict, env: dict, clock: _ScriptClock,
+                   server: _Server = _VLLM_SERVER) -> Optional[_UnitLaunch]:
+    """The server's launch in the shell script an ExecStart line runs, or None; never raises."""
     with clock.script():
         try:
             text, args = _script(line, props, env)
@@ -700,22 +767,23 @@ def _follow_script(line: str, props: dict, env: dict, clock: _ScriptClock) -> Op
             clock.unreadable = True
             return None
         try:
-            return _script_launch(text, args, env, clock)
+            return _script_launch(text, args, env, clock, server)
         except Exception:
             return _unsure_launch(env)
 
 
-def _unit_launch(props: dict, read=open, clock: Optional[_ScriptClock] = None) -> Optional[_UnitLaunch]:
-    """The unit's first start command that runs a vLLM server, itself or in its shell script, or None."""
+def _unit_launch(props: dict, read=open, clock: Optional[_ScriptClock] = None,
+                 server: _Server = _VLLM_SERVER) -> Optional[_UnitLaunch]:
+    """The unit's first start command that runs the server, itself or in its shell script, or None."""
     exec_start = props.get("ExecStart", "")
     if props.get("LoadState") != "loaded":
         return None
     env, clock, unsure = _unit_env(props, read), clock or _ScriptClock(), None
     for line in exec_start.splitlines():
         argv = _start_command(line, env)
-        if _find_args(argv):
+        if server.find(argv):
             return _UnitLaunch(argv, env, _helper_accepts(exec_start))
-        launch = _follow_script(line, props, env, clock)
+        launch = _follow_script(line, props, env, clock, server)
         if launch and not launch.unsure:
             return launch
         unsure = unsure or launch
@@ -1670,35 +1738,68 @@ def _hides_vllm(props: dict, clock: _ScriptClock) -> bool:
     return False
 
 
+def _is_vllm_process(proc_root: str, pid: str) -> bool:
+    return _server_args(_cmdline(proc_root, pid)) is not None
+
+
+def _is_llama_process(proc_root: str, pid: str) -> bool:
+    """True when the process's program file is llama-server, outside a container."""
+    try:
+        exe = os.readlink(os.path.join(proc_root, pid, "exe"))
+    except OSError:
+        return False
+    return _base(re.sub(r" \(deleted\)$", "", exe)) == _LLAMA \
+        and not _CONTAINER_RE.search(_read(os.path.join(proc_root, pid, "cgroup")))
+
+
+def _service_runs(unit: str, server: _Server, is_process, clock: _ScriptClock, proc_root: str, run) -> tuple:
+    """(answer, properties, launch) for a service. The answer is 'yes', 'no', 'missing' (no such service),
+    'unknown' (systemd gives no answer) or '' when neither its command nor its process shows the server."""
+    name = unit if unit.endswith(".service") else unit + ".service"
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service", name) or "@." in name or name in _AGENT_UNITS:
+        return "no", {}, None
+    props = _show(name, run)
+    if not props.get("LoadState"):
+        return "unknown", props, None
+    if props["LoadState"] != "loaded":
+        return "missing" if props["LoadState"] == "not-found" else "no", props, None
+    launch = _unit_launch(props, _open_safe, clock, server)
+    if launch and not launch.unsure:
+        return "yes", props, launch
+    m = re.search(r"^MainPID=(\d+)$", _systemctl(["show", "-p", "MainPID", "--", name], run), re.M)
+    if not m:
+        return "unknown", props, launch
+    user = props.get("User", "")
+    allowed = {0, _user_uid(user)}
+    for pid in os.listdir(proc_root) if m.group(1) != "0" else ():
+        status = _read(os.path.join(proc_root, pid, "status")) if pid.isdigit() else ""
+        ids = re.search(r"^Uid:((?:\s+\d+)+)", status, re.M)
+        if ids and {int(u) for u in ids.group(1).split()} <= allowed \
+                and _belongs(status, int(pid), m.group(1), user) and is_process(proc_root, pid):
+            return "yes", props, launch
+    return "", props, launch
+
+
 def runs_vllm(unit: str, *, proc_root: str = "/proc", run=subprocess.run) -> str:
     """'yes' when a loaded service's command, script, main process or its direct child is vLLM, else 'no'.
     'unknown' when systemd gives no answer or the command or script may hide vLLM."""
-    name = unit if unit.endswith(".service") else unit + ".service"
-    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service", name) or "@." in name or name in _AGENT_UNITS:
-        return "no"
+    clock = _ScriptClock()
     try:
-        props = _show(name, run)
-        if not props.get("LoadState"):
-            return "unknown"
-        if props["LoadState"] != "loaded":
-            return "no"
-        clock = _ScriptClock()
-        launch = _unit_launch(props, _open_safe, clock)
-        if launch and not launch.unsure:
-            return "yes"
-        m = re.search(r"^MainPID=(\d+)$", _systemctl(["show", "-p", "MainPID", "--", name], run), re.M)
-        if not m:
-            return "unknown"
-        user = props.get("User", "")
-        allowed = {0, _user_uid(user)}
-        for pid in os.listdir(proc_root) if m.group(1) != "0" else ():
-            status = _read(os.path.join(proc_root, pid, "status")) if pid.isdigit() else ""
-            ids = re.search(r"^Uid:((?:\s+\d+)+)", status, re.M)
-            if ids and {int(u) for u in ids.group(1).split()} <= allowed \
-                    and _belongs(status, int(pid), m.group(1), user) \
-                    and _server_args(_cmdline(proc_root, pid)) is not None:
-                return "yes"
+        said, props, launch = _service_runs(unit, _VLLM_SERVER, _is_vllm_process, clock, proc_root, run)
+        if said:
+            return "no" if said == "missing" else said
         return "unknown" if launch or clock.unreadable or _hides_vllm(props, clock) else "no"
+    except Exception:
+        return "unknown"
+
+
+def runs_llama(unit: str, *, proc_root: str = "/proc", run=subprocess.run) -> str:
+    """'yes' when a loaded service's command, script, main process or its direct child is llama-server, else 'no'.
+    'missing' when there is no such service, 'unknown' when the check could not run."""
+    clock = _ScriptClock()
+    try:
+        said = _service_runs(unit, _LLAMA_SERVER, _is_llama_process, clock, proc_root, run)[0]
+        return said or ("unknown" if clock.ran_out else "no")
     except Exception:
         return "unknown"
 
@@ -1729,8 +1830,10 @@ def _run(raw: list) -> Detection:
 
 def main(argv=None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
-    if raw and raw[0].split("=", 1)[0] == "--runs-vllm":
-        print(runs_vllm(flag_value(raw, "--runs-vllm")), flush=True)
+    asked = raw[0].split("=", 1)[0] if raw else ""
+    if asked in ("--runs-vllm", "--runs-llama"):
+        answer = runs_vllm if asked == "--runs-vllm" else runs_llama
+        print(answer(flag_value(raw, asked)), flush=True)
         return 0
     try:
         det = _run(raw)

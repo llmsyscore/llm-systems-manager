@@ -26,7 +26,6 @@ from __future__ import annotations
 import json
 import logging
 import threading
-import time
 from collections import OrderedDict
 from types import SimpleNamespace
 
@@ -37,6 +36,7 @@ import auth  # type: ignore[import-not-found]  # sibling
 import open_connections  # type: ignore[import-not-found]  # sibling
 import proxies  # type: ignore[import-not-found]  # sibling (thread_pumped helper)
 import stream_pool  # type: ignore[import-not-found]  # sibling
+from agent_close_queue import CloseQueue  # type: ignore[import-not-found]  # sibling
 from _best_effort import best_effort  # type: ignore[import-not-found]  # sibling
 
 log = logging.getLogger("llm-systems-manager.terminal")
@@ -66,10 +66,6 @@ _term_owner: "OrderedDict[str, str]" = OrderedDict()
 _term_owner_lock = threading.Lock()
 # sid -> its entry in open_connections, for shells opened by a signed-in user.
 _term_entry: "dict[str, open_connections.Entry | None]" = {}
-# agent_id -> {sid: when to give up} for shells waiting to be closed. Agents end an unwatched shell after 600 s.
-_to_close: "dict[str, dict[str, float]]" = {}
-_CLOSE_RETRY_S = 5.0
-_CLOSE_GIVE_UP_S = 660.0
 
 
 def _forget(sid: str) -> None:
@@ -97,45 +93,32 @@ def _close_shell(sid: str, agent_id: str) -> bool:
     return True
 
 
-def _close_queued(agent_id: str) -> None:
-    """Closes an agent's queued shells, retrying each until its deadline."""
-    while True:
-        with _term_owner_lock:
-            queued = dict(_to_close[agent_id])
-            if not queued:
-                del _to_close[agent_id]
-                return
-        failed = False
-        for sid, deadline in queued.items():
-            done = False
-            with best_effort(f"close terminal {sid}", log=log):
-                done = _close_shell(sid, agent_id)
-            if not done and time.monotonic() < deadline:
-                failed = True
-                continue
-            if not done:
-                log.warning("gave up closing terminal %s: its agent did not confirm it", sid)
-            with _term_owner_lock:
-                _to_close[agent_id].pop(sid, None)
-            with best_effort(f"forget terminal {sid}", log=log):
-                _forget(sid)
-        if failed:
-            time.sleep(_CLOSE_RETRY_S)
+def _close_shells(agent_id: str, sids: "list[str]") -> "list[str]":
+    """Ends shells on their agent; returns the ones to try again."""
+    again = []
+    for sid in sids:
+        done = False
+        with best_effort(f"close terminal {sid}", log=log):
+            done = _close_shell(sid, agent_id)
+        if not done:
+            again.append(sid)
+    return again
 
 
-def _queue_close(sid: str, agent_id: str) -> None:
-    """Closes a shell in the background, on one thread per agent."""
-    with _term_owner_lock:
-        running = agent_id in _to_close
-        _to_close.setdefault(agent_id, {})[sid] = time.monotonic() + _CLOSE_GIVE_UP_S
-    if not running:
-        threading.Thread(target=_close_queued, args=(agent_id,), name="terminal-close", daemon=True).start()
+def _shell_closed(sid: str, confirmed: bool) -> None:
+    if not confirmed:
+        log.warning("gave up closing terminal %s: its agent did not confirm it", sid)
+    _forget(sid)
+
+
+# Agents end an unwatched shell after 600 s.
+_closer = CloseQueue("terminals", _close_shells, _shell_closed, retry_s=5.0, give_up_s=660.0)
 
 
 def _track_shell(sid: str, agent: dict) -> None:
     """Lists a new shell so it ends with its user's access."""
     entry = open_connections.add(auth.sign_in(), f"terminal {sid}", admin_only=True,
-                                 close=lambda: _queue_close(sid, agent["agent_id"]))
+                                 close=lambda: _closer.add(agent["agent_id"], sid))
     evicted = []
     with _term_owner_lock:
         _term_owner[sid] = agent["agent_id"]

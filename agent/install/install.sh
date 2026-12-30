@@ -128,7 +128,7 @@ DO_UNINSTALL=false          # --uninstall mode
 INSTALL_PERF_UNITS=false    # drop example performance/powersave systemd units
 FORCE_OVERWRITE_PERF=false  # replace existing perf units outright (backs up first)
 VERBOSE=false               # print the perf-unit merge diff
-PERF_BASE_DIR=""            # previous shipped examples, snapshotted before --update fetches
+BUILD_SCRIPT=/usr/local/llama-server/build-llama-cpp.sh   # the build script the sudo rules can allow
 
 # Banner version — read from the agent source so it tracks
 # llm-systems-agent.py's VERSION instead of drifting out of date.
@@ -367,7 +367,12 @@ ADVANCED (rarely needed; safe to ignore in normal operation)
       Skip the upstream fetch in --update — redeploy from whatever is
       already in <INSTALL_DIR>/src/agent. Useful when iterating on
       local changes staged into src/agent by hand. The 99% case is
-      to leave this off.
+      to leave this off. The root helper, the sudo rules, the service
+      file and the perf units always come from the installer you run.
+
+  --own-source
+      With --update: deploy the agent code beside this installer instead
+      of fetching it. Used when the whole system is updated on this host.
 
   --from-self-update
       Internal flag used by the agent's /agent/self-update endpoint
@@ -413,6 +418,7 @@ NO_PULL=false         # --no-pull: skip the upstream tarball fetch in --update.
                        # and atomically replace <INSTALL_DIR>/src/agent before
                        # redeploying. Use --no-pull when iterating on local
                        # changes staged into src/agent by hand.
+OWN_SOURCE=false       # --own-source: deploy the agent code beside this installer (implies --no-pull)
 FROM_SELF_UPDATE=false # set when install.sh is invoked by the agent's
                        # /agent/self-update endpoint. Implies --update +
                        # --skip-service-refresh + --skip-service-restart.
@@ -474,6 +480,7 @@ while [[ $# -gt 0 ]]; do
     --uninstall)    DO_UNINSTALL=true; shift ;;
     --update)       DO_UPDATE=true; shift ;;
     --no-pull)      NO_PULL=true; shift ;;
+    --own-source)   OWN_SOURCE=true; NO_PULL=true; shift ;;
     --from-self-update) DO_UPDATE=true; FROM_SELF_UPDATE=true; SKIP_SERVICE_REFRESH=true; SKIP_SERVICE_RESTART=true; shift ;;
     --skip-service-refresh) SKIP_SERVICE_REFRESH=true; shift ;;
     --skip-service-restart) SKIP_SERVICE_RESTART=true; shift ;;
@@ -549,7 +556,8 @@ _section() { echo; echo "── $* ───────────────
 
 SRC_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TMPL_DIR="$SRC_DIR/install"
-# The folder of the installer that is running; it stays the same when --update moves TMPL_DIR.
+# The folder of the installer that is running. Every root step reads its templates and scripts from here;
+# --update moves only SRC_DIR, the code that is copied for the agent's user.
 INSTALLER_DIR="$TMPL_DIR"
 
 if $INSTALL_DIR_EXPLICIT; then
@@ -651,6 +659,19 @@ if $FROM_SELF_UPDATE; then
   SUDO=""
 fi
 
+# Root steps read the files beside this installer, so with root it runs from a source tree, not from the agent's folder.
+# _agent_dir is the agent's folder with links resolved, empty when this user can't enter it.
+_agent_dir="$(cd "$INSTALL_DIR" 2>/dev/null && pwd -P)" || _agent_dir=""
+if ! $DO_UNINSTALL && ! $FROM_SELF_UPDATE && [[ -n "$SUDO" || $EUID -eq 0 ]] && [[ -n "$_agent_dir" ]] \
+   && [[ "$(cd "$INSTALLER_DIR" && pwd -P)/" == "$_agent_dir/"* ]]; then
+  echo "ERROR: this installer is inside the agent's own folder ($INSTALL_DIR)." >&2
+  echo "  Nothing was changed and the agent keeps running. Run the current installer instead:" >&2
+  echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update" >&2
+  echo "  Without internet, run agent/install/install.sh --update --own-source from an unpacked release." >&2
+  echo "  If update.sh started this on the manager's computer, you can also run update.sh again." >&2
+  exit 1
+fi
+
 # Privilege preflight: every privileged step (useradd, /opt, systemd unit,
 # sudoers) needs root. $SUDO is non-empty only for a Linux non-root normal
 # install — verify that user can actually escalate, else fail fast with
@@ -684,6 +705,33 @@ _run_as() {
   fi
 }
 
+# _prepare_install_dir — root's part in the install dir: creates it and gives the agent's user what is not its own yet.
+# Works folder by folder without following links; a file that has a second name elsewhere is left as it is.
+_prepare_install_dir() {
+  [[ -d "$INSTALL_DIR" ]] || $SUDO mkdir -p "$INSTALL_DIR"
+  if [[ "$AGENT_OS" != "linux" ]]; then
+    # The same with the options BSD find and chown have.
+    if (( EUID == 0 )); then
+      env PATH=/usr/sbin:/usr/bin:/sbin:/bin find "$INSTALL_DIR" ! -user "$USER_ARG" \( -type d -o -links 1 \) \
+        -execdir chown -h "$USER_ARG:$USER_GROUP" {} \;
+      if [[ -n "$(env PATH=/usr/bin:/bin find "$INSTALL_DIR" ! -user "$USER_ARG" \( -type d -o -links 1 \) -print)" ]]; then
+        echo "ERROR: could not give $INSTALL_DIR to $USER_ARG." >&2
+        return 1
+      fi
+    fi
+    return 0
+  fi
+  $SUDO env PATH=/usr/sbin:/usr/bin:/sbin:/bin find "$INSTALL_DIR" ! -user "$USER_ARG" \( -type d -o -links 1 \) \
+    -execdir chown --no-dereference "$USER_ARG:$USER_GROUP" {} +
+}
+
+# _copy_in FROM TO NAME... — copies files or folders from FROM into a folder of the install dir:
+# read by this installer, written by the agent's user. NAME may be a tar --exclude option.
+_copy_in() {
+  local from="$1" to="$2"; shift 2
+  tar -C "$from" -cf - "$@" | _run_as "$USER_ARG" tar -C "$to" --no-same-owner -xmf -
+}
+
 # Run a command with pip's harmless "cache entry deserialization failed" warnings removed from stderr.
 # Exit status preserved; the filter ignores Ctrl-C.
 _pip_filter() {
@@ -695,9 +743,12 @@ _pip_filter() {
 #   single/double quotes. Doesn't try to parse nested structure — agent_config
 #   keeps MANAGER_URL + TOKEN at the top level so this is enough.
 # A quoted value is the quoted text; an unquoted one ends at a trailing " # comment".
+# A file this user can't read is read through sudo.
 _yaml_scalar() {
-  local file="$1" key="$2"
-  grep -E "^${key}:" "$file" 2>/dev/null \
+  local file="$1" key="$2" as=""
+  [[ -r "$file" || ! -f "$file" ]] || as="${SUDO:-}"
+  $as cat "$file" 2>/dev/null \
+    | grep -E "^${key}:" \
     | head -1 \
     | sed -E "s/^${key}:[[:space:]]*//; /^[\"']/!s/(^|[[:space:]]+)#.*\$//; s/^\"([^\"]*)\".*\$/\\1/; s/^'([^']*)'.*\$/\\1/; s/[[:space:]]*\$//"
 }
@@ -717,15 +768,54 @@ _resolved_llama_unit() {
   printf '%s' "$u"
 }
 
-# _saved_vllm KEY — a value from the live agent_config.yaml, read through sudo when needed.
+# _runs_llama UNIT — prints yes, no, missing or unknown: whether this service runs llama-server.
+# Asked as root, with the detector next to the running installer.
+_runs_llama() {
+  local _said=""
+  _said="$($SUDO timeout -k 5 30 python3 -I -B "$INSTALLER_DIR/detect_vllm.py" --runs-llama "$1" \
+           2>/dev/null </dev/null)" || _said=""
+  case "$_said" in yes|no|missing) printf '%s' "$_said" ;; *) printf unknown ;; esac
+}
+
+# _granted_llama_unit — prints the llama service the installed sudoers file allows, never the agent's own.
+_granted_llama_unit() {
+  local u
+  u="$($SUDO sed -n 's|^Cmnd_Alias LSA_LLAMA .*/systemctl start \([^, ]*\),.*|\1|p' /etc/sudoers.d/llm-systems-agent 2>/dev/null | head -1)" || u=""
+  [[ "$u" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*\.service$ && "$u" != llm-systems-agent.service ]] && printf '%s' "$u"
+  return 0
+}
+
+# _choose_llama_rights — sets LLAMA_RIGHTS_UNIT to the llama service the agent may control as root:
+# the configured one when it is confirmed to run llama-server, else llama_server.service.
+_choose_llama_rights() {
+  local name kept raw fix="bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update"
+  LLAMA_RIGHTS_UNIT=llama_server.service
+  name="$(_resolved_llama_unit)"
+  raw="${LLAMA_SYSTEMD_UNIT_OVERRIDE:-$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" LLAMA_SYSTEMD_UNIT || true)}"
+  if [[ -n "$raw" && "$raw" != "$name" ]]; then
+    _warn "'$(_printable "$raw")' is not a full service name such as llama-server.service; the agent can't start or stop it."
+  fi
+  if [[ "$name" == llama_server.service ]]; then return 0; fi
+  case "$(_runs_llama "$name")" in
+    yes) LLAMA_RIGHTS_UNIT="$name" ;;
+    missing)
+      _warn "service $name is not installed on this computer; the agent can't start or stop it."
+      echo "    After you add it, run the one-time root update: $fix" ;;
+    no)
+      _warn "service $name was not recognized as running llama-server; the agent can't start or stop it."
+      echo "    Use the llama-server program itself in the service's start command, then run: $fix" ;;
+    *)
+      kept="$(_granted_llama_unit)"
+      LLAMA_RIGHTS_UNIT="${kept:-llama_server.service}"
+      _warn "service $name could not be checked for llama-server; what the agent may start and stop stays as it was" ;;
+  esac
+}
+
+# _saved_vllm KEY — a value from the live agent_config.yaml, or nothing.
 _saved_vllm() {
   local cfg="$INSTALL_DIR/agent_config.yaml"
   [[ -f "$cfg" ]] || return 0
-  if [[ -r "$cfg" ]]; then
-    _yaml_scalar "$cfg" "$1" || true
-  else
-    _yaml_scalar <($SUDO cat "$cfg" 2>/dev/null) "$1" || true
-  fi
+  _yaml_scalar "$cfg" "$1" || true
 }
 
 # _vllm_saved_off — 0 iff the live config has VLLM_AUTODETECT off and no
@@ -996,8 +1086,40 @@ _install_svcconfig_helper() {
   return "$rc"
 }
 
+# _only_root_can_change FILE — 0 iff FILE is a regular file and it, every folder above it and every link
+# on the way belong to root, with no write access for a group or others.
+_only_root_can_change() {
+  local rest="/$1" cur="" part st owner mode links=0
+  while :; do
+    st="$($SUDO stat -c '%u %f' "${cur:-/}" 2>/dev/null)" || return 1
+    owner="${st% *}" mode="$((16#${st#* }))"
+    [[ "$owner" == 0 ]] || return 1
+    if (( (mode & 0170000) == 0120000 )); then
+      (( ++links <= 20 )) || return 1
+      part="$($SUDO readlink "$cur")" || return 1
+      rest="/$part$rest"
+      if [[ "$part" == /* ]]; then cur=""; else cur="${cur%/*}"; fi
+      continue
+    fi
+    (( (mode & 022) == 0 )) || return 1
+    while [[ "$rest" == /* ]]; do rest="${rest#/}"; done
+    [[ -n "$rest" ]] || break
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="/${rest#*/}"; else rest=""; fi
+    case "$part" in .) ;; ..) cur="${cur%/*}" ;; *) cur="$cur/$part" ;; esac
+  done
+  (( (mode & 0170000) == 0100000 ))
+}
+
+# _build_script_notice — one line when the installed rules allow the build script and the new ones will not.
+_build_script_notice() {
+  local s="$BUILD_SCRIPT" d="${BUILD_SCRIPT%/*}"
+  $SUDO test -e "$s" && $SUDO grep -qF "$s" /etc/sudoers.d/llm-systems-agent 2>/dev/null || return 0
+  _warn "the llama.cpp build script must belong to root, in a folder only root can change, to be run from the dashboard; to fix it run: sudo chown root:root $d $s && sudo chmod go-w $d $s, then the root update again"
+}
+
 # _render_sudoers LLAMA_UNIT VLLM_UNIT FILE — writes the sudo rules to FILE and validates them;
-# without a VLLM_UNIT they have no vLLM root grants at all.
+# without a VLLM_UNIT they have no vLLM root grants at all. The build script is allowed only while just root can change it.
 _render_sudoers() {
   local _vout
   _subst_tokens "$TMPL_DIR/llm-systems-agent.sudoers.tmpl" \
@@ -1006,6 +1128,9 @@ _render_sudoers() {
   if [[ -z "$2" ]]; then
     sed -i -e '/^Cmnd_Alias LSA_VLLM/,/llm-vllm-svcconfig-apply ""$/d' \
            -e 's/, LSA_VLLM$//' "$3" || return 1
+  fi
+  if ! _only_root_can_change "$BUILD_SCRIPT"; then
+    sed -i -e "\\|^ *$BUILD_SCRIPT \"\", |d" "$3" || return 1
   fi
   if ! _vout="$($SUDO visudo -c -f "$3" 2>&1)"; then
     echo "ERROR: visudo validation failed for $3 — NOT installing sudoers." >&2
@@ -1034,8 +1159,10 @@ _root_helpers_copy() {
 # Returns 1 with the old rules and helpers in place when a step fails; a failed vLLM helper only leaves out the vLLM rule.
 _apply_sudoers_and_wrapper() {
   local unit vunit="" tmp_sudoers sbin=/usr/local/sbin
-  unit="$(_resolved_llama_unit)"
+  _choose_llama_rights
+  unit="$LLAMA_RIGHTS_UNIT"
   if _choose_vllm_rights; then vunit="$VLLM_RIGHTS_UNIT"; fi
+  _only_root_can_change "$BUILD_SCRIPT" || _build_script_notice
   tmp_sudoers="$(mktemp)" || return 1
   if ! _render_sudoers "$unit" "$vunit" "$tmp_sudoers"; then rm -f "$tmp_sudoers"; return 1; fi
   if ! $SUDO install -d -m 0755 "$sbin" || ! _root_helpers_copy save \
@@ -1078,9 +1205,8 @@ _apply_sudoers_and_wrapper() {
 #   /tmp state file. Linux only; called from both --update and fresh install.
 _ensure_agent_state_dir() {
   [[ "$AGENT_OS" == "linux" ]] || return 0
-  $SUDO mkdir -p "$INSTALL_DIR/state"
-  $SUDO chown "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/state"
-  $SUDO chmod 0750 "$INSTALL_DIR/state"
+  _run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/state"
+  _run_as "$USER_ARG" chmod 0750 "$INSTALL_DIR/state"
   local legacy_state="/tmp/llama-server-last-state" _ans
   if [[ -f "$legacy_state" && ! -L "$legacy_state" && -t 0 ]]; then
     read -rp "  Remove legacy state file $legacy_state (no longer used)? [y/N] " _ans
@@ -1104,9 +1230,9 @@ _merge_perf_units() {
     fi
     return 0
   fi
+  # The system's python; the one in the agent's venv is not used here.
   local py="${PYTHON3:-}"
-  [[ -n "$py" && -x "$py" ]] || py="$INSTALL_DIR/venv/bin/python3"
-  [[ -x "$py" ]] || py="$(command -v python3 || true)"
+  [[ -n "$py" && -x "$py" ]] || py="$(command -v python3 || true)"
   if [[ -z "$py" ]]; then
     echo "  ⚠ python3 not found — perf units left as they are" >&2
     return 0
@@ -1128,7 +1254,6 @@ _merge_perf_units() {
       header=true
     fi
     args=(--example "$src" --dest "$dest")
-    [[ -n "$PERF_BASE_DIR" && -f "$PERF_BASE_DIR/$unit" ]] && args+=(--base "$PERF_BASE_DIR/$unit")
     $FORCE_OVERWRITE_PERF && args+=(--force)
     $VERBOSE && args+=(--verbose)
     # Self-update runs unprivileged: report what a merge would change and
@@ -1274,7 +1399,6 @@ _verify_tarball_sig() {
 #   toplevel files. Owner = USER. Returns rc=0 on success.
 _fetch_agent_into() {
   local dest="$1" user="$2"
-  local group; group="$(id -gn "$user" 2>/dev/null || echo "$user")"
   local cfg="$INSTALL_DIR/agent_config.yaml"
 
   if [[ ! -f "$cfg" ]]; then
@@ -1291,12 +1415,12 @@ _fetch_agent_into() {
   # <INSTALL_DIR>/data/token (matches the agent's own resolution logic).
   tok_file="$(_yaml_scalar "$cfg" TOKEN_FILE)"
   [[ -z "$tok_file" ]] && tok_file="$INSTALL_DIR/data/token"
-  if [[ ! -r "$tok_file" ]]; then
+  if ! _run_as "$user" test -r "$tok_file"; then
     echo "  ⚠ token file not readable: $tok_file" >&2
     echo "    (agent not yet approved by the manager? check Admin tab)" >&2
     return 1
   fi
-  tok="$(tr -d '[:space:]' < "$tok_file")"
+  tok="$(_run_as "$user" cat "$tok_file" | tr -d '[:space:]')"
   if [[ -z "$tok" ]]; then
     echo "  ⚠ token file is empty: $tok_file" >&2
     return 1
@@ -1368,15 +1492,18 @@ _fetch_agent_into() {
     return 1
   fi
 
-  $SUDO mkdir -p "$dest"
-  $SUDO rm -rf "$dest/agent.new"
-  $SUDO mv "$tmpdir/extract/agent" "$dest/agent.new"
-  $SUDO rm -rf "$dest/agent"
-  $SUDO mv "$dest/agent.new" "$dest/agent"
+  _run_as "$user" rm -rf "$dest/agent.new"
+  _run_as "$user" mkdir -p "$dest/agent.new"
+  if ! _copy_in "$tmpdir/extract/agent" "$dest/agent.new" .; then
+    echo "  ⚠ could not copy the new code to $dest" >&2
+    rm -rf "$tmpdir"
+    return 1
+  fi
+  _run_as "$user" rm -rf "$dest/agent"
+  _run_as "$user" mv "$dest/agent.new" "$dest/agent"
   # Scrub anything in $dest that isn't agent/ — clears .git from prior
   # git-based installs, plus any toplevel README/LICENSE leftovers.
-  $SUDO find "$dest" -mindepth 1 -maxdepth 1 ! -name agent -exec rm -rf {} +
-  $SUDO chown -R "$user:$group" "$dest"
+  (cd / && _run_as "$user" find "$dest" -mindepth 1 -maxdepth 1 ! -name agent -exec rm -rf {} +)
 
   rm -rf "$tmpdir"
 }
@@ -1449,7 +1576,7 @@ if $DO_UNINSTALL; then
       $SUDO systemctl daemon-reload 2>/dev/null || true
       echo "    ✓ removed /etc/systemd/system/llm-systems-agent.service"
     fi
-    if [[ -f /etc/sudoers.d/llm-systems-agent ]]; then
+    if $SUDO test -f /etc/sudoers.d/llm-systems-agent; then
       $SUDO rm -f /etc/sudoers.d/llm-systems-agent
       echo "    ✓ removed /etc/sudoers.d/llm-systems-agent"
     fi
@@ -1538,13 +1665,13 @@ _pin_manager_ca() {
   }
   body="$(_probe_pki_ca)" || { echo "ERROR: could not read $MANAGER_URL/api/pki/ca" >&2; return 1; }
   tmp="$(mktemp)"
-  if ! printf '%s' "$body" | python3 -c 'import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get("ca_pem") or "")' > "$tmp" 2>/dev/null \
+  if ! printf '%s' "$body" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); sys.stdout.write(d.get("ca_pem") or "")' > "$tmp" 2>/dev/null \
      || [[ ! -s "$tmp" ]]; then
     echo "ERROR: manager returned no CA certificate from $MANAGER_URL/api/pki/ca" >&2
     rm -f "$tmp"
     return 1
   fi
-  https_url="$(printf '%s' "$body" | python3 -c 'import json,sys; print((json.load(sys.stdin).get("https_url") or "").rstrip("/"))')"
+  https_url="$(printf '%s' "$body" | python3 -I -c 'import json,sys; print((json.load(sys.stdin).get("https_url") or "").rstrip("/"))')"
   got="$(openssl x509 -noout -fingerprint -sha256 -in "$tmp" 2>/dev/null | sed -E 's/.*=//' | tr -d ':' | tr '[:upper:]' '[:lower:]')"
   if [[ "$got" != "$want" ]]; then
     echo "ERROR: manager CA fingerprint does not match the pin" >&2
@@ -1569,27 +1696,25 @@ _pin_manager_ca() {
 _install_pinned_ca() {
   local dest="$INSTALL_DIR/data/tls-ca.pem"
   [[ -n "${USER_GROUP:-}" && -n "$CA_PINNED_FILE" && "$CA_PINNED_FILE" != "$dest" ]] || return 0
-  $SUDO mkdir -p "$INSTALL_DIR/data"
+  _run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/data"
   _place_file "$dest" 0644 < "$CA_PINNED_FILE"
   rm -f "$CA_PINNED_FILE"
   CA_PINNED_FILE="$dest"
 }
 
-# Writes stdin to DEST (MODE, agent-owned) via a root-owned temp dir beside the
-# install dir and a rename, so a planted symlink at DEST is replaced, never followed.
+# Writes stdin to DEST (MODE) as the agent's user: a private temp file beside DEST, then a
+# rename, so a link at DEST is replaced, never followed.
 _place_file() {
-  local dest="$1" mode="$2" tdir
-  tdir="$($SUDO mktemp -d "$(dirname "$INSTALL_DIR")/.llmsys-place.XXXXXX")"
-  ( umask 077; $SUDO tee "$tdir/file" >/dev/null )
-  $SUDO chown "$USER_ARG:$USER_GROUP" "$tdir/file"
-  $SUDO chmod "$mode" "$tdir/file"
-  $SUDO mv -f "$tdir/file" "$dest"
-  $SUDO rmdir "$tdir"
+  _run_as "$USER_ARG" sh -c 'umask 077
+    tmp="$(mktemp "$1.XXXXXX")" || exit 1
+    if cat > "$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"; then exit 0; fi
+    rm -f "$tmp"
+    exit 1' sh "$1" "$2"
 }
 
 # Replaces only the MANAGER_URL: line of an agent_config.yaml, atomically, keeping mode and owner.
 _set_manager_url_in_config() {
-  $SUDO python3 - "$1" "$2" <<'PYEOF'
+  _run_as "$USER_ARG" python3 -I - "$1" "$2" <<'PYEOF'
 import json, os, re, sys, tempfile
 path, url = sys.argv[1], sys.argv[2]
 with open(path, "rb") as f:
@@ -1626,9 +1751,28 @@ _write_enrollment_secret() {
     [[ "$DO_UPDATE" == true && -f "$dest" ]] && echo "  ⓘ enrollment secret kept from the previous install"
     return 0
   fi
-  $SUDO mkdir -p "$INSTALL_DIR/data"
+  _run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/data"
   printf '%s' "$ENROLLMENT_SECRET" | _place_file "$dest" 0600
   echo "  ✓ enrollment secret stored"
+}
+
+# _stop_if_installer_is_older TREE DONE — ends the update when this installer's root helper is too old for the
+# agent code in TREE; DONE says what this run has changed so far.
+_stop_if_installer_is_older() {
+  local own min
+  if $FROM_SELF_UPDATE || [[ "$AGENT_OS" != "linux" ]] || ! $SUDO test -f /etc/sudoers.d/llm-systems-agent; then return 0; fi
+  own="$(_svcconfig_wrapper_version "$TMPL_DIR/llm-svcconfig-apply.sh.tmpl")"
+  min="$(_svcconfig_wrapper_min_version <(_run_as "$USER_ARG" cat "$1/install/llm-svcconfig-apply.sh.tmpl" 2>/dev/null))"
+  if (( own >= min )); then return 0; fi
+  echo "ERROR: this installer is older than the agent code it would install" >&2
+  echo "  (its root helper is v$own, the new code needs v$min)." >&2
+  echo "  $2" >&2
+  echo "  The agent keeps running. Run the current installer:" >&2
+  echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update" >&2
+  echo "  If your manager runs newer code than the latest release, add --source git:" >&2
+  echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 --source git -- --update" >&2
+  echo "  Without internet, run agent/install/install.sh --update --own-source from an unpacked release." >&2
+  exit 1
 }
 
 if $DO_UPDATE; then
@@ -1662,16 +1806,6 @@ if $DO_UPDATE; then
   # src/agent atomically and scrubs everything else under src/.
   REPO_DIR_FOR_UPDATE="$INSTALL_DIR/src"
 
-  # Keep the previously shipped perf examples so the unit merge can tell
-  # operator edits from upstream changes (3-way when available).
-  for _unit in performance.service powersave.service; do
-    if [[ -f "$REPO_DIR_FOR_UPDATE/agent/install/examples/$_unit" ]]; then
-      [[ -n "$PERF_BASE_DIR" ]] || PERF_BASE_DIR="$(mktemp -d -t lsa-perf-base.XXXXXX)"
-      cp "$REPO_DIR_FOR_UPDATE/agent/install/examples/$_unit" "$PERF_BASE_DIR/$_unit"
-    fi
-  done
-  unset _unit
-
   # Detect run-as user from the existing systemd unit (Linux) or fall back
   # to the dir owner. macOS keeps the plist under the user's LaunchAgents
   # so the launching user is implicit. (Resolved BEFORE the /src/
@@ -1693,6 +1827,10 @@ if $DO_UPDATE; then
     echo "ERROR: could not resolve primary group for user '$USER_ARG'" >&2
     exit 1
   fi
+  if $NO_PULL && ! $OWN_SOURCE; then
+    _stop_if_installer_is_older "$REPO_DIR_FOR_UPDATE/agent" "Nothing was changed."
+  fi
+  $FROM_SELF_UPDATE || _prepare_install_dir
   _ensure_agent_state_dir
   if [[ -n "$CA_FINGERPRINT" ]]; then
     _install_pinned_ca
@@ -1722,6 +1860,11 @@ if $DO_UPDATE; then
   # atomically and scrubs everything else under $REPO_DIR_FOR_UPDATE,
   # so a stale .git/ or toplevel manager files from a prior install
   # get cleaned up here.
+  if $OWN_SOURCE && [[ ! "$SRC_DIR" -ef "$REPO_DIR_FOR_UPDATE/agent" ]]; then
+    _run_as "$USER_ARG" rm -rf "$REPO_DIR_FOR_UPDATE/agent"
+    _run_as "$USER_ARG" mkdir -p "$REPO_DIR_FOR_UPDATE/agent"
+    _copy_in "$SRC_DIR" "$REPO_DIR_FOR_UPDATE/agent" --exclude=./venv --exclude=./data --exclude=./agent_config.yaml .
+  fi
   if ! $NO_PULL; then
     echo
     echo "── Fetching latest agent/ from upstream ────────────────────────────────"
@@ -1741,21 +1884,28 @@ if $DO_UPDATE; then
   else
     echo "ⓘ --no-pull set; deploying from $REPO_DIR_FOR_UPDATE/agent without fetching"
   fi
-  # Re-point SRC_DIR + TMPL_DIR at the (possibly newly-fetched) tree so
-  # the rest of --update uses what's in src/, not the operator's CWD.
+  # SRC_DIR is now the staged tree in src/: the agent's user copies its own code from it.
+  # TMPL_DIR stays with the running installer, which is what the root steps read.
   SRC_DIR="$REPO_DIR_FOR_UPDATE/agent"
-  TMPL_DIR="$SRC_DIR/install"
+
+  # The downloaded code can be checked only now, after the steps above.
+  _done_so_far="The installed code, the service and the sudo rules were not changed. The new code is in $SRC_DIR, and the files in $INSTALL_DIR belong to $USER_ARG."
+  if [[ -n "$CA_FINGERPRINT" ]]; then
+    _done_so_far+=" The manager's certificate was saved"
+    if [[ "$MANAGER_URL" == https://* ]]; then _done_so_far+=", and agent_config.yaml points at $MANAGER_URL"; fi
+    _done_so_far+="."
+  fi
+  _stop_if_installer_is_older "$SRC_DIR" "$_done_so_far"
 
   # Self-update runs unprivileged and cannot install/refresh the root-owned
   # svcconfig helper or rewrite sudoers. On a llama host whose helper is missing,
   # older than the staged template, or baked for a different unit, refuse to
   # deploy new code until a one-time root install/update migrates the host.
-  # (Aborting here is BEFORE the src/ wipe below, so the staged source stays put
-  # for the operator to run the command we print.)
+  # (Aborting here is BEFORE anything is copied.)
   _lu_guard="$(_resolved_llama_unit)"
   # Skip the guard only when llama is positively disabled — a leftover unit file
   # on a non-llama host must not block self-update. Fire on true/unknown.
-  _llama_on="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" LLAMA_ENABLED | tr '[:upper:]' '[:lower:]')"
+  _llama_on="$(_yaml_scalar "$INSTALL_DIR/agent_config.yaml" LLAMA_ENABLED | tr '[:upper:]' '[:lower:]' || true)"
   _lu_unit_file="/etc/systemd/system/$_lu_guard"
   _wrap_bin=/usr/local/sbin/llm-svcconfig-apply
   _want_wrap_ver="$(_svcconfig_wrapper_version "$TMPL_DIR/llm-svcconfig-apply.sh.tmpl")"
@@ -1795,14 +1945,19 @@ if $DO_UPDATE; then
         echo "  refresh without root (installed v$_have_wrap_ver, need v$_want_wrap_ver)." >&2
       fi
       echo "  Refusing to deploy new code that would run against a stale/absent helper." >&2
-      echo "  The agent was NOT changed and keeps running. Run as root to migrate:" >&2
-      echo "      sudo bash \"$SRC_DIR/install/install.sh\" --update --no-pull" >&2
+      echo "  The agent was NOT changed and keeps running. Run this once on this computer:" >&2
+      echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update" >&2
       exit 1
     fi
   elif $FROM_SELF_UPDATE && $_wrap_behind && [[ "$AGENT_OS" == "linux" && "$_llama_on" != "false" ]]; then
     echo "ⓘ the root helper on this computer is v$_have_wrap_ver (newest v$_want_wrap_ver). Everything that"
-    echo "  worked before keeps working; the multi-model switch for a self-managed llama-server"
-    echo "  needs a one-time root update on this host:"
+    if (( _have_wrap_ver < 3 )); then
+      echo "  worked before keeps working; the multi-model switch for a self-managed llama-server"
+      echo "  needs a one-time root update on this host:"
+    else
+      echo "  worked before keeps working. A one-time root update on this host brings the newest"
+      echo "  helper and sudo rules:"
+    fi
     echo "      bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update"
   fi
 
@@ -1820,7 +1975,7 @@ if $DO_UPDATE; then
   # without ever leaving wrapper-dependent code on disk. Only touch hosts already
   # using the managed sudoers; self-update is handled by the guard above.
   if [[ "$AGENT_OS" == "linux" ]] && ! $FROM_SELF_UPDATE \
-       && [[ -f /etc/sudoers.d/llm-systems-agent ]]; then
+       && $SUDO test -f /etc/sudoers.d/llm-systems-agent; then
     echo
     echo "── Refreshing sudoers + svcconfig helper ───────────────────────────────"
     _apply_sudoers_and_wrapper || exit 1
@@ -1834,45 +1989,41 @@ if $DO_UPDATE; then
   # 1. Refresh agent code. Packages copied BEFORE top-level .py files so
   # a partial-cp failure leaves the OLD working agent.py in place.
   _section "Updating agent code"
-  # Rebuild the manifest against the re-pointed SRC_DIR/TMPL_DIR (it was unset
-  # after the initial preflight) and re-check the fetched tree. Referencing the
-  # unset array here was an unbound-variable abort on macOS bash 3.2 (#200).
-  _compute_required_install_files
+  # Lists the required files again, for the staged tree, and checks each one.
+  TMPL_DIR="$SRC_DIR/install" _compute_required_install_files
   for _f in "${_required_install_files[@]}"; do
     [[ -e "$_f" ]] || { echo "ERROR: post-fetch required file missing: $_f" >&2; exit 1; }
   done
+  # The agent's user copies its own code: src/ and the install dir both belong to it.
   for _pkg in collectors providers bench; do
     [[ -d "$SRC_DIR/$_pkg" ]] || { echo "ERROR: $SRC_DIR/$_pkg missing — refusing to wipe $INSTALL_DIR/$_pkg" >&2; exit 1; }
     # Stage into .new, then rename-swap over the live dir.
-    $SUDO rm -rf "$INSTALL_DIR/$_pkg.new"
-    $SUDO cp -r "$SRC_DIR/$_pkg" "$INSTALL_DIR/$_pkg.new"
-    $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/$_pkg.new"
-    $SUDO rm -rf "$INSTALL_DIR/$_pkg"
-    $SUDO mv "$INSTALL_DIR/$_pkg.new" "$INSTALL_DIR/$_pkg"
+    _run_as "$USER_ARG" rm -rf "$INSTALL_DIR/$_pkg.new"
+    _run_as "$USER_ARG" cp -r "$SRC_DIR/$_pkg" "$INSTALL_DIR/$_pkg.new"
+    _run_as "$USER_ARG" rm -rf "$INSTALL_DIR/$_pkg"
+    _run_as "$USER_ARG" mv "$INSTALL_DIR/$_pkg.new" "$INSTALL_DIR/$_pkg"
   done
   # detect_llama.py, detect_lms.py and detect_vllm.py are imported by the agent from <install>/install.
-  $SUDO mkdir -p "$INSTALL_DIR/install"
-  $SUDO cp "$TMPL_DIR/detect_llama.py" "$INSTALL_DIR/install/detect_llama.py"
-  $SUDO cp "$TMPL_DIR/detect_lms.py" "$INSTALL_DIR/install/detect_lms.py"
-  $SUDO cp "$TMPL_DIR/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"
-  $SUDO chmod 0755 "$INSTALL_DIR/install"
-  $SUDO chmod 0644 "$INSTALL_DIR/install/detect_llama.py"
-  $SUDO chmod 0644 "$INSTALL_DIR/install/detect_lms.py"
-  $SUDO chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"
-  $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/install"
+  _run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/install"
+  _run_as "$USER_ARG" cp "$SRC_DIR/install/detect_llama.py" "$INSTALL_DIR/install/detect_llama.py"
+  _run_as "$USER_ARG" cp "$SRC_DIR/install/detect_lms.py" "$INSTALL_DIR/install/detect_lms.py"
+  _run_as "$USER_ARG" cp "$SRC_DIR/install/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"
+  _run_as "$USER_ARG" chmod 0755 "$INSTALL_DIR/install"
+  _run_as "$USER_ARG" chmod 0644 "$INSTALL_DIR/install/detect_llama.py"
+  _run_as "$USER_ARG" chmod 0644 "$INSTALL_DIR/install/detect_lms.py"
+  _run_as "$USER_ARG" chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"
   # Same stage-then-rename swap for the top-level .py files.
   for _f in llm-systems-agent.py buffered_metric_client.py _utils.py \
             _best_effort.py _bench_replay.py agent_context.py \
             stream_pool.py frozen_self_update.py unified_config_reader.py \
             telemetry_report.py; do
-    $SUDO cp "$SRC_DIR/$_f" "$INSTALL_DIR/$_f.new"
-    $SUDO chown "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/$_f.new"
-    $SUDO mv "$INSTALL_DIR/$_f.new" "$INSTALL_DIR/$_f"
+    _run_as "$USER_ARG" cp -f "$SRC_DIR/$_f" "$INSTALL_DIR/$_f.new"
+    _run_as "$USER_ARG" mv -f "$INSTALL_DIR/$_f.new" "$INSTALL_DIR/$_f"
   done
   _ok "agent code refreshed"
 
-  # Prune install-dir files listed in install/removed-paths.manifest
-  # (upstream-deleted); a missing manifest (older tarball) is a no-op.
+  # Prune install-dir files listed in the running installer's removed-paths.manifest
+  # (upstream-deleted); a missing manifest is a no-op.
   _rm_manifest="$TMPL_DIR/removed-paths.manifest"
   if [[ -f "$_rm_manifest" ]]; then
     _rm_pruned=0
@@ -1892,11 +2043,11 @@ if $DO_UPDATE; then
       _rm_target="$INSTALL_DIR/$_rm_rel"
       if [[ -f "$_rm_target" ]]; then
         # Timestamped .bak first; a failed backup leaves the file in place.
-        if ! $SUDO cp -a "$_rm_target" "$_rm_target.bak.$(date +%Y%m%d-%H%M%S)"; then
+        if ! _run_as "$USER_ARG" cp -a "$_rm_target" "$_rm_target.bak.$(date +%Y%m%d-%H%M%S)"; then
           _warn "backup of $_rm_rel failed — leaving it in place"
           continue
         fi
-        $SUDO rm -f "$_rm_target"
+        _run_as "$USER_ARG" rm -f "$_rm_target"
         _ok "pruned upstream-removed file: $_rm_rel (backup kept as .bak)"
         _rm_pruned=$((_rm_pruned+1))
       fi
@@ -1904,8 +2055,8 @@ if $DO_UPDATE; then
       if [[ "$_rm_rel" == *.py ]]; then
         _rm_pycache="$(dirname "$_rm_target")/__pycache__"
         if [[ -d "$_rm_pycache" ]]; then
-          $SUDO find "$_rm_pycache" -maxdepth 1 \
-            -name "$(basename "$_rm_rel" .py).cpython-*.pyc" -delete 2>/dev/null || true
+          (cd / && _run_as "$USER_ARG" find "$_rm_pycache" -maxdepth 1 \
+            -name "$(basename "$_rm_rel" .py).cpython-*.pyc" -delete 2>/dev/null) || true
         fi
       fi
     done < "$_rm_manifest"
@@ -1917,25 +2068,16 @@ if $DO_UPDATE; then
   echo "── Refreshing venv ──────────────────────────────────────────────────────"
   if [[ ! -x "$INSTALL_DIR/venv/bin/pip" ]]; then
     echo "  venv missing or broken — rebuilding"
-    $SUDO rm -rf "$INSTALL_DIR/venv"
-    # Prefer the python that built the existing venv (its symlink targets
-    # are still in $INSTALL_DIR/venv/bin/python3 if even a stale venv
-    # exists); else fall back to PATH.
-    if [[ -z "${PYTHON3:-}" ]]; then
-      if [[ -L "$INSTALL_DIR/venv/bin/python3" ]]; then
-        PYTHON3="$(readlink "$INSTALL_DIR/venv/bin/python3" 2>/dev/null || command -v python3)"
-      else
-        PYTHON3="$(command -v python3)"
-      fi
-    fi
-    _run_as "$USER_ARG" "$PYTHON3" -m venv "$INSTALL_DIR/venv"
+    _run_as "$USER_ARG" rm -rf "$INSTALL_DIR/venv"
+    [[ -n "${PYTHON3:-}" ]] || PYTHON3="$(command -v python3)"
+    _run_as "$USER_ARG" "$PYTHON3" -I -m venv "$INSTALL_DIR/venv"
   fi
   _pip_filter _run_as "$USER_ARG" "$INSTALL_DIR/venv/bin/pip" install --quiet --no-cache-dir --upgrade pip
-  _pip_filter _run_as "$USER_ARG" "$INSTALL_DIR/venv/bin/pip" install --quiet --no-cache-dir -r "$TMPL_DIR/requirements.txt"
+  _pip_filter _run_as "$USER_ARG" "$INSTALL_DIR/venv/bin/pip" install --quiet --no-cache-dir -r "$SRC_DIR/install/requirements.txt"
   echo "  ✓ requirements installed"
 
   _monitor_alarm_on="$(_effective_flag "$MONITOR_ALARM_FLAG_EXPLICIT" "$ENABLE_MONITOR_ALARM" MONITOR_ALARM_ENGINE_ENABLED)"
-  _pip_install_if_enabled "$_monitor_alarm_on" "$TMPL_DIR/requirements-monitor.txt" "monitor extras (influxdb-client) installed"
+  _pip_install_if_enabled "$_monitor_alarm_on" "$SRC_DIR/install/requirements-monitor.txt" "monitor extras (influxdb-client) installed"
 
   _hf_llama_on="$(_effective_flag "$LLAMA_FLAG_EXPLICIT" "$ENABLE_LLAMA" LLAMA_ENABLED)"
   if [[ "$_hf_llama_on" == "true" ]]; then
@@ -1956,13 +2098,8 @@ if $DO_UPDATE; then
   _write_enrollment_secret
   echo
   echo "── Reconciling live config with agent_config.yaml.example ──────────────"
-  # $SUDO so the reconcile can rewrite the 0600 agent_config.yaml when
-  # the agent installer is invoked by a non-root caller (e.g. global
-  # update.sh as a regular user that uses sudo per-op). As root,
-  # $SUDO is empty and python3 runs directly. The USER_ARG/USER_GROUP
-  # tail args let the Python re-chown a newly created .bak (running as
-  # root means shutil.copy2 leaves it root-owned).
-  $SUDO python3 -u - "$INSTALL_DIR/agent_config.yaml" "$SRC_DIR/agent_config.yaml.example" "$USER_ARG" "$USER_GROUP" <<'PYEOF'
+  # Runs as the agent's user, who owns the config, its backups and the staged example.
+  _run_as "$USER_ARG" python3 -I -u - "$INSTALL_DIR/agent_config.yaml" "$SRC_DIR/agent_config.yaml.example" "$USER_ARG" "$USER_GROUP" <<'PYEOF'
 import sys, re
 
 live_path, example_path, user_arg, group_arg = sys.argv[1:5]
@@ -2320,7 +2457,7 @@ PYEOF
   # from the manager; nothing on the agent host needs to persist between
   # updates. --no-pull workflows must re-stage src/agent before each run.
   if [[ -d "$REPO_DIR_FOR_UPDATE" ]]; then
-    $SUDO find "$REPO_DIR_FOR_UPDATE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+    (cd / && _run_as "$USER_ARG" find "$REPO_DIR_FOR_UPDATE" -mindepth 1 -maxdepth 1 -exec rm -rf {} +)
     echo "  ✓ $REPO_DIR_FOR_UPDATE wiped (re-fetched on next --update)"
   fi
 
@@ -2359,7 +2496,7 @@ _probe_http_code() {
     code="$(curl -s -m 5 ${CA_PINNED_FILE:+--cacert "$CA_PINNED_FILE"} -o /dev/null -w "%{http_code}" "$url" 2>/dev/null)" || code="${code:-000}"
     echo "${code:-000}"
   elif command -v python3 >/dev/null 2>&1; then
-    code="$(python3 - "$url" 2>/dev/null <<'PYEOF'
+    code="$(python3 -I - "$url" 2>/dev/null <<'PYEOF'
 import sys, urllib.request, urllib.error
 try:
     r = urllib.request.urlopen(sys.argv[1], timeout=5)
@@ -2650,7 +2787,7 @@ else
     # failed check degrades to "skip" instead of killing install under set -e.
     _agents_tmp="$(mktemp)"
     printf '%s' "$_AGENTS_JSON" > "$_agents_tmp"
-    _COLLISION="$(_LLMSYS_COLL_NAME="$_HOSTNAME_TO_REGISTER" _LLMSYS_COLL_FILE="$_agents_tmp" python3 <<'PYEOF'
+    _COLLISION="$(_LLMSYS_COLL_NAME="$_HOSTNAME_TO_REGISTER" _LLMSYS_COLL_FILE="$_agents_tmp" python3 -I - <<'PYEOF'
 import json, os
 name = os.environ["_LLMSYS_COLL_NAME"]
 try:
@@ -2723,7 +2860,7 @@ _run_detect_llama_py() {
   local _out="" _limit=(timeout -k 5 30)
   command -v timeout >/dev/null 2>&1 || _limit=(python3 -I -c \
     'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)' 30)
-  _out="$("${_limit[@]}" python3 "$TMPL_DIR/detect_llama.py" --port "${1:-}" --sh 2>/dev/null)" || _out=""
+  _out="$("${_limit[@]}" python3 -I -B "$TMPL_DIR/detect_llama.py" --port "${1:-}" --sh 2>/dev/null)" || _out=""
   eval "$_out"
 }
 
@@ -2739,7 +2876,7 @@ _run_detect_lms_py() {
   local _out="" _limit=(timeout -k 5 30)
   command -v timeout >/dev/null 2>&1 || _limit=(python3 -I -c \
     'import subprocess, sys; sys.exit(subprocess.run(sys.argv[2:], timeout=float(sys.argv[1])).returncode)' 30)
-  _out="$("${_limit[@]}" python3 "$TMPL_DIR/detect_lms.py" --sh 2>/dev/null)" || _out=""
+  _out="$("${_limit[@]}" python3 -I -B "$TMPL_DIR/detect_lms.py" --sh 2>/dev/null)" || _out=""
   eval "$_out"
 }
 
@@ -3258,7 +3395,7 @@ _offer_vllm_install() {
   _section "Installing vLLM (pip) into $venv"
   $SUDO install -d -m 0755 "$venv"
   $SUDO chown "$USER_ARG:$USER_GROUP" "$venv"
-  _run_as "$USER_ARG" python3 -m venv "$venv" || { _warn "vllm venv creation failed"; return 1; }
+  _run_as "$USER_ARG" python3 -I -m venv "$venv" || { _warn "vllm venv creation failed"; return 1; }
   _run_as "$USER_ARG" "$venv/bin/pip" install --upgrade pip >/dev/null 2>&1 || true
   if ! _run_as "$USER_ARG" "$venv/bin/pip" install vllm; then
     _warn "pip install vllm failed — see output above"
@@ -4245,7 +4382,7 @@ PYTHON3=""
 _is_modern_python() {
   local cand="$1" v=""
   [[ -n "$cand" && -x "$cand" ]] || return 1
-  v="$("$cand" -c 'import sys
+  v="$("$cand" -I -c 'import sys
 if sys.version_info >= (3, 10):
     print(f"{sys.version_info.major}.{sys.version_info.minor}")
 ' 2>/dev/null)" || return 1
@@ -4286,7 +4423,7 @@ if [[ -z "$PYTHON3" ]]; then
   # Nothing modern enough was found. Decide what to install.
   PY_VER_DETECTED="?"
   if command -v python3 >/dev/null 2>&1; then
-    PY_VER_DETECTED="$(python3 -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "?")"
+    PY_VER_DETECTED="$(python3 -I -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || echo "?")"
   fi
   PREREQ_MISSING+=("python3 >= 3.10 (system python3 = $PY_VER_DETECTED)")
   APT_PKGS+=("python3" "python3-venv" "python3-pip")
@@ -4295,7 +4432,7 @@ if [[ -z "$PYTHON3" ]]; then
 else
   echo "  ✓ python3 $PY_FOUND_VER at: $PYTHON3"
   _probe_dir="$(mktemp -d -t lsa-venv-probe.XXXXXX)"
-  if ! "$PYTHON3" -m venv "$_probe_dir/v" >/dev/null 2>&1; then
+  if ! "$PYTHON3" -I -m venv "$_probe_dir/v" >/dev/null 2>&1; then
     PREREQ_MISSING+=("python3 venv (build a venv with bundled pip)")
     APT_PKGS+=("python3-venv" "python3-pip")
     DNF_PKGS+=("python3-pip")
@@ -4429,7 +4566,7 @@ else
           continue
         fi
         # Then must build a venv successfully.
-        if _last_probe_err="$("$_candidate" -m venv "$_probe_dir/v" 2>&1 >/dev/null)"; then
+        if _last_probe_err="$("$_candidate" -I -m venv "$_probe_dir/v" 2>&1 >/dev/null)"; then
           PYTHON3="$_candidate"
           rm -rf "$_probe_dir/v"
           break
@@ -4487,6 +4624,9 @@ if [[ -z "$USER_GROUP" ]]; then
   exit 1
 fi
 
+# 1. Create install dir
+_prepare_install_dir
+_run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/logs" "$INSTALL_DIR/state"
 _install_pinned_ca
 
 USER_HOME="$(eval echo "~$USER_ARG" 2>/dev/null || true)"
@@ -4503,9 +4643,6 @@ if [[ -z "$USER_HOME" ]]; then
   exit 1
 fi
 
-# 1. Create install dir
-$SUDO mkdir -p "$INSTALL_DIR/data" "$INSTALL_DIR/logs" "$INSTALL_DIR/state"
-$SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR"
 _write_enrollment_secret
 
 # Anonymous install and crash report consent: writes state/install-id and state/telemetry.json.
@@ -4645,7 +4782,7 @@ _agent_health_ok() {
     done
     return 1
   fi
-  "${PYTHON3:-python3}" - "$host" "$port" >/dev/null 2>&1 <<'PY'
+  "${PYTHON3:-python3}" -I - "$host" "$port" >/dev/null 2>&1 <<'PY'
 import ssl, sys, urllib.request
 host, port = sys.argv[1], sys.argv[2]
 ctx = ssl._create_unverified_context()
@@ -4739,41 +4876,19 @@ fi
 _section "Deploying agent code"
 for _pkg in collectors providers bench; do
   [[ -d "$SRC_DIR/$_pkg" ]] || { echo "ERROR: $SRC_DIR/$_pkg missing — refusing to wipe $INSTALL_DIR/$_pkg" >&2; exit 1; }
-  $SUDO rm -rf "$INSTALL_DIR/$_pkg"
-  $SUDO cp -r "$SRC_DIR/$_pkg" "$INSTALL_DIR/$_pkg"
-  $SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/$_pkg"
+  _run_as "$USER_ARG" rm -rf "$INSTALL_DIR/$_pkg"
+  _copy_in "$SRC_DIR" "$INSTALL_DIR" "$_pkg"
 done
 # detect_llama.py, detect_lms.py and detect_vllm.py are imported by the agent from <install>/install.
-$SUDO mkdir -p "$INSTALL_DIR/install"
-$SUDO cp "$TMPL_DIR/detect_llama.py" "$INSTALL_DIR/install/detect_llama.py"
-$SUDO cp "$TMPL_DIR/detect_lms.py" "$INSTALL_DIR/install/detect_lms.py"
-$SUDO cp "$TMPL_DIR/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"
-$SUDO chmod 0755 "$INSTALL_DIR/install"
-$SUDO chmod 0644 "$INSTALL_DIR/install/detect_llama.py"
-$SUDO chmod 0644 "$INSTALL_DIR/install/detect_lms.py"
-$SUDO chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"
-$SUDO chown -R "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/install"
-$SUDO cp "$SRC_DIR/llm-systems-agent.py"      "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/buffered_metric_client.py" "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/_utils.py"                 "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/_best_effort.py"           "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/_bench_replay.py"          "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/agent_context.py"          "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/stream_pool.py"            "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/frozen_self_update.py"     "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/unified_config_reader.py"  "$INSTALL_DIR/"
-$SUDO cp "$SRC_DIR/telemetry_report.py"        "$INSTALL_DIR/"
-$SUDO chown "$USER_ARG:$USER_GROUP" \
-  "$INSTALL_DIR/llm-systems-agent.py" \
-  "$INSTALL_DIR/buffered_metric_client.py" \
-  "$INSTALL_DIR/_utils.py" \
-  "$INSTALL_DIR/_best_effort.py" \
-  "$INSTALL_DIR/_bench_replay.py" \
-  "$INSTALL_DIR/stream_pool.py" \
-  "$INSTALL_DIR/frozen_self_update.py" \
-  "$INSTALL_DIR/agent_context.py" \
-  "$INSTALL_DIR/unified_config_reader.py" \
-  "$INSTALL_DIR/telemetry_report.py"
+_run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/install"
+_copy_in "$TMPL_DIR" "$INSTALL_DIR/install" detect_llama.py detect_lms.py detect_vllm.py
+_run_as "$USER_ARG" chmod 0755 "$INSTALL_DIR/install"
+_run_as "$USER_ARG" chmod 0644 "$INSTALL_DIR/install/detect_llama.py"
+_run_as "$USER_ARG" chmod 0644 "$INSTALL_DIR/install/detect_lms.py"
+_run_as "$USER_ARG" chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"
+_copy_in "$SRC_DIR" "$INSTALL_DIR" llm-systems-agent.py buffered_metric_client.py _utils.py \
+  _best_effort.py _bench_replay.py agent_context.py stream_pool.py frozen_self_update.py \
+  unified_config_reader.py telemetry_report.py
 _ok "agent code installed to $INSTALL_DIR"
 
 # Optional CUDA-gated vLLM install — flips ENABLE_VLLM on success, so it must
@@ -4790,8 +4905,7 @@ fi
 _cfg_is_new=false
 _tele_stage=config
 if [[ ! -f "$INSTALL_DIR/agent_config.yaml" ]]; then
-  $SUDO cp "$SRC_DIR/agent_config.yaml.example" "$INSTALL_DIR/agent_config.yaml"
-  $SUDO chown "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/agent_config.yaml"
+  _place_file "$INSTALL_DIR/agent_config.yaml" 0644 < "$SRC_DIR/agent_config.yaml.example"
   _ok "agent_config.yaml rendered from example"
   # Substitute identity + provider toggles + any per-provider overrides
   # collected during the auto-detect prompts.
@@ -4801,7 +4915,7 @@ if [[ ! -f "$INSTALL_DIR/agent_config.yaml" ]]; then
   if $VLLM_FLAG_EXPLICIT && [[ "$ENABLE_VLLM" != "true" ]]; then _vllm_autodetect=false; fi
   # The hardware-collector results, the vLLM address and its autodetect switch
   # go to the python writer through the environment.
-  $SUDO env \
+  _run_as "$USER_ARG" env \
     COLLECT_GPU_DET="$COLLECT_GPU" \
     COLLECT_SENSORS_DET="$COLLECT_SENSORS" \
     COLLECT_LIQUIDCTL_DET="$COLLECT_LIQUIDCTL" \
@@ -4809,7 +4923,7 @@ if [[ ! -f "$INSTALL_DIR/agent_config.yaml" ]]; then
     COLLECT_ISCSI_DET="$COLLECT_ISCSI" \
     VLLM_API_URL_DET="$VLLM_API_URL_OVERRIDE" \
     VLLM_AUTODETECT_DET="$_vllm_autodetect" \
-    python3 - "$INSTALL_DIR/agent_config.yaml" \
+    "${PYTHON3:-python3}" -I - "$INSTALL_DIR/agent_config.yaml" \
     "$AGENT_OS" "${ROLE_WRITTEN:-$ROLE}" "$MANAGER_URL" "$ALARM_ENGINE_URL" \
     "$USER_ARG" "$INSTALL_DIR" "$HOSTNAME_OVERRIDE" "$DESCRIPTION_OVERRIDE" \
     "$ENABLE_PERF" "$ENABLE_LLAMA" "$ENABLE_LMS" "$ENABLE_OPENCLAW" "$ENABLE_IMGGEN" \
@@ -5154,12 +5268,11 @@ if ! $_cfg_is_new && $VLLM_FLAG_EXPLICIT && [[ "$ENABLE_VLLM" != "true" ]]; then
   _write_vllm_off || { echo "ERROR: could not turn vLLM off in agent_config.yaml" >&2; exit 1; }
 fi
 
-$SUDO mkdir -p "$INSTALL_DIR/src"
-$SUDO chown "$USER_ARG:$USER_GROUP" "$INSTALL_DIR/src"
+_run_as "$USER_ARG" mkdir -p "$INSTALL_DIR/src"
 
 : "${PYTHON3:=$(command -v python3)}"
 _tele_stage=venv
-_run_as "$USER_ARG" "$PYTHON3" -m venv "$INSTALL_DIR/venv"
+_run_as "$USER_ARG" "$PYTHON3" -I -m venv "$INSTALL_DIR/venv"
 _pip_filter _run_as "$USER_ARG" "$INSTALL_DIR/venv/bin/pip" install --quiet --no-cache-dir --upgrade pip
 _pip_filter _run_as "$USER_ARG" "$INSTALL_DIR/venv/bin/pip" install --quiet --no-cache-dir -r "$TMPL_DIR/requirements.txt"
 
@@ -5441,7 +5554,8 @@ if [[ "$AGENT_OS" == "linux" ]] \
   command -v lms >/dev/null 2>&1 && _lms_found="$(command -v lms)"
   [[ -z "$_lms_found" && -x "$HOME/.lmstudio/bin/lms" ]] && _lms_found="$HOME/.lmstudio/bin/lms"
   _vllm_found=""
-  python3 -c "import vllm" >/dev/null 2>&1 && _vllm_found="python3 -c 'import vllm'"
+  # The user's own packages count too; vLLM is looked up, not loaded.
+  python3 -I -c 'import importlib.util as u, site, sys; sys.path.append(site.getusersitepackages()); sys.exit(not u.find_spec("vllm"))' >/dev/null 2>&1 && _vllm_found="python3 -c 'import vllm'"
   _vllm_detected && _vllm_found="detected"
   _ollama_found="$(command -v ollama 2>/dev/null || true)"
 

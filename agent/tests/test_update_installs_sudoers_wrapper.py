@@ -22,14 +22,14 @@ def _extract_func(name: str) -> str:
 def test_update_block_calls_installer_for_root_only():
     text = INSTALL_SH.read_text()
     # The root --update path invokes the shared installer, gated off self-update.
-    assert "! $FROM_SELF_UPDATE \\\n       && [[ -f /etc/sudoers.d/llm-systems-agent ]]" in text
+    assert "! $FROM_SELF_UPDATE \\\n       && $SUDO test -f /etc/sudoers.d/llm-systems-agent; then" in text
     # Both the update block and the fresh-install block go through the function.
     assert text.count("_apply_sudoers_and_wrapper || exit 1") == 2
 
 
 def test_apply_installs_both_files_with_resolved_unit(tmp_path):
     fn = _extract_func("_apply_sudoers_and_wrapper")
-    rl = _extract_func("_resolved_llama_unit")
+    rl = _extract_func("_resolved_llama_unit") + "\n" + _extract_func("_choose_llama_rights")
     ys = _extract_func("_yaml_scalar")
     st = "\n".join(_extract_func(n) for n in ("_subst_tokens", "_install_root_file", "_install_svcconfig_helper",
                                               "_render_sudoers", "_root_helper_ours"))
@@ -57,7 +57,8 @@ def test_apply_installs_both_files_with_resolved_unit(tmp_path):
     (tmpl / "llm-svcconfig-apply.sh.tmpl").write_text("UNIT_PATH='__UNIT_PATH__'\n")
 
     script = (
-        "_ok(){ :; }\n_root_helpers_copy(){ :; }\n"
+        "_ok(){ :; }\n_root_helpers_copy(){ :; }\n_runs_llama(){ printf yes; }\n"
+        "BUILD_SCRIPT=/none/build.sh\n_only_root_can_change(){ return 1; }\n_build_script_notice(){ :; }\n"
         'SUDO=""\n'
         'USER_ARG="llmagent"\n'
         f'TMPL_DIR="{tmpl}"\n'

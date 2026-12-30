@@ -85,7 +85,8 @@ def test_root_is_never_proposed(tmp_path):
 def test_detect_llama_copied_to_install_dir_in_both_paths():
     text = INSTALL_SH.read_text()
     line = 'cp "$TMPL_DIR/detect_llama.py" "$INSTALL_DIR/install/detect_llama.py"'
-    assert text.count(line) == 2
+    assert '_copy_in "$TMPL_DIR" "$INSTALL_DIR/install" detect_llama.py detect_lms.py detect_vllm.py\n' in text
+    assert text.count('_run_as "$USER_ARG" ' + line.replace("$TMPL_DIR", "$SRC_DIR/install")) == 1
     assert text.count('chmod 0644 "$INSTALL_DIR/install/detect_llama.py"') == 2
     assert text.count('chmod 0755 "$INSTALL_DIR/install"') == 2
 

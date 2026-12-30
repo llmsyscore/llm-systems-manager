@@ -113,6 +113,10 @@ jobs:
       - name: Install pytest
         run: pip install pytest
 
+      # The root installer tests run in a user namespace.
+      - name: Allow user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       - name: Run agent tests
         working-directory: agent
         run: python -m pytest -v

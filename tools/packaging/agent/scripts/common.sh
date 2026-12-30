@@ -6,22 +6,28 @@ set -e
 # All paths derive from LLMSYS_TEST_ROOT (empty in production; tests set it).
 LLMSYS_TEST_ROOT="${LLMSYS_TEST_ROOT:-}"
 LLMSYS_AGENT_DIR="$LLMSYS_TEST_ROOT/opt/llm-systems-agent"
+# Root's own copies of the detectors, the templates and the example config, outside the agent's folder.
+LLMSYS_AGENT_SHARE="$LLMSYS_TEST_ROOT/usr/share/llm-systems-agent"
 LLMSYS_RUN_USER=llmsys
 LLMSYS_AGENT_UNIT=llm-systems-agent.service
 LLMSYS_AGENT_CFG="$LLMSYS_AGENT_DIR/agent_config.yaml"
 LLMSYS_AGENT_MARKER="$LLMSYS_AGENT_DIR/.llmsys-package-state"
-LLMSYS_AGENT_PREV_VER="$LLMSYS_AGENT_DIR/.llmsys-prev-version"
+LLMSYS_AGENT_PREV_VER="$LLMSYS_TEST_ROOT/run/llm-systems-agent.prev-version"
 LLMSYS_SUDOERS_FILE="$LLMSYS_TEST_ROOT/etc/sudoers.d/llm-systems-agent"
 LLMSYS_WRAPPER_FILE="$LLMSYS_TEST_ROOT/usr/local/sbin/llm-svcconfig-apply"
 LLMSYS_VLLM_WRAPPER_FILE="$LLMSYS_TEST_ROOT/usr/local/sbin/llm-vllm-svcconfig-apply"
 LLMSYS_UNIT_ETC="$LLMSYS_TEST_ROOT/etc/systemd/system"
 LLMSYS_DROPIN_FILE="$LLMSYS_UNIT_ETC/llm-systems-agent.service.d/user.conf"
 LLMSYS_PRIV_MARKER="Managed by llm-systems-agent installer"
+# The llama.cpp build script the sudo rules can allow.
+LLMSYS_BUILD_SCRIPT=/usr/local/llama-server/build-llama-cpp.sh
 # How this run's vLLM search ended: empty (not run yet), ok, none (no detector), failed or warned (failed and said so).
 LLMSYS_VLLM_SEARCH=""
 # The vLLM service in a config this run wrote itself, and the one the agent may start and stop.
 LLMSYS_VLLM_NEW_UNIT=""
 LLMSYS_VLLM_RIGHTS=""
+# The llama service the agent may start and stop.
+LLMSYS_LLAMA_RIGHTS=""
 
 # Script-installer (venv) state this package must not silently shadow (#416).
 # A bare tarball install (binary + config, no unit/venv) is adoptable instead.
@@ -59,12 +65,74 @@ llmsys_agent_guard_fresh_install() {
   fi
 }
 
+# Runs a command as user $1; returns 1 without running it when this computer has no tool for that.
+llmsys_agent_run_as() {
+  local u="$1"
+  shift
+  if [ "$(id -u)" != 0 ] || [ "$u" = root ]; then
+    "$@"
+  elif command -v runuser >/dev/null 2>&1; then
+    runuser -u "$u" -- "$@"
+  elif command -v setpriv >/dev/null 2>&1; then
+    setpriv --reuid "$u" --regid "$(id -g "$u")" --init-groups -- "$@"
+  else
+    echo "llm-systems-agent: neither runuser nor setpriv was found." >&2
+    return 1
+  fi
+}
+
+# Runs a command as the owner of the agent's folder; every change inside that folder goes through here.
+llmsys_agent_as_user() {
+  llmsys_agent_run_as "$(stat -c %U "$LLMSYS_AGENT_DIR" 2>/dev/null || echo root)" "$@"
+}
+
+# Writes stdin to $1 with mode $2 as the agent's user: a private temp file beside it, then a
+# rename, so a link at $1 is replaced, never followed.
+llmsys_agent_put() {
+  llmsys_agent_as_user sh -c 'umask 077
+    tmp="$(mktemp "$1.XXXXXX")" || exit 1
+    if cat > "$tmp" && chmod "$2" "$tmp" && mv -f "$tmp" "$1"; then exit 0; fi
+    rm -f "$tmp"
+    exit 1' sh "$1" "$2"
+}
+
+# Gives the agent's user what the package or an older version left to root in its folder; root keeps install/.
+# Works folder by folder without following links; a file that has a second name elsewhere is left as it is.
+llmsys_agent_hand_over() {
+  local dir="$LLMSYS_AGENT_DIR" grp PATH=/usr/sbin:/usr/bin:/sbin:/bin
+  grp="$(id -gn "$LLMSYS_RUN_USER")"
+  find "$dir" -path "$dir/install" -prune -o ! -user "$LLMSYS_RUN_USER" \( -type d -o -links 1 \) \
+    -execdir chown --no-dereference "$LLMSYS_RUN_USER:$grp" {} +
+  [ -d "$dir/install" ] || return 0
+  find "$dir/install" ! -user root \( -type d -o -links 1 \) -execdir chown --no-dereference root:root {} +
+}
+
+# Removes an install/ that is only a link (before unpacking), so the package's own folder takes its place.
+llmsys_agent_drop_install_link() {
+  [ ! -L "$LLMSYS_AGENT_DIR/install" ] || llmsys_agent_as_user rm -f "$LLMSYS_AGENT_DIR/install" || true
+}
+
+# Prints the agent binary's version, run as the agent's user (or nobody when there is none yet).
+llmsys_agent_binary_version() {
+  local bin="$LLMSYS_AGENT_DIR/llm-systems-agent" u="" name v
+  [ -x "$bin" ] || return 1
+  if [ "$(id -u)" = 0 ]; then
+    for name in "$(sed -n 's/^User=//p' "$LLMSYS_DROPIN_FILE" 2>/dev/null | head -1)" "$LLMSYS_RUN_USER" nobody; do
+      if [ -n "$name" ] && [ "$(id -u "$name" 2>/dev/null || echo 0)" != 0 ]; then u="$name"; break; fi
+    done
+    [ -n "$u" ] || return 1
+  fi
+  v="$(llmsys_agent_run_as "$u" timeout -k 5 30 "$bin" --version 2>/dev/null </dev/null | tail -1)"
+  [ -n "$v" ] || return 1
+  llmsys_agent_printable "$v"
+}
+
 # Stashes the current binary's version (preinst, before unpack) so
 # postinst can flag a replace-with-older.
 llmsys_agent_stash_prev_version() {
   rm -f "$LLMSYS_AGENT_PREV_VER"
   [ -x "$LLMSYS_AGENT_DIR/llm-systems-agent" ] || return 0
-  "$LLMSYS_AGENT_DIR/llm-systems-agent" --version 2>/dev/null | tail -1 \
+  llmsys_agent_binary_version \
     > "$LLMSYS_AGENT_PREV_VER" 2>/dev/null || rm -f "$LLMSYS_AGENT_PREV_VER"
 }
 
@@ -74,8 +142,7 @@ llmsys_agent_write_marker() {
   [ -f "$LLMSYS_AGENT_MARKER" ] && return 0
   local adopted=0
   [ "$1" = "adopted" ] && adopted=1
-  printf 'format=1\nadopted=%s\n' "$adopted" > "$LLMSYS_AGENT_MARKER"
-  chmod 0644 "$LLMSYS_AGENT_MARKER"
+  printf 'format=1\nadopted=%s\n' "$adopted" | llmsys_agent_put "$LLMSYS_AGENT_MARKER" 0644
 }
 
 llmsys_systemd_ready() {
@@ -165,7 +232,8 @@ llmsys_agent_yaml_safe() {
 # Generates agent_config.yaml from the packaged example, setting the
 # identity keys + manager/AE URLs (LLMSYS_CFG_* carry debconf answers).
 llmsys_agent_write_config() {
-  [ -f "$LLMSYS_AGENT_CFG" ] && return 0
+  [ -s "$LLMSYS_AGENT_CFG" ] && return 0
+  local example="$LLMSYS_AGENT_SHARE/agent_config.yaml.example" text
   local mgr="${LLMSYS_CFG_MANAGER_URL:-}" ae="${LLMSYS_CFG_ALARM_ENGINE_URL:-}" host line
   if [ -n "$mgr" ]; then
     if mgr="$(llmsys_agent_normalize_url "$mgr" 5000)"; then
@@ -197,7 +265,7 @@ llmsys_agent_write_config() {
   local v_url v_unit
   v_url="$(llmsys_agent_yaml_safe VLLM_API_URL "${LLMSYS_CFG_VLLM_API_URL:-}")"
   v_unit="$(llmsys_agent_yaml_safe VLLM_SYSTEMD_UNIT "${LLMSYS_CFG_VLLM_SYSTEMD_UNIT:-}")"
-  while IFS= read -r line; do
+  text="$(while IFS= read -r line; do
     case "$line" in
       "LLAMA_ENABLED:"*)
         if [ "${LLMSYS_CFG_LLAMA_ENABLED:-}" = true ]; then printf 'LLAMA_ENABLED: true\n'; else printf '%s\n' "$line"; fi ;;
@@ -225,19 +293,22 @@ llmsys_agent_write_config() {
       "ALARM_ENGINE_URL:"*)  printf 'ALARM_ENGINE_URL: "%s"\n' "$ae" ;;
       *)                     printf '%s\n' "$line" ;;
     esac
-  done < "$LLMSYS_AGENT_DIR/agent_config.yaml.example" > "$LLMSYS_AGENT_CFG"
-  chown "$LLMSYS_RUN_USER:$(id -gn "$LLMSYS_RUN_USER")" "$LLMSYS_AGENT_CFG"
-  chmod 0640 "$LLMSYS_AGENT_CFG"
+  done < "$example")" || text=""
+  if [ -z "$text" ]; then
+    echo "llm-systems-agent: ERROR — $example could not be read, so no agent_config.yaml was written. Install the package again." >&2
+    return 1
+  fi
+  printf '%s\n' "$text" | llmsys_agent_put "$LLMSYS_AGENT_CFG" 0640
   LLMSYS_VLLM_NEW_UNIT="$(llmsys_agent_cfg_value VLLM_SYSTEMD_UNIT)"
 }
 
 # Runs the packaged llama-server detector and fills any LLMSYS_CFG_LLAMA_*
 # value that is still empty; sets LLAMA_ENABLED and the server's user.
 llmsys_agent_detect_llama() {
-  local py="$LLMSYS_AGENT_DIR/install/detect_llama.py" out host
+  local py="$LLMSYS_AGENT_SHARE/detect_llama.py" out host
   LLMSYS_RUN_USER_DEFAULT=""
   if [ -f "$py" ] && command -v python3 >/dev/null 2>&1 \
-     && out="$(timeout -k 5 30 python3 -I "$py" --sh 2>/dev/null)"; then
+     && out="$(timeout -k 5 30 python3 -I -B "$py" --sh 2>/dev/null)"; then
     eval "$out"
     if [ "${LLAMA_DETECTED_FOUND:-}" = true ]; then
       host="${LLAMA_DETECTED_HOST:-127.0.0.1}"
@@ -262,9 +333,9 @@ llmsys_agent_detect_llama() {
 # Runs the packaged LM Studio detector and fills any empty LLMSYS_CFG_LMS_*
 # value; sets LMS_ENABLED, and the server's user when llama set none or root.
 llmsys_agent_detect_lms() {
-  local py="$LLMSYS_AGENT_DIR/install/detect_lms.py" out u h
+  local py="$LLMSYS_AGENT_SHARE/detect_lms.py" out u h
   if [ -f "$py" ] && command -v python3 >/dev/null 2>&1 \
-     && out="$(timeout -k 5 30 python3 -I "$py" --sh 2>/dev/null)"; then
+     && out="$(timeout -k 5 30 python3 -I -B "$py" --sh 2>/dev/null)"; then
     eval "$out"
     if [ "${LMS_DETECTED_FOUND:-}" = true ]; then
       [ -n "${LLMSYS_CFG_LMS_API_URL:-}" ] || LLMSYS_CFG_LMS_API_URL="${LMS_DETECTED_API_URL:-}"
@@ -348,14 +419,14 @@ llmsys_agent_service_name_ok() {
 llmsys_agent_run_detect_vllm() {
   local out unit port=8000 url
   LLMSYS_VLLM_SEARCH=none
-  [ -f "$LLMSYS_AGENT_DIR/install/detect_vllm.py" ] && command -v python3 >/dev/null 2>&1 || return 1
+  [ -f "$LLMSYS_AGENT_SHARE/detect_vllm.py" ] && command -v python3 >/dev/null 2>&1 || return 1
   LLMSYS_VLLM_SEARCH=failed
   VLLM_DETECTED_FOUND="" VLLM_DETECTED_UNIT="" VLLM_DETECTED_CONTAINER=""
   unit="$(llmsys_agent_vllm_unit)"
   llmsys_agent_service_name_ok "$unit" || unit=vllm.service
   url="$(llmsys_agent_cfg_value VLLM_API_URL)"
   if [[ "$url" =~ ^([A-Za-z]+://)?[^/]*:([0-9]+)(/.*)?$ ]]; then port="${BASH_REMATCH[2]}"; fi
-  out="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_DIR/install/detect_vllm.py" \
+  out="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_SHARE/detect_vllm.py" \
          --port "$port" --unit "$unit" --sh 2>/dev/null </dev/null)" || return 1
   case "$out" in *VLLM_DETECTED_FOUND=*) eval "$out" ;; *) return 1 ;; esac
   LLMSYS_VLLM_SEARCH=ok
@@ -372,7 +443,7 @@ llmsys_agent_runs_vllm() {
   local said=""
   case "$LLMSYS_VLLM_SEARCH" in
     failed|warned) ;;
-    *) said="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_DIR/install/detect_vllm.py" \
+    *) said="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_SHARE/detect_vllm.py" \
                --runs-vllm "$1" 2>/dev/null </dev/null)" || said="" ;;
   esac
   case "$said" in yes|no) printf '%s' "$said" ;; *) printf unknown ;; esac
@@ -417,7 +488,7 @@ llmsys_agent_vllm_grant_wanted() {
 # Without a config yet: runs the packaged vLLM detector, fills any empty LLMSYS_CFG_VLLM_*
 # value, and takes the service's user when llama and LM Studio set none or root.
 llmsys_agent_detect_vllm() {
-  local py="$LLMSYS_AGENT_DIR/install/detect_vllm.py" u
+  local py="$LLMSYS_AGENT_SHARE/detect_vllm.py" u
   [ ! -f "$LLMSYS_AGENT_CFG" ] || return 0
   [ -f "$py" ] && command -v python3 >/dev/null 2>&1 || return 0
   if ! llmsys_agent_run_detect_vllm; then
@@ -518,6 +589,50 @@ llmsys_agent_choose_vllm_rights() {
   fi
 }
 
+# Prints yes, no, missing or unknown: whether service $1 runs llama-server.
+llmsys_agent_runs_llama() {
+  local said=""
+  said="$(timeout -k 5 30 python3 -I -B "$LLMSYS_AGENT_SHARE/detect_vllm.py" \
+          --runs-llama "$1" 2>/dev/null </dev/null)" || said=""
+  case "$said" in yes|no|missing) printf '%s' "$said" ;; *) printf unknown ;; esac
+}
+
+# Prints the llama service the installed sudoers fragment allows, never the agent's own.
+llmsys_agent_granted_llama_unit() {
+  local u LC_ALL=C
+  u="$(sed -n 's|^Cmnd_Alias LSA_LLAMA .*/systemctl start \([^, ]*\),.*|\1|p' "$LLMSYS_SUDOERS_FILE" 2>/dev/null | head -1)"
+  if [[ "$u" =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]] && [ "${u%.service}" != llm-systems-agent ]; then printf '%s' "$u"; fi
+}
+
+# Prints the command that runs this package's root steps again. On an .rpm install it is the
+# installed package's own script, started as for an upgrade.
+llmsys_agent_root_update_cmd() {
+  if [ -e "$LLMSYS_TEST_ROOT/var/lib/dpkg/info/llm-systems-agent.list" ]; then
+    printf 'sudo dpkg-reconfigure llm-systems-agent'
+  else
+    printf '%s' "sudo bash -c \"\$(rpm -q --qf '%{POSTIN}' llm-systems-agent)\" update 2"
+  fi
+}
+
+# Sets LLMSYS_LLAMA_RIGHTS to the llama service the agent may start and stop: service $1 when it is
+# confirmed to run llama-server, else llama_server.service.
+llmsys_agent_choose_llama_rights() {
+  local kept
+  LLMSYS_LLAMA_RIGHTS=llama_server.service
+  if [ "${1%.service}" = llama_server ]; then LLMSYS_LLAMA_RIGHTS="$1"; return 0; fi
+  case "$(llmsys_agent_runs_llama "$1")" in
+    yes) LLMSYS_LLAMA_RIGHTS="$1" ;;
+    missing)
+      echo "llm-systems-agent: WARNING — service $1 is not installed on this computer; the agent can't start or stop it. After you add it, run: $(llmsys_agent_root_update_cmd)" >&2 ;;
+    no)
+      echo "llm-systems-agent: WARNING — service $1 was not recognized as running llama-server; the agent can't start or stop it. Use the llama-server program itself in the service's start command, then run: $(llmsys_agent_root_update_cmd)" >&2 ;;
+    *)
+      kept="$(llmsys_agent_granted_llama_unit)"
+      LLMSYS_LLAMA_RIGHTS="${kept:-llama_server.service}"
+      echo "llm-systems-agent: WARNING — service $1 could not be checked for llama-server; what the agent may start and stop stays as it was." >&2 ;;
+  esac
+}
+
 # Gives the staged file $1 mode $2 and root ownership and moves it over $3.
 llmsys_agent_place_file() {
   chmod "$2" "$1" && { [ "$(id -u)" != 0 ] || chown root:root "$1"; } && mv -f "$1" "$3"
@@ -527,7 +642,7 @@ llmsys_agent_place_file() {
 llmsys_agent_install_helper() {
   local new=""
   if new="$(mktemp "$2.XXXXXX")" \
-     && llmsys_subst_tokens "$LLMSYS_AGENT_DIR/install/llm-svcconfig-apply.sh.tmpl" \
+     && llmsys_subst_tokens "$LLMSYS_AGENT_SHARE/llm-svcconfig-apply.sh.tmpl" \
           '__UNIT_PATH__' "$LLMSYS_UNIT_ETC/$1" '__SYSTEMCTL__' /usr/bin/systemctl \
           '__ETC__' "$LLMSYS_UNIT_ETC" > "$new" \
      && llmsys_agent_place_file "$new" 0755 "$2"; then
@@ -538,17 +653,51 @@ llmsys_agent_install_helper() {
   return 1
 }
 
+# True when $1 is a regular file and it, every folder above it and every link on the way belong
+# to root, with no write access for a group or others.
+llmsys_agent_only_root_can_change() {
+  local rest="/$1" cur="" part st owner mode links=0
+  while :; do
+    st="$(stat -c '%u %f' "${cur:-/}" 2>/dev/null)" || return 1
+    owner="${st% *}" mode="$((16#${st#* }))"
+    [[ "$owner" == 0 ]] || return 1
+    if (( (mode & 0170000) == 0120000 )); then
+      (( ++links <= 20 )) || return 1
+      part="$(readlink "$cur")" || return 1
+      rest="/$part$rest"
+      if [[ "$part" == /* ]]; then cur=""; else cur="${cur%/*}"; fi
+      continue
+    fi
+    (( (mode & 022) == 0 )) || return 1
+    while [[ "$rest" == /* ]]; do rest="${rest#/}"; done
+    [[ -n "$rest" ]] || break
+    part="${rest%%/*}"
+    if [[ "$rest" == */* ]]; then rest="/${rest#*/}"; else rest=""; fi
+    case "$part" in .) ;; ..) cur="${cur%/*}" ;; *) cur="$cur/$part" ;; esac
+  done
+  (( (mode & 0170000) == 0100000 ))
+}
+
+# Says once that the build script lost its rule, when the installed rules still have it.
+llmsys_agent_build_script_notice() {
+  local s="$LLMSYS_BUILD_SCRIPT" d="${LLMSYS_BUILD_SCRIPT%/*}"
+  [ -e "$LLMSYS_TEST_ROOT$s" ] && grep -qF "$s" "$LLMSYS_SUDOERS_FILE" 2>/dev/null || return 0
+  echo "llm-systems-agent: WARNING — the llama.cpp build script must belong to root, in a folder only root can change, to be run from the dashboard; to fix it run: sudo chown root:root $d $s && sudo chmod go-w $d $s, then $(llmsys_agent_root_update_cmd)" >&2
+}
+
 # Writes the sudo rules for llama service $1 and vLLM service $2 (empty = no vLLM rule) to $3
-# and validates them; on a failure warns and returns 1.
+# and validates them; on a failure warns and returns 1. The build script is allowed only while just root can change it.
 llmsys_agent_render_sudoers() {
   local _vout=""
   # shellcheck disable=SC2016  # the ${...} tokens are literal template placeholders
-  if ! llmsys_subst_tokens "$LLMSYS_AGENT_DIR/install/llm-systems-agent.sudoers.tmpl" \
+  if ! llmsys_subst_tokens "$LLMSYS_AGENT_SHARE/llm-systems-agent.sudoers.tmpl" \
          '${AGENT_USER}' "$LLMSYS_RUN_USER" '${LLAMA_UNIT}' "$1" \
          '${VLLM_UNIT}' "${2:-vllm.service}" > "$3" \
      || { [ -z "$2" ] \
           && ! sed -i -e '/^Cmnd_Alias LSA_VLLM/,/llm-vllm-svcconfig-apply ""$/d' \
-                      -e 's/, LSA_VLLM$//' "$3"; }; then
+                      -e 's/, LSA_VLLM$//' "$3"; } \
+     || { ! llmsys_agent_only_root_can_change "$LLMSYS_TEST_ROOT$LLMSYS_BUILD_SCRIPT" \
+          && ! sed -i -e "\\|^ *$LLMSYS_BUILD_SCRIPT \"\", |d" "$3"; }; then
     echo "llm-systems-agent: WARNING — could not write the sudo rules; not installed." >&2
     return 1
   fi
@@ -585,17 +734,17 @@ llmsys_agent_place_sudoers() {
   return 1
 }
 
-# Installs the sudoers fragment and the root helper for the configured llama unit (else
-# llama_server.service), and the same for the vLLM service on computers that have one.
+# Installs the sudoers fragment and the root helper for the configured llama unit when it runs
+# llama-server (else llama_server.service), and the same for the vLLM service on computers that have one.
 llmsys_agent_install_privileges() {
-  local unit="" tdir="$LLMSYS_AGENT_DIR/install" tmp="" vunit=""
+  local unit="" tdir="$LLMSYS_AGENT_SHARE" tmp="" vunit=""
   if [ -f "$LLMSYS_AGENT_CFG" ]; then
-    unit="$(sed -n 's/^LLAMA_SYSTEMD_UNIT: *"\(.*\)" *$/\1/p' "$LLMSYS_AGENT_CFG" | head -1)"
+    unit="$(llmsys_agent_cfg_value LLAMA_SYSTEMD_UNIT)"
   fi
   [ -n "$unit" ] || unit="${LLMSYS_CFG_LLAMA_SYSTEMD_UNIT:-}"
   [ -n "$unit" ] || unit=llama_server.service
   case "$unit" in
-    ''|*[!A-Za-z0-9_.@-]*|-*|*/*) echo "llm-systems-agent: WARNING — llama unit '$unit' is not a plain service name; sudo rules not installed." >&2; return 0 ;;
+    ''|*[!A-Za-z0-9_.@-]*|-*|*/*) echo "llm-systems-agent: WARNING — llama unit '$(llmsys_agent_printable "$unit")' is not a plain service name; sudo rules not installed." >&2; return 0 ;;
   esac
   if [ ! -f "$tdir/llm-systems-agent.sudoers.tmpl" ] || [ ! -f "$tdir/llm-svcconfig-apply.sh.tmpl" ]; then
     echo "llm-systems-agent: WARNING — privilege templates missing under $tdir; sudo rules not installed." >&2
@@ -609,6 +758,9 @@ llmsys_agent_install_privileges() {
     echo "llm-systems-agent: WARNING — visudo not found; sudo rules not installed." >&2
     return 0
   fi
+  llmsys_agent_only_root_can_change "$LLMSYS_TEST_ROOT$LLMSYS_BUILD_SCRIPT" || llmsys_agent_build_script_notice
+  llmsys_agent_choose_llama_rights "$unit"
+  unit="$LLMSYS_LLAMA_RIGHTS"
   llmsys_agent_choose_vllm_rights
   vunit="$LLMSYS_VLLM_RIGHTS"
   if [ -n "$vunit" ] && ! llmsys_agent_file_ours "$LLMSYS_VLLM_WRAPPER_FILE"; then
@@ -660,15 +812,8 @@ llmsys_agent_remove_privileges() {
 # Stores the enrollment secret beside the token (0600) when the package was given one.
 llmsys_agent_write_enrollment_secret() {
   [ -n "${LLMSYS_CFG_ENROLLMENT_SECRET:-}" ] || return 0
-  mkdir -p "$LLMSYS_AGENT_DIR/data"
-  # Staged in a root-owned temp dir beside the install dir, then renamed over the
-  # destination, so a planted symlink there is replaced, never followed.
-  tdir="$(mktemp -d "$(dirname "$LLMSYS_AGENT_DIR")/.llmsys-place.XXXXXX")"
-  ( umask 077; printf '%s' "$LLMSYS_CFG_ENROLLMENT_SECRET" > "$tdir/file" )
-  chown "$LLMSYS_RUN_USER:$(id -gn "$LLMSYS_RUN_USER")" "$tdir/file"
-  chmod 0600 "$tdir/file"
-  mv -f "$tdir/file" "$LLMSYS_AGENT_DIR/data/enrollment-secret"
-  rmdir "$tdir"
+  llmsys_agent_as_user mkdir -p "$LLMSYS_AGENT_DIR/data"
+  printf '%s' "$LLMSYS_CFG_ENROLLMENT_SECRET" | llmsys_agent_put "$LLMSYS_AGENT_DIR/data/enrollment-secret" 0600
 }
 
 # Warns when a package upgrade replaced a self-updated binary with an
@@ -678,7 +823,7 @@ llmsys_agent_downgrade_check() {
   [ -f "$LLMSYS_AGENT_PREV_VER" ] || return 0
   old="$(cat "$LLMSYS_AGENT_PREV_VER" 2>/dev/null)"
   rm -f "$LLMSYS_AGENT_PREV_VER"
-  new="$("$LLMSYS_AGENT_DIR/llm-systems-agent" --version 2>/dev/null | tail -1)" || return 0
+  new="$(llmsys_agent_binary_version)" || return 0
   [ -n "$old" ] && [ -n "$new" ] && [ "$old" != "$new" ] || return 0
   if [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -1)" = "$old" ]; then
     echo "llm-systems-agent: WARNING — this package replaced a self-updated binary $old with older $new. Re-update from Admin -> Agents -> Update, or install a newer package (#416)." >&2
@@ -689,7 +834,7 @@ llmsys_agent_downgrade_check() {
 # The whole tree (binary included) is owned by the agent user so
 # manager-driven frozen self-update keeps working.
 llmsys_agent_configure() {
-  local upgrade="${1:-}" grp adopt=clean
+  local upgrade="${1:-}" adopt=clean
   # Marker backfill: on fresh, a pre-existing config means adoption; on
   # upgrade (pre-#416 packages have no marker) only script-install state does.
   if [ ! -f "$LLMSYS_AGENT_MARKER" ]; then
@@ -700,11 +845,9 @@ llmsys_agent_configure() {
     fi
   fi
   llmsys_create_user
-  grp="$(id -gn "$LLMSYS_RUN_USER")"
-  install -d -m 0750 -o "$LLMSYS_RUN_USER" -g "$grp" "$LLMSYS_AGENT_DIR/data"
-  chown -R "$LLMSYS_RUN_USER:$grp" "$LLMSYS_AGENT_DIR"
-  # Templates rendered into root-owned files stay root-owned, not agent-writable.
-  [ ! -d "$LLMSYS_AGENT_DIR/install" ] || chown -R root:root "$LLMSYS_AGENT_DIR/install"
+  llmsys_agent_hand_over
+  llmsys_agent_as_user mkdir -p "$LLMSYS_AGENT_DIR/data"
+  llmsys_agent_as_user chmod 0750 "$LLMSYS_AGENT_DIR/data"
   llmsys_agent_write_config
   llmsys_agent_journal_access
   llmsys_agent_install_privileges
@@ -735,11 +878,13 @@ llmsys_agent_stop_disable() {
 
 # Drops self-update leftovers (regenerable backups of replaced binaries).
 llmsys_agent_remove_generated() {
-  rm -f "$LLMSYS_AGENT_DIR"/.self-update.bak.* 2>/dev/null || true
+  # shellcheck disable=SC2016  # expanded by the inner shell, as the agent's user
+  llmsys_agent_as_user sh -c 'rm -f "$1"/.self-update.bak.*' sh "$LLMSYS_AGENT_DIR" 2>/dev/null || true
+  rmdir "$LLMSYS_AGENT_SHARE" 2>/dev/null || true
 }
 
 # Removes config, token/data, and (unless the manager package's tree is
-# still present — shared user) the runtime user. deb purge only.
+# still present — shared user) the runtime user. deb purge only, as root: the folder itself is in /opt.
 llmsys_agent_purge_all() {
   rm -rf "$LLMSYS_AGENT_DIR"
   [ -d /opt/llm-systems-manager ] && return 0
@@ -757,6 +902,7 @@ llmsys_agent_scoped_purge() {
     llmsys_agent_purge_all
     return 0
   fi
-  rm -f "$LLMSYS_AGENT_MARKER" "$LLMSYS_AGENT_PREV_VER"
+  llmsys_agent_as_user rm -f "$LLMSYS_AGENT_MARKER" || true
+  rm -f "$LLMSYS_AGENT_PREV_VER"
   echo "llm-systems-agent: purge kept $LLMSYS_AGENT_CFG and $LLMSYS_AGENT_DIR/data — the tree contains state this package did not create (#416). Remove manually if intended."
 }

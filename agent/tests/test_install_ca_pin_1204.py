@@ -50,7 +50,7 @@ def _pin_script(tmp_path, response: dict, fingerprint: str) -> str:
     return "\n".join([
         _func("_normalize_fingerprint"), _func("_pin_manager_ca"), _func("_install_pinned_ca"), _func("_place_file"),
         f'INSTALL_DIR="{tmp_path}/inst"; MANAGER_URL="http://10.0.0.1:5000"; CA_FINGERPRINT="{fingerprint}"',
-        'SUDO=""; USER_ARG="$(id -un)"; USER_GROUP="$(id -gn)"',
+        'SUDO=""; USER_ARG="$(id -un)"; USER_GROUP="$(id -gn)"; _run_as() { shift; "$@"; }',
         f'_probe_pki_ca() {{ cat "{tmp_path}/resp.json"; }}',
         'CA_PINNED_FILE=""',
         "_pin_manager_ca && echo MANAGER_URL=$MANAGER_URL CA_PINNED_FILE=$CA_PINNED_FILE",
@@ -106,14 +106,14 @@ def test_manager_url_rewrite_changes_only_that_line(tmp_path):
     before = '# header\nAGENT_PORT: 9100\nMANAGER_URL: "http://10.0.0.1:5000"   # comment\nALARM_ENGINE_URL: "http://10.0.0.1:8081"\n'
     plain = tmp_path.parent / (tmp_path.name + "-plain.yaml")
     plain.write_text('A: 1\nMANAGER_URL: http://10.0.0.1:5000\nB: 2\n')
-    r = _bash(f'{_func("_set_manager_url_in_config")}\nSUDO=""\n'
+    r = _bash(f'{_func("_set_manager_url_in_config")}\nUSER_ARG=me; _run_as() {{ shift; "$@"; }}\n'
               f'_set_manager_url_in_config "{plain}" "https://10.0.0.1:5443"')
     assert r.returncode == 0, r.stderr
     assert plain.read_text() == 'A: 1\nMANAGER_URL: "https://10.0.0.1:5443"\nB: 2\n'
     plain.unlink()
     cfg.write_text(before)
     cfg.chmod(0o600)
-    r = _bash(f'{_func("_set_manager_url_in_config")}\nSUDO=""\n'
+    r = _bash(f'{_func("_set_manager_url_in_config")}\nUSER_ARG=me; _run_as() {{ shift; "$@"; }}\n'
               f'_set_manager_url_in_config "{cfg}" "https://10.0.0.1:5443"')
     assert r.returncode == 0, r.stderr
     after = before.replace('MANAGER_URL: "http://10.0.0.1:5000"   # comment',
@@ -140,7 +140,7 @@ def test_update_honours_ca_fingerprint():
 
 
 def test_secret_file_written_0600_and_kept_on_update(tmp_path):
-    fn = _func("_write_enrollment_secret") + "\n" + _func("_place_file")
+    fn = _func("_write_enrollment_secret") + "\n" + _func("_place_file") + '\n_run_as() { shift; "$@"; }'
     inst = tmp_path / "inst"
     (inst / "data").mkdir(parents=True)
     base = f'umask 022\n{fn}\nINSTALL_DIR="{inst}"; SUDO=""; USER_ARG="$(id -un)"; USER_GROUP="$(id -gn)"'
@@ -165,14 +165,14 @@ def test_planted_symlinks_are_replaced_not_followed(tmp_path):
     victim = tmp_path / "victim"
     victim.write_text("untouched")
     (inst / "data" / "enrollment-secret").symlink_to(victim)
-    fn = _func("_write_enrollment_secret") + "\n" + _func("_place_file")
+    fn = _func("_write_enrollment_secret") + "\n" + _func("_place_file") + '\n_run_as() { shift; "$@"; }'
     base = f'{fn}\nINSTALL_DIR="{inst}"; SUDO=""; USER_ARG="$(id -un)"; USER_GROUP="$(id -gn)"'
     r = _bash(base + '\nENROLLMENT_SECRET="s3cret"; DO_UPDATE=false; _write_enrollment_secret')
     assert r.returncode == 0, r.stderr
     dest = inst / "data" / "enrollment-secret"
     assert not dest.is_symlink() and dest.read_text() == "s3cret"
     assert victim.read_text() == "untouched"
-    assert not list(tmp_path.glob(".llmsys-place.*"))
+    assert not list((inst / "data").glob("*.??????"))   # no temp file is left
     crt = _ca(tmp_path)
     (inst / "data" / "tls-ca.pem").symlink_to(victim)
     resp = {"ok": True, "ca_pem": crt.read_text(), "fingerprint": "sha256:" + _fp(crt), "https_url": ""}
@@ -181,7 +181,7 @@ def test_planted_symlinks_are_replaced_not_followed(tmp_path):
     ca = inst / "data" / "tls-ca.pem"
     assert not ca.is_symlink() and ca.read_text() == crt.read_text()
     assert victim.read_text() == "untouched"
-    assert not list(tmp_path.glob(".llmsys-place.*"))
+    assert not list((inst / "data").glob("*.??????"))   # no temp file is left
 
 
 def test_flags_and_env_are_parsed():

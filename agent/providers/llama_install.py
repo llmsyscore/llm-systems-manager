@@ -585,6 +585,7 @@ def run_install(iplan: InstallPlan, *, env: "dict | None" = None,
         return 127, None
     rc = 0
     for step in iplan.steps:
+        refused = False
         proc = popen(step, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                      stdin=subprocess.DEVNULL, text=True, bufsize=1, close_fds=True,
                      cwd=iplan.cwd, env=run_env)
@@ -593,9 +594,15 @@ def run_install(iplan: InstallPlan, *, env: "dict | None" = None,
                 line = _ANSI_RE.sub("", raw).rstrip()
                 if line:
                     emit(line)
+                    refused |= step[0] == "sudo" and line.startswith("sudo:") \
+                        and ("password is required" in line or "not allowed" in line)
         proc.wait()
         rc = proc.returncode if proc.returncode is not None else 1
         if rc != 0:
+            if refused:
+                emit(f"[error] The agent may not run {step[-1]} as root. The script must be {LEGACY_SCRIPT} and "
+                     "belong to root, in a folder only root can change; then run the one-time root update. "
+                     "Or choose another build method.")
             break
     resolved = None
     if rc == 0:

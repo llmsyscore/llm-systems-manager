@@ -2269,7 +2269,7 @@ def _runs(root, unit, units, name="v.service"):
     (f"{VLLM} serve org/m", "yes"), ("/usr/bin/uv run vllm serve org/m", "yes"),
     ("/bin/bash -c exec vllm serve org/m", "yes"),
     ("/usr/bin/docker run -p 8000:8000 vllm/vllm-openai:latest --model org/m", "yes"),
-    ("/usr/sbin/sshd -D", "no"), (f"{VLLM} bench serve", "no"), ("/usr/bin/tail -f /var/log/vllm", "no")])
+    ("/usr/bin/other -D", "no"), (f"{VLLM} bench serve", "no"), ("/usr/bin/tail -f /var/log/vllm", "no")])
 @pytest.mark.parametrize("name", ["v.service", "v"])
 def test_runs_vllm_by_its_start_command(tmp_path, cmd, want, name):
     assert _runs(tmp_path, dict(_unit(cmd, "inactive"), MainPID="0"), None, name) == want
@@ -2817,3 +2817,135 @@ def test_isolated_container_loses_only_a_port_a_plain_vllm_holds(tmp_path, uid, 
         _fds(tmp_path, 300, *fds)
     d, _asked = _ask_at(tmp_path, {("127.0.0.1", 8000): "open"})
     assert (d.pid, d.port) == ((100, 8000) if port else (300, 8000))
+
+
+# ---- does a service run llama-server ----
+
+LLAMA = "/usr/local/llama-server/llama-server"
+
+
+def _runs_llama(root, unit, name="l.service"):
+    return dv.runs_llama(name, proc_root=str(root), run=_run({"l.service": unit} if unit else {}))
+
+
+def _stopped(cmd, **over):
+    return dict(_unit(cmd, "inactive"), MainPID="0", **over)
+
+
+@pytest.mark.parametrize("cmd,want", [
+    (f"{LLAMA} --models-preset /etc/p.ini --metrics", "yes"), (f"{LLAMA} -m /m/a.gguf", "yes"),
+    ("/usr/bin/env CUDA_VISIBLE_DEVICES=0 llama-server -m x", "yes"),
+    ("/usr/bin/env -u HOME LANG=C -- llama-server -m x", "yes"),
+    ("/usr/bin/numactl --interleave=all --membind 0 /opt/l/llama-server", "yes"),
+    ("/usr/bin/taskset -c 0-7 /opt/l/llama-server", "yes"), ("/usr/bin/taskset ff llama-server", "yes"),
+    ("/usr/bin/chrt -f 50 nice -n -5 llama-server", "yes"), ("/usr/bin/ionice -c 2 -n 0 llama-server", "yes"),
+    ("/bin/bash -c exec llama-server -m x", "yes"), ("/bin/sh -c cd /srv && X=1 ./llama-server -m x 2>&1", "yes"),
+    ("/opt/llama-server-cuda -m x", "no"), ("/opt/llama.cpp/server -m x", "no"), ("/usr/bin/llama-cli -m x", "no"),
+    ("/usr/bin/other -D", "no"), ("/usr/sbin/nginx -c /etc/nginx/llama-server", "no"),
+    ("/usr/bin/tail -f /var/log/llama-server", "no"), ("/usr/bin/env cat /etc/llama-server", "no"),
+    ("/usr/bin/env -u llama-server cat", "no"), ("/usr/bin/env -S cat /etc/llama-server", "no"),
+    ("/usr/bin/numactl --membind 0 cat llama-server", "no"), ("/usr/bin/nice", "no"),
+    ("/bin/sh -c cat /etc/x >> /var/log/llama-server", "no"), ("/bin/sh -c command -v llama-server", "no"),
+    ("/usr/bin/docker run --rm ghcr.io/ggml-org/llama.cpp:server llama-server -m x", "no"),
+    ("/usr/bin/podman run llama-server", "no"), ("/usr/bin/python3 /opt/llama-server", "no"),
+    ("/usr/bin/sudo -u ai llama-server", "no"), (f"{VLLM} serve org/m", "no")])
+@pytest.mark.parametrize("name", ["l.service", "l"])
+def test_runs_llama_by_its_start_command(tmp_path, cmd, want, name):
+    assert _runs_llama(tmp_path, _stopped(cmd), name) == want
+
+
+def test_runs_llama_reads_the_program_systemd_starts(tmp_path):
+    unit = _stopped(LLAMA)
+    unit["ExecStart"] = "{ path=/usr/bin/other ; argv[]=llama-server -D ; ignore_errors=no ; start_time=[n/a] }"
+    assert _runs_llama(tmp_path, unit) == "no"
+
+
+@pytest.mark.parametrize("mode,body,want", [
+    (0o755, "BIN=/opt/llama/build/bin\nexec \"$BIN/llama-server\" -m x", "yes"),
+    (0o755, "set -e\ncd /srv && nohup ./llama-server --port 9931 &", "yes"),
+    (0o755, "SERVER=/opt/llama-server\nexec $SERVER -m x", "yes"),
+    (0o755, "exec -a llama-server /usr/bin/other", "no"),
+    (0o755, "command -v llama-server || exit 1\nexec /opt/run", "no"),
+    (0o755, "pkill llama-server\necho starting llama-server\nexec /opt/other", "no"),
+    (0o755, "exec sudo -u ai llama-server", "no"), (0o755, "docker run img llama-server", "no"),
+    (0o777, "exec llama-server -m x", "no")])
+def test_runs_llama_by_its_script(tmp_path, mode, body, want):
+    path = _write_script(tmp_path, f"#!/bin/sh\n{body}\n", mode=mode)
+    assert _runs_llama(tmp_path / "none", _stopped(str(path))) == want
+
+
+def _llama_proc(root, pid, exe, cgroup=None, uid=1001, ppid=1, argv=("run",)):
+    _proc(root, pid, list(argv), cgroup or _svc("l.service"), uid=uid, ppid=ppid)
+    (Path(root) / str(pid) / "exe").symlink_to(exe)
+
+
+@pytest.mark.parametrize("pid,ppid,uid,want", [
+    (50, 1, 1001, "yes"), (100, 50, 1001, "yes"), (100, 50, 0, "yes"),
+    (100, 60, 1001, "no"), (100, 1, 1001, "no"), (100, 50, 1002, "no")],
+    ids=["main process", "child", "root's child", "grandchild", "only in the cgroup", "another user"])
+def test_runs_llama_by_its_main_process(tmp_path, monkeypatch, pid, ppid, uid, want):
+    monkeypatch.setattr(dv, "_user_uid", lambda _user: 1001)
+    _llama_proc(tmp_path, pid, LLAMA, uid=uid, ppid=ppid)
+    unit = dict(_unit("/opt/missing.sh"), MainPID="50")
+    assert _runs_llama(tmp_path, unit) == want
+    assert _runs_llama(tmp_path, dict(unit, MainPID="0")) == "no"
+
+
+@pytest.mark.parametrize("exe,argv,cgroup,want", [
+    (LLAMA + " (deleted)", ["run"], None, "yes"), ("/usr/bin/python3.12", ["llama-server"], None, "no"),
+    ("/opt/llama-server-cuda", [LLAMA], None, "no"), (LLAMA, ["run"], DOCKER, "no"),
+    (LLAMA, ["run"], "0::/system.slice/l.service/libpod-payload-0123\n", "no")])
+def test_runs_llama_by_the_program_file_of_the_process(tmp_path, exe, argv, cgroup, want):
+    _llama_proc(tmp_path, 50, exe, cgroup, uid=0, argv=argv)
+    assert _runs_llama(tmp_path, dict(_unit("/opt/missing.sh", user=""), MainPID="50")) == want
+
+
+def test_runs_llama_without_a_readable_program_file(tmp_path):
+    _proc(tmp_path, 50, [LLAMA], _svc("l.service"))
+    assert _runs_llama(tmp_path, dict(_unit("/opt/missing.sh", user=""), MainPID="50")) == "no"
+
+
+@pytest.mark.parametrize("name,want", [
+    ("gone.service", "missing"), ("gone", "missing"), ("", "no"), ("-x", "no"), ("../l", "no"), ("l@.service", "no"),
+    ("l.service;x", "no"), ("llm-systems-agent", "no"), ("llm-systems-agent.service", "no")])
+def test_runs_llama_for_other_names(tmp_path, name, want):
+    run = _run({"l.service": _unit(LLAMA), "llm-systems-agent.service": _unit(LLAMA)})
+    assert dv.runs_llama(name, proc_root=str(tmp_path), run=run) == want
+
+
+def test_runs_llama_is_no_for_a_masked_service(tmp_path):
+    assert _runs_llama(tmp_path, _stopped(LLAMA, LoadState="masked")) == "no"
+
+
+def test_runs_llama_is_unknown_only_when_the_check_could_not_run(tmp_path, monkeypatch):
+    def fails(*_a, **_kw):
+        raise FileNotFoundError("systemctl")
+    assert dv.runs_llama("l", proc_root=str(tmp_path), run=fails) == "unknown"
+    assert dv.runs_llama("l", run=lambda c, **_: subprocess.CompletedProcess(c, 1, stdout="", stderr="")) == "unknown"
+    assert _runs_llama(tmp_path, _unit("/opt/missing.sh")) == "unknown"
+    path = _write_script(tmp_path, "#!/bin/sh\nllama-server -m x\n")
+    with monkeypatch.context() as m:
+        m.setattr(dv, "_SCRIPT_SECONDS", 0)
+        assert _runs_llama(tmp_path / "none", _stopped(str(path))) == "unknown"
+    with monkeypatch.context() as m:
+        m.setattr(dv, "_unit_launch", lambda *_a: 1 / 0)
+        assert _runs_llama(tmp_path, _unit(LLAMA)) == "unknown"
+
+
+@pytest.mark.parametrize("body", ["#!/bin/bash\n" + "x\n" * 40000 + "llama-server", "#!/bin/bash\ncat <<X\nllama-server\nX\n",
+                                  "#!/bin/bash\n" + "x " * 3000 + "\nllama-server -m x\n"],
+                         ids=["too long", "here-document", "too many words"])
+def test_runs_llama_with_a_script_that_cannot_be_followed(tmp_path, body):
+    assert _runs_llama(tmp_path / "none", _stopped(str(_write_script(tmp_path, body)))) == "no"
+
+
+@pytest.mark.parametrize("args", [["--runs-llama", "x.service"], ["--runs-llama=x.service"]])
+def test_runs_llama_option(capsys, monkeypatch, args):
+    monkeypatch.setattr(dv, "runs_llama", lambda unit: f"asked {unit}")
+    assert dv.main(args) == 0 and capsys.readouterr().out == "asked x.service\n"
+
+
+def test_runs_llama_option_without_a_name():
+    res = subprocess.run([sys.executable, "-I", str(_INSTALL / "detect_vllm.py"), "--runs-llama"],
+                         capture_output=True, text=True, timeout=60)
+    assert (res.returncode, res.stdout) == (0, "no\n")

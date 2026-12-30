@@ -64,7 +64,9 @@ def test_root_callers_send_as_the_run_user_and_never_chown():
     for text in (INSTALL, UPDATE):
         assert "telemetry_chown" not in text
         assert re.search(r"\btelemetry_report (install|update) ", text) is None
-    assert "chown -h" not in AGENT
+    # The one chown -h is the installer's own hand-over of its folder on macOS.
+    hand_over = re.search(r"^_prepare_install_dir\(\) \{\n.*?^\}\n", AGENT, re.S | re.M).group(0)
+    assert AGENT.count("chown -h") == hand_over.count("chown -h") == 1
     assert '_run_as "$USER_ARG" "$_tele_py" -I - "$INSTALL_DIR/state"' in AGENT
     assert '_run_as "$USER_ARG" env LLMSYS_TELEMETRY=1' in AGENT
 

@@ -474,7 +474,7 @@ fi
 # config stores only the hash — never the plaintext. An empty password leaves
 # the hash blank; the installer then creates a temporary password at the end.
 if (( HAS_MGR )) && [[ -n "$ADMIN_PW" ]]; then
-  ADMIN_PW_HASH="$(ADMIN_PW="$ADMIN_PW" python3 - <<'PYH'
+  ADMIN_PW_HASH="$(ADMIN_PW="$ADMIN_PW" python3 -I - <<'PYH'
 import os, hashlib, base64
 salt = os.urandom(16)
 dk = hashlib.scrypt(os.environ["ADMIN_PW"].encode("utf-8"),

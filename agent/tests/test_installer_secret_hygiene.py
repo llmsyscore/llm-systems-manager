@@ -54,7 +54,7 @@ def test_agent_fetch_keeps_token_out_of_curl_argv(tmp_path):
     funcs = (_extract_func(AGENT_INSTALL_SH, "_yaml_scalar") + "\n"
              + _extract_func(AGENT_INSTALL_SH, "_fetch_agent_into"))
     user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
-    script = (f"INSTALL_DIR={install_dir}\n{funcs}\n"
+    script = (f"INSTALL_DIR={install_dir}\n_run_as() {{ shift; \"$@\"; }}\n{funcs}\n"
               f'_fetch_agent_into "{tmp_path}/dest" "{user}"\n')
     env = dict(os.environ, PATH=f"{binroot}:{os.environ['PATH']}")
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
@@ -162,6 +162,6 @@ def test_enrollment_secret_stays_out_of_argv_and_logs():
     src = AGENT_INSTALL_SH.read_text()
     body = re.search(r"^_write_enrollment_secret\(\) \{.*?^\}", src, re.MULTILINE | re.DOTALL).group(0)
     place = re.search(r"^_place_file\(\) \{.*?^\}", src, re.MULTILINE | re.DOTALL).group(0)
-    # The value is piped into the placer, which writes it with tee from stdin.
-    assert 'printf \'%s\' "$ENROLLMENT_SECRET" | _place_file' in body and "tee" in place
+    # The value is piped into the placer, which writes it from stdin.
+    assert 'printf \'%s\' "$ENROLLMENT_SECRET" | _place_file' in body and 'cat > "$tmp"' in place
     assert "echo \"$ENROLLMENT_SECRET" not in src and "echo $ENROLLMENT_SECRET" not in src

@@ -147,7 +147,7 @@
 
   // swatch: [bg, card, accent, accent-2, border] for the picker tile.
   const THEMES = [
-    { id: 'dark',  label: 'Dark',  dark: true,  swatch: ['#0a0a0b', '#131315', '#3987e5', '#14b8a6', '#232327'] },
+    { id: 'dark',  label: 'Dark',  dark: true,  swatch: ['#0a0a0b', '#131315', '#4c95ea', '#14b8a6', '#232327'] },
     { id: 'light', label: 'Light', dark: false, swatch: ['#eef0f3', '#ffffff', '#1a549b', '#0b5f59', '#dde1e7'] },
   ];
   const THEME_IDS = THEMES.map(t => t.id);
