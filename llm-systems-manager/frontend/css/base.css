@@ -1,10 +1,12 @@
     /* Manager token names mapped onto the kit's Dark/Light tokens (kit.css loads first). */
+    /* Dark text colours: 4.5:1 on the page, on cards and on their own tinted badges (#1572). */
     :root { --scheme: dark;
       --bg-card: var(--card); --bg-card-alt: var(--pop); --bg-elev: var(--pop); --bg-tabnav: var(--bg);
       --border-soft: var(--grid); --border-strong: var(--border-2);
-      --fg: var(--text); --fg-muted: var(--text-2); --fg-dim: var(--muted); --fg-faint: #62626b;
+      --fg: var(--text); --fg-muted: var(--text-2); --fg-dim: var(--muted); --fg-faint: #86868f;
+      --muted: #9c9ca5; --accent: #4c95ea; --bad-text: #f36a6a;
       --accent-2: var(--c7); --ok: var(--good); --crit: var(--bad); --note: var(--c5);
-      --on-warn: var(--bg); --crit-fill: var(--crit); }
+      --on-warn: var(--bg); --crit-fill: #dc2626; }
     /* Light text colours: 4.5:1 on the page, on cards and on their own tinted badges (#1564). */
     :root[data-theme="light"] { --scheme: light; --fg-faint: #636b78; --accent-2: #0b5f59;
       --muted: #565e6a; --accent: #1a549b; --good-text: #136c34; --warn-text: #854d0e; --bad-text: #b91c1c;
@@ -28,7 +30,7 @@
     .c-note   { color: var(--warn-text); }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    :where(:root[data-theme="light"]) ::placeholder { color: var(--fg-dim); opacity: 1; }
+    ::placeholder { color: var(--fg-dim); opacity: 1; }
     /* Global hidden guard: outranks any class display value */
     [hidden] { display: none !important; }
     body { font-family: var(--font-sans); background: var(--bg); color: var(--fg); }
@@ -46,7 +48,9 @@
     .state-idle     .state-pill,
     .state-off      .state-pill { color: var(--fg-dim); background: color-mix(in srgb, var(--fg-dim) 12%, transparent); border-color: color-mix(in srgb, var(--fg-dim) 26%, transparent); }
     /* Dim the whole banner while the sample is stale; pulse the loading dot. */
-    .state-banner.is-stale { opacity: 0.55; filter: saturate(0.6); }
+    .state-banner.is-stale { filter: saturate(0.6); }
+    .state-banner.is-stale .state-pill { border-style: dashed; border-color: currentColor; }
+    .state-banner.is-stale .state-pill::after { content: "· old data"; font-weight: 500; flex-shrink: 0; }
     .state-banner.state-loading #serverStateIcon { animation: llcppPulse 1.2s ease-in-out infinite; }
     @keyframes llcppPulse { 0%, 100% { opacity: 0.35; } 50% { opacity: 1; } }
     @media (prefers-reduced-motion: reduce) { .state-banner.state-loading #serverStateIcon { animation: none; } }
@@ -133,7 +137,7 @@
       user-select: none; line-height: 1;
       opacity: 0.25; transition: opacity 0.15s, color 0.15s;
     }
-    .card:hover .card-size-btn { opacity: 0.7; }
+    .card:hover .card-size-btn { opacity: 1; }
     .card .card-size-btn:hover, .card .card-size-btn:focus-visible { opacity: 1; color: var(--fg); }
     /* Instant tip below the button naming the current and next size. */
     .card-size-btn::after {
@@ -163,12 +167,12 @@
        header left of the drag grip, clear of the plot area. */
     .chart-reset-zoom {
       position: absolute; top: 6px; right: 30px; z-index: 5;
-      background: color-mix(in srgb, var(--accent) 22%, transparent);
+      background: color-mix(in srgb, var(--accent) 16%, transparent);
       color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
       border-radius: 4px; padding: 1px 6px; font-size: 0.95em; line-height: 1.2;
       cursor: pointer; user-select: none;
     }
-    .chart-reset-zoom:hover { background: color-mix(in srgb, var(--accent) 34%, transparent); }
+    .chart-reset-zoom:hover { background: color-mix(in srgb, var(--accent) 34%, transparent); color: var(--fg); }
     .stat { font-size: 1.6em; font-weight: bold; margin-bottom: 4px; }
     .sub { font-size: 0.8em; color: var(--fg-dim); }
     .badge { display: inline-block; font-size: 0.75em; padding: 2px 8px; border-radius: 4px; background: var(--border); color: var(--fg); margin-top: 4px; }
@@ -335,7 +339,7 @@
     .btn-stone-muted { background: var(--bg-card); color: var(--fg-muted); }
     .btn-stone-gradient { background: linear-gradient(135deg, var(--bg-card), color-mix(in srgb, var(--warn) 8%, var(--bg-card))); color: var(--fg-muted); }
     .btn-stone-muted-gradient { background: linear-gradient(135deg, var(--bg-card), color-mix(in srgb, var(--warn) 8%, var(--bg-card))); color: var(--fg-muted); }
-    .btn-saved { background: var(--accent-2, #1a8a4e) !important; color: #fff !important; border-color: var(--accent-2, #1a8a4e) !important; }
+    .btn-saved { background: var(--accent-2, #1a8a4e) !important; color: var(--on-accent) !important; border-color: var(--accent-2, #1a8a4e) !important; }
     .llm-editor { background: var(--bg-card); border: 1px solid var(--border); border-radius: 8px; margin-top: 16px; overflow: hidden; }
     .llm-editor-header { background: var(--bg-card); display: flex; justify-content: space-between; align-items: center; padding: 12px 16px; }
     .llm-editor-header h3 { font-size: 0.9em; color: var(--fg); }
@@ -713,7 +717,7 @@
     .bench-stat-k { font-size:0.58em; text-transform:uppercase; letter-spacing:0.12em; color:var(--fg-dim); margin-bottom:5px; }
     .bench-stat-v { font-size:clamp(1.5rem,2.1vw,2.05rem); font-weight:300; letter-spacing:-0.02em; font-variant-numeric:tabular-nums; color:var(--fg); line-height:1.0; }
     .bench-stat-u { font-size:0.42em; font-weight:400; color:var(--fg-faint); margin-left:3px; letter-spacing:0; }
-    .bench-stat-src { margin-left:6px; font-size:.7em; opacity:.7; text-transform:uppercase; }
+    .bench-stat-src { margin-left:6px; font-size:.7em; color:var(--fg-dim); text-transform:uppercase; }
     /* Structured -ctk/-ctv option chips: pill toggle matching .bl-chip. */
     .bench-sw-chips { display:inline-flex; flex-wrap:wrap; gap:4px; }
     .bench-sw-chips.off { opacity:.45; pointer-events:none; }
@@ -836,8 +840,8 @@
     .bl-heat { display:grid; gap:4px; grid-auto-flow:row; }
     .bl-heat-h, .bl-heat-l { font-size:.75em; color:var(--fg-dim); align-self:center; }
     .bl-heat-cell { padding:10px 8px; border-radius:6px; text-align:center; font-variant-numeric:tabular-nums;
-      background: color-mix(in srgb, var(--accent) calc(var(--p, 0) * 1%), transparent); }
-    .bl-heat-cell small { display:block; font-size:.72em; opacity:.75; }
+      background: color-mix(in srgb, var(--accent) calc(var(--p, 0) * .85%), transparent); }
+    .bl-heat-cell small { display:block; font-size:.72em; }
 
 
     /* Multi-agent picker (PR3) — chip row in the LLM Control provider sub-panels. */

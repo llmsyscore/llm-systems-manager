@@ -59,10 +59,10 @@ ask_url alarm-engine-url medium 8081
 # Prints the detector's shell lines: from the unpacked helper when present,
 # else from a copy the build embeds below (a fresh install has not unpacked yet).
 detect_llama() {
-  detector=/opt/llm-systems-agent/install/detect_llama.py
+  detector=/usr/share/llm-systems-agent/detect_llama.py
   command -v python3 >/dev/null 2>&1 || return 1
   if [ -f "$detector" ]; then
-    timeout -k 5 30 python3 -I "$detector" --sh 2>/dev/null || return 1
+    timeout -k 5 30 python3 -I -B "$detector" --sh 2>/dev/null || return 1
     return 0
   fi
   # LLMSYS_EMBED_DETECT

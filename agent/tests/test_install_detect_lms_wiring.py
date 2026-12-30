@@ -119,7 +119,8 @@ def test_detect_lms_shipped_and_copied_in_both_paths():
     text = INSTALL_SH.read_text()
     assert '"$TMPL_DIR/detect_lms.py"\n' in _func("_compute_required_install_files")
     line = 'cp "$TMPL_DIR/detect_lms.py" "$INSTALL_DIR/install/detect_lms.py"'
-    assert text.count(line) == 2
+    assert '_copy_in "$TMPL_DIR" "$INSTALL_DIR/install" detect_llama.py detect_lms.py detect_vllm.py\n' in text
+    assert text.count('_run_as "$USER_ARG" ' + line.replace("$TMPL_DIR", "$SRC_DIR/install")) == 1
     assert text.count('chmod 0644 "$INSTALL_DIR/install/detect_lms.py"') == 2
 
 

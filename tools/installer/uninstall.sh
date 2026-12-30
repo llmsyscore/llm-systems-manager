@@ -187,8 +187,10 @@ if [[ "$OS" == "linux" ]]; then
      || rpm -q influxdb2 >/dev/null 2>&1; then
     INFLUX_INSTALLED=true
   fi
-  [[ -f /etc/sudoers.d/llm-systems-agent ]]   && FOUND_FILES+=("/etc/sudoers.d/llm-systems-agent")
-  [[ -f /etc/sudoers.d/llm-systems-manager ]] && FOUND_FILES+=("/etc/sudoers.d/llm-systems-manager")
+  # The rules folder can be readable by root only.
+  for f in /etc/sudoers.d/llm-systems-{agent,manager}; do
+    if [[ -f "$f" ]] || { [[ -d "${f%/*}" && ! -x "${f%/*}" ]] && $SUDO test -f "$f"; }; then FOUND_FILES+=("$f"); fi
+  done
   # The agent's root helpers, only when they carry the installer's marker line.
   for f in /usr/local/sbin/llm-{,vllm-}svcconfig-apply{,.llmsys-old}; do
     [[ -f "$f" && ! -L "$f" ]] && grep -q '^# Managed by llm-systems-agent installer' "$f" 2>/dev/null \

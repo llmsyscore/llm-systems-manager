@@ -12,7 +12,6 @@ import logging
 import math
 import os
 import pwd
-import queue as _queue_lib
 import re
 import shlex
 import shutil
@@ -24,13 +23,12 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Iterator, Optional
+from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
 import requests
 from fastapi import Header, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-import stream_pool  # type: ignore[import-not-found]  # sibling at agent root
 from _best_effort import best_effort  # type: ignore[import-not-found]  # sibling at agent root
 from _bench_replay import BenchReplayBuffer, AUTOTUNE_KEEP_TYPES  # type: ignore[import-not-found]  # sibling at agent root
 
@@ -120,7 +118,8 @@ _DL_FRAME_INTERVAL_S = 1.0
 # bar redraws arrive \n-separated (cursor-up codes stripped), not just \r.
 _DL_FRAME_RE = re.compile(r"\d+%\||[▏▎▍▌▋▊▉█]|\|\s*\d+(?:\.\d+)?\s*[KMGT]?i?B\b")
 
-_dl_queue: "_queue_lib.Queue[dict[str, Any]]" = _queue_lib.Queue(maxsize=2000)
+_dl_replay = BenchReplayBuffer(maxlen=2000, keep_types=("start", "done"))
+_dl_cond = threading.Condition()
 _dl_lock = threading.Lock()
 _dl_active = False
 _dl_proc: "Optional[subprocess.Popen]" = None
@@ -139,7 +138,8 @@ _LLAMA_VALUE_FLAGS = {
     "--chat-template", "--cors-origins", "--tools",
 }
 
-_build_queue: "_queue_lib.Queue[dict[str, Any]]" = _queue_lib.Queue(maxsize=4000)
+_build_replay = BenchReplayBuffer(maxlen=4000, keep_types=("start", "done"))
+_build_cond = threading.Condition()
 _build_lock = threading.Lock()
 _build_running = False
 
@@ -1305,14 +1305,10 @@ def _llama_all_model_gpu_layers() -> "dict[str, Optional[int]]":
 
 
 def _dl_put(msg: dict[str, Any]) -> None:
-    """Bounded enqueue; drops oldest on overflow."""
-    try:
-        _dl_queue.put_nowait(msg)
-    except _queue_lib.Full:
-        try: _dl_queue.get_nowait()
-        except _queue_lib.Empty: pass
-        try: _dl_queue.put_nowait(msg)
-        except _queue_lib.Full: pass
+    """Adds a progress event to the current run and wakes every viewer."""
+    with _dl_cond:
+        _dl_replay.append(msg)
+        _dl_cond.notify_all()
 
 
 def _llama_run_command(cmd: list, stdin_input: "Optional[bytes]" = None,
@@ -1477,10 +1473,9 @@ def _llama_queue_command(cmd: list, stdin_input: "Optional[bytes]" = None,
     with _dl_lock:
         if _dl_active:
             return False
+        with _dl_cond:
+            _dl_replay.start_run(uuid.uuid4().hex[:12])
         _dl_active = True
-    while not _dl_queue.empty():
-        try: _dl_queue.get_nowait()
-        except Exception: break
     threading.Thread(target=_llama_run_command,
                      args=(cmd, stdin_input, dry_run),
                      daemon=True).start()
@@ -1815,7 +1810,7 @@ def _root_update_cmd() -> str:
     if os.path.exists(os.path.join(inst, _PKG_STATE_MARKER)):
         if os.path.exists(_DPKG_LIST):
             return "sudo dpkg-reconfigure llm-systems-agent"
-        return f"sudo {'dnf' if shutil.which('dnf') else 'yum'} reinstall llm-systems-agent"
+        return "sudo bash -c \"$(rpm -q --qf '%{POSTIN}' llm-systems-agent)\" update 2"
     if getattr(sys, "frozen", False) and not os.path.exists(_SVCCONFIG_WRAPPER):
         return _MANUAL_BINARY_HELP
     return _ROOT_UPDATE_CMD
@@ -2828,38 +2823,18 @@ def llama_download_cancel(authorization: Optional[str] = Header(default=None)) -
 def llama_download_stream(
     authorization: Optional[str] = Header(default=None),
     token: Optional[str] = Query(default=None),
+    last_event_id: Optional[str] = Header(default=None),
 ) -> StreamingResponse:
     _require_ctx().check_stream_auth(authorization, token, "/llama/download/stream")
     _llama_check_enabled()
-
-    def generate() -> Iterator[bytes]:
-        while True:
-            try:
-                msg = _dl_queue.get(timeout=30)
-                yield f"data: {json.dumps(msg)}\n\n".encode()
-                if msg.get("type") == "done":
-                    break
-            except _queue_lib.Empty:
-                yield b'data: {"type":"keepalive"}\n\n'
-
-    if not stream_pool.POOL.try_acquire():
-        raise HTTPException(status_code=503, detail="agent at stream capacity; retry shortly")
-    return StreamingResponse(
-        stream_pool.guarded_async(generate()),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return _shared.bench_replay_sse(_dl_replay, _dl_cond, lambda: _dl_active, last_event_id)
 
 
 def _build_put(msg: dict[str, Any]) -> None:
-    """Bounded enqueue; drops oldest on overflow."""
-    try:
-        _build_queue.put_nowait(msg)
-    except _queue_lib.Full:
-        try: _build_queue.get_nowait()
-        except _queue_lib.Empty: pass
-        try: _build_queue.put_nowait(msg)
-        except _queue_lib.Full: pass
+    """Adds a progress event to the current run and wakes every viewer."""
+    with _build_cond:
+        _build_replay.append(msg)
+        _build_cond.notify_all()
 
 
 def _build_summary_rows(iplan, method: str, opts: dict, cfg, bin_cfg: str) -> list:
@@ -3078,9 +3053,8 @@ def llama_build(body: Optional[dict] = None,
             raise HTTPException(status_code=409, detail="A build is already running")
         if _switch_lock.locked():
             raise HTTPException(status_code=409, detail="A build switch is running")
-        while not _build_queue.empty():
-            try: _build_queue.get_nowait()
-            except _queue_lib.Empty: break
+        with _build_cond:
+            _build_replay.start_run(uuid.uuid4().hex[:12])
         _build_running = True
     threading.Thread(target=_llama_build_worker, args=(force,), daemon=True).start()
     return {"ok": True, "force": force}
@@ -3089,27 +3063,11 @@ def llama_build(body: Optional[dict] = None,
 def llama_build_stream(
     authorization: Optional[str] = Header(default=None),
     token: Optional[str] = Query(default=None),
+    last_event_id: Optional[str] = Header(default=None),
 ) -> StreamingResponse:
     _require_ctx().check_stream_auth(authorization, token, "/llama/build/stream")
     _llama_check_enabled()
-
-    def generate() -> Iterator[bytes]:
-        while True:
-            try:
-                msg = _build_queue.get(timeout=30)
-                yield f"data: {json.dumps(msg)}\n\n".encode()
-                if msg.get("type") == "done":
-                    break
-            except _queue_lib.Empty:
-                yield b'data: {"type":"keepalive"}\n\n'
-
-    if not stream_pool.POOL.try_acquire():
-        raise HTTPException(status_code=503, detail="agent at stream capacity; retry shortly")
-    return StreamingResponse(
-        stream_pool.guarded_async(generate()),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    return _shared.bench_replay_sse(_build_replay, _build_cond, lambda: _build_running, last_event_id)
 
 
 def llama_cache_list(authorization: Optional[str] = Header(default=None)) -> dict[str, Any]:

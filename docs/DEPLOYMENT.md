@@ -969,7 +969,7 @@ The agent can control a `llama-server` you set up on your own, as long as it run
 
 What the agent needs:
 
-- A llama-server service (a systemd unit) that the agent can restart.
+- A llama-server service (a systemd unit) that the agent can restart. The service must really run `llama-server`; see [Which service the dashboard can start and stop](#which-service-the-dashboard-can-start-and-stop).
 - Multi-model mode with a presets file, if you want to add models from the dashboard.
 - The same user for the agent and `llama-server`.
 
@@ -984,6 +984,23 @@ If the agent found your settings (port, service name, folders) but they are not 
 The agent never edits a service file that came from a package. It adds a small extra settings file under `/etc/systemd/system/<unit>.d/` instead.
 
 To set up multi-model mode by hand, start `llama-server` with `--models-preset <presets file>`, add `--metrics` so the dashboard can show usage stats, and set `LLAMA_CONFIG_INI` in the agent config to the same presets file. When you deploy a model from the dashboard, the agent adds a section for it to that file and restarts `llama-server`.
+
+### Which service the dashboard can start and stop
+
+The install script and the .deb/.rpm packages allow start and stop for one llama-server service: the one in the agent config, or the one they find. They check it when you install or update.
+
+- `llama_server.service`, the name this project uses, is always allowed.
+- Any other service must run a program named `llama-server`. The installer looks at the service's start command, at a shell script that command runs, and at the program that is running now.
+- A service that is not recognized is not allowed. This happens when the program has another name (such as `llama-server-cuda`), when the service starts it in a container or through `sudo`, when other users can change the start script, and when the service is not installed yet.
+- A service that starts `llama-server` through another program, such as a Python launcher, is recognized only while the server is running. Start the server before you update.
+
+When a service is not allowed, the installer shows a warning with its name. The dashboard still shows the server and its models, but it may not be able to start or stop the service. To fix it:
+
+1. Use the real `llama-server` program in the service's start command, for example `ExecStart=/usr/local/bin/llama-server --port 9931`.
+2. Run `sudo systemctl daemon-reload`.
+3. Run the [one-time root update](#the-one-time-root-update).
+
+If the installer cannot do the check, for example because `python3` is missing, it shows a warning and the agent keeps what it was allowed to start and stop before.
 
 ### Where the dashboard finds models
 
@@ -1000,11 +1017,20 @@ A listed model can be deployed from the dashboard once the server runs as a serv
 The install script finds these for you. Check them after a .deb or .rpm install, or when the server is not running during the install. Change them in **Admin → Agents → ⋯ → Edit agent config…**:
 
 - `LLAMA_API_URL`: the server's address, for example `http://localhost:9931` when it does not use port 8080.
-- `LLAMA_SYSTEMD_UNIT`: the service name, for example `llama-server.service`.
+- `LLAMA_SYSTEMD_UNIT`: the full service name, for example `llama-server.service`. After you change it, run the [one-time root update](#the-one-time-root-update).
 - `LLAMA_CONFIG_INI`: the presets file.
 - `HF_CLI_PATH`: the `hf` download tool, when it is installed in a virtual environment. Leave it blank to use `hf` on the path, or the built-in tool.
 
 **Updating llama.cpp** from the dashboard only works for a llama-server the agent installed (or one in a folder the agent user can write). When the server came from a package (`apt`, `dnf`) or Homebrew, or sits in a folder owned by root, **Update llama.cpp** refuses and tells you how to update it instead; nothing is changed.
+
+**Your own build script.** With `LLAMA_BUILD_METHOD: custom_script`, **Update llama.cpp** runs `/usr/local/llama-server/build-llama-cpp.sh` as root. This works only when the script, and every folder above it, belongs to root and nobody else can change them. The installer checks this when you install or update. To allow the script, run these commands and then the [one-time root update](#the-one-time-root-update):
+
+```bash
+sudo chown root:root /usr/local/llama-server /usr/local/llama-server/build-llama-cpp.sh
+sudo chmod go-w /usr/local/llama-server /usr/local/llama-server/build-llama-cpp.sh
+```
+
+If `llama-server` or the agent also creates files in that folder, such as the log or the presets file, move those files to another folder first. If you would rather not change the folder, choose another build method, for example `source` or `release_binary`.
 
 ### Updating the agent's helper
 
@@ -1018,7 +1044,11 @@ bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update
 
 If you installed the agent from the .deb package, run `sudo dpkg-reconfigure llm-systems-agent` instead.
 
-If you installed it from the .rpm package, run `sudo dnf reinstall llm-systems-agent` instead.
+If you installed it from the .rpm package, run this instead. It runs the setup steps of the installed package again; you don't need the .rpm file:
+
+```bash
+sudo bash -c "$(rpm -q --qf '%{POSTIN}' llm-systems-agent)" update 2
+```
 
 New installs and the .deb/.rpm packages already include it. Agents installed before this feature keep updating from the dashboard as before; only the actions above wait for the helper.
 
@@ -1085,7 +1115,7 @@ If vLLM was started with a key, set the same key as `VLLM_API_KEY` in **Admin �
 
 The agent sends this key to the address in its config. It also sends it to a vLLM server it found by itself when that server is a system service whose start command runs vLLM, is the service set as `VLLM_SYSTEMD_UNIT`, runs in a container started by root, or runs as root or as the agent's own user. In each case the agent first checks that this server, or its user, is what holds the port. For any other server the page asks you to press **Save** first; the key is used from then on. After the connection to a server it found is lost, the agent sends no key until it has checked the server again, usually within a few seconds. If the page asks you to set `VLLM_API_URL` instead, enter the address it shows and restart the agent.
 
-When `VLLM_API_KEY` is blank, the agent uses the key it can read from vLLM's own start command (`--api-key`) or service settings (`VLLM_API_KEY`). A key found this way is kept in memory only and is sent to the port vLLM was found on. If the agent cannot read it, or you set `VLLM_API_URL` to a different address than the one it found, set `VLLM_API_KEY` yourself.
+When `VLLM_API_KEY` is blank, the agent uses the key it can read from vLLM's own start command (`--api-key`) or service settings (`VLLM_API_KEY`). A key found this way is kept in memory only and is sent to the port vLLM was found on. A key that is set only inside a container often cannot be read. If the agent cannot read the key, or you set `VLLM_API_URL` to a different address than the one it found, set `VLLM_API_KEY` yourself.
 
 ### Start, stop and restart
 
@@ -1096,7 +1126,7 @@ The buttons are hidden when the agent cannot control the server, and the page sa
 - The service does not run vLLM directly: it starts it through a shell script, `uv run`, `conda run` or `python -u -m vllm`. Start and stop still work when the install script or the .deb/.rpm package allowed them for this service (see below).
 - The agent's helper needs a one-time root update (below).
 
-The install script and the packages allow start and stop for one vLLM service: the one in the agent config, or the one they find. They do this when you install or update. A service named in the agent config must really run vLLM; when it does not, the installer shows a warning and does not allow it. With the install script you can name the service yourself: `--vllm-unit my-vllm.service`. If you added the service later, run the [one-time root update](#the-one-time-root-update).
+The install script and the packages allow start and stop for one vLLM service: the one in the agent config, or the one they find. They do this when you install or update. A service named in the agent config must really run vLLM; when it does not, the installer shows a warning and does not allow it. With the install script you can name the service yourself: `--vllm-unit my-vllm.service`. If that service runs vLLM in a container, the installer does not save an address; the agent finds it once the container runs. If you added the service later, run the [one-time root update](#the-one-time-root-update).
 
 ### Changing the start command
 
@@ -1111,6 +1141,10 @@ The page is read-only, with the reason, when the agent cannot safely change the 
 
 Edit the service file by hand in those cases. The agent never edits a service file that came from a package; it adds a small extra settings file under `/etc/systemd/system/<unit>.d/`.
 
+### Auto-tune
+
+Auto-tune changes the start command and restarts the service, so it needs a vLLM service that the agent can control. It does not work with vLLM on macOS or in a container.
+
 ### Reading the logs
 
 **Server Log** shows the service's log. When the install script or a package finds a vLLM service, it lets the agent read that log. If you added vLLM later, the page shows a command to run once on that computer, for example `sudo usermod -aG systemd-journal llmsys`; then restart the agent.
@@ -1123,7 +1157,7 @@ The agent uses a small program owned by root to start, stop and change services.
 |---|---|
 | Install script | `bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update` |
 | .deb package | `sudo dpkg-reconfigure llm-systems-agent` |
-| .rpm package | `sudo dnf reinstall llm-systems-agent` |
+| .rpm package | `sudo bash -c "$(rpm -q --qf '%{POSTIN}' llm-systems-agent)" update 2` |
 | Binary tarball | A tarball install has no such program, so the dashboard cannot start, stop or change vLLM. Install the [.deb or .rpm agent package](#installing-from-native-packages-deb--rpm) to add it; your config is kept. |
 
 ### Setting the address by hand
@@ -1137,6 +1171,8 @@ To keep the agent from turning vLLM on, set `VLLM_AUTODETECT: false` in the agen
 ```bash
 bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update --no-vllm
 ```
+
+If you installed an agent older than v2026.12.27 with `--no-vllm`, run this command once. The older option was not saved in the config, so an update looks for vLLM again.
 
 ---
 

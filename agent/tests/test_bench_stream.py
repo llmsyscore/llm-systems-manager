@@ -82,3 +82,14 @@ def test_superseded_run_ends_stream():
         raise AssertionError("stream must stop after run supersession")
     except StopIteration:
         pass
+
+
+def test_events_written_as_the_job_ends_are_still_sent():
+    buf, cond = _make()
+
+    def is_active():
+        if not buf.records_after_seq(0):
+            buf.append({"type": "done", "ok": True})
+        return False
+    frames = list(_shared.bench_replay_iter(buf, cond, is_active, None, wait_timeout=0.01))
+    assert [_payload(f) for f in frames] == [{"type": "done", "ok": True}]

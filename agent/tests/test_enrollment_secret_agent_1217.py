@@ -69,8 +69,8 @@ def test_registration_posts_carry_the_header():
 def test_403_with_enrollment_code_logs_the_fix():
     body = _extract("registry_register_blocking")
     assert 'err_body.get("code") == "enrollment_secret"' in body
-    assert "sudo bash install.sh --mode 5 -- --update --no-pull --enrollment-secret <secret>" in body
-    assert "/install/install.sh" not in body
+    assert "bash <(curl -fsSL https://get.llmsysmanager.com/install.sh) --mode 5 -- --update --enrollment-secret <secret>" in body
+    assert "--no-pull" not in body
 
 
 def test_heartbeat_never_stores_a_secret_and_approval_discards_it():

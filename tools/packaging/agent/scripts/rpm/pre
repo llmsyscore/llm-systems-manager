@@ -7,6 +7,7 @@ else
     echo "llm-systems-agent: WARNING — non-package install state present:$hits (#416)" >&2
   fi
 fi
+llmsys_agent_drop_install_link
 llmsys_agent_stash_prev_version
 
 exit 0

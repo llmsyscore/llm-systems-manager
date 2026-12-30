@@ -276,8 +276,7 @@ def shells(users, monkeypatch):
     monkeypatch.setattr(terminal.agent_registry, "agent_request", agent_request)
     monkeypatch.setattr(terminal.agent_registry, "load_agents",
                         lambda: {"agents": {"a" * 32: {"agent_id": "a" * 32, "hostname": "h", "token": "t"}}})
-    monkeypatch.setattr(terminal, "_to_close", {})
-    monkeypatch.setattr(terminal, "_CLOSE_RETRY_S", 0.01)
+    monkeypatch.setattr(terminal._closer, "retry_s", 0.01)
     monkeypatch.setattr(terminal, "_term_owner", type(terminal._term_owner)())
     monkeypatch.setattr(terminal, "_term_entry", {})
     return calls
@@ -322,17 +321,17 @@ def test_a_failed_close_is_tried_again(users, shells, monkeypatch, failure):
     monkeypatch.setattr(terminal.agent_registry, "agent_request", flaky)
     users.set_disabled("ann", True)
     assert oc.check() == 1
-    assert wait_until(lambda: not terminal._to_close)
+    assert wait_until(terminal._closer.idle)
     assert tries == [f"/terminal/close/{sid}"] * 3 and sid not in terminal._term_owner
 
 
 def test_closing_gives_up_in_the_end(users, shells, monkeypatch):
     sid = new_shell(sign_in("ann"))
-    monkeypatch.setattr(terminal, "_CLOSE_GIVE_UP_S", 0.05)
+    monkeypatch.setattr(terminal._closer, "give_up_s", 0.05)
     monkeypatch.setattr(terminal.agent_registry, "agent_request", lambda *_a, **_k: (None, [], "down"))
     users.set_disabled("ann", True)
     assert oc.check() == 1
-    assert wait_until(lambda: not terminal._to_close) and sid not in terminal._term_owner
+    assert wait_until(terminal._closer.idle) and sid not in terminal._term_owner
 
 
 def test_an_own_password_change_keeps_this_browsers_shells(users, shells):

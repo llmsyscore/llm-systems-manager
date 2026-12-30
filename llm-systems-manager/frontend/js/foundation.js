@@ -1809,7 +1809,7 @@ function _accountPasswordDialog() {
       </label>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button id="apCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">Cancel</button>
-        <button id="apSave" disabled style="background:var(--accent);color:#fff;border:1px solid var(--border);border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">Save</button>
+        <button id="apSave" disabled style="background:var(--accent);color:var(--on-accent);border:1px solid var(--border);border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">Save</button>
       </div>`;
     overlay.appendChild(box);
     document.body.appendChild(overlay);

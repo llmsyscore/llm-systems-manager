@@ -19,6 +19,7 @@ from typing import Optional
 _SINGLE_MODEL_FLAGS = ("-m", "--model", "-hf", "-hfr", "--hf-repo", "-mu", "--model-url")
 _ROUTER_FLAGS = ("--models-preset", "--models-dir")
 _ENV_MODEL_KEYS = ("LLAMA_ARG_MODEL", "LLAMA_ARG_HF_REPO")
+_AGENT_UNITS = ("llm-systems-agent.service",)
 _SHOW_PROPS = "FragmentPath,DropInPaths,User,ExecStart,Environment,EnvironmentFiles,LoadState,ActiveState"
 
 
@@ -230,6 +231,7 @@ def _stopped_unit(run, prefer: str = "") -> tuple:
         return "", {}, []
     names = [ln.split()[0] for ln in (getattr(res, "stdout", "") or "").splitlines() if ln.split()]
     names = ([prefer] if prefer else []) + [n for n in names if "llama" in n.lower() and n != prefer]
+    names = [n for n in names if n not in _AGENT_UNITS]
     for name in names:
         props = _systemctl_show(name, run)
         exec_start = props.get("ExecStart", "")
@@ -261,7 +263,7 @@ def detect(cfg_port: Optional[int] = None, *, proc_root: str = "/proc",
     info = []
     for pid, base, argv, binary in procs:
         unit = _unit_from_cgroup(_read(os.path.join(base, "cgroup")))
-        info.append((pid, base, argv, binary, unit))
+        info.append((pid, base, argv, binary, "" if unit in _AGENT_UNITS else unit))
     pick = None
     if cfg_port is not None:
         for it in info:

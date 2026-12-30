@@ -121,7 +121,7 @@ def _pkg_swap_setup(tmp_path):
         (inst / pkg / "old.py").write_text("old")
     user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
     group = subprocess.run(["id", "-gn"], capture_output=True, text=True).stdout.strip()
-    script = ("set -e\nSUDO=\"\"\n"
+    script = ("set -e\nSUDO=\"\"\n_run_as() { shift; \"$@\"; }\n"
               f'SRC_DIR="{src}"\nINSTALL_DIR="{inst}"\n'
               f'USER_ARG="{user}"\nUSER_GROUP="{group}"\n'
               + _pkg_swap_loop() + "\n")
@@ -172,7 +172,7 @@ def test_py_swap_survives_failed_copy(tmp_path):
     os.chmod(binroot / "cp", 0o755)
     user = subprocess.run(["id", "-un"], capture_output=True, text=True).stdout.strip()
     group = subprocess.run(["id", "-gn"], capture_output=True, text=True).stdout.strip()
-    script = ("set -e\nSUDO=\"\"\n"
+    script = ("set -e\nSUDO=\"\"\n_run_as() { shift; \"$@\"; }\n"
               f'SRC_DIR="{src}"\nINSTALL_DIR="{inst}"\n'
               f'USER_ARG="{user}"\nUSER_GROUP="{group}"\n'
               + _py_swap_loop() + "\n")

@@ -825,7 +825,7 @@ function _adminHoldDialog(name) {
       <input id="ahReason" type="text" maxlength="200" placeholder="optional" style="${field}margin-bottom:16px;">
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button id="ahCancel" style="background:var(--bg-card-alt);color:var(--fg);${btn}">Cancel</button>
-        <button id="ahOk" style="background:var(--accent);color:#fff;font-weight:500;${btn}">Put on hold</button>
+        <button id="ahOk" style="background:var(--accent);color:var(--on-accent);font-weight:500;${btn}">Put on hold</button>
       </div>`;
     overlay.appendChild(box);
     document.body.appendChild(overlay);
@@ -1484,7 +1484,7 @@ function _adminBackupPasswordPrompt({title, intro, minLen, confirm, allowBlank})
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
         <button id="bpwCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">Cancel</button>
-        <button id="bpwOk" style="background:var(--accent);color:#fff;border:1px solid var(--border);
+        <button id="bpwOk" style="background:var(--accent);color:var(--on-accent);border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">${confirm}</button>
       </div>`;
     overlay.appendChild(box);
@@ -1545,7 +1545,7 @@ function _adminBackupFilePrompt({title, intro}) {
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:14px;">
         <button id="bfpCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">Cancel</button>
-        <button id="bfpOk" style="background:var(--accent);color:#fff;border:1px solid var(--border);
+        <button id="bfpOk" style="background:var(--accent);color:var(--on-accent);border:1px solid var(--border);
           border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">Preview</button>
       </div>`;
     overlay.appendChild(box);
@@ -1707,7 +1707,7 @@ function _themedConfirm({ title, bodyHtml, confirmLabel = 'OK', cancelLabel = 'C
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">${cancelLabel}</button>
         ${altLabel ? `<button id="tcAlt" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">${altLabel}</button>` : ''}
-        <button id="tcConfirm" style="background:${confirmBg};color:#fff;border:1px solid var(--border);
+        <button id="tcConfirm" style="background:${confirmBg};color:${danger ? '#fff' : 'var(--on-accent)'};border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">${confirmLabel}</button>
       </div>`;
     overlay.appendChild(box);
@@ -1749,7 +1749,7 @@ function _themedAlert({ title, bodyHtml, okLabel = 'OK', danger = false, dismiss
       <div style="font-size:1.05em;font-weight:600;margin-bottom:10px;color:var(--fg);">${title}</div>
       <div style="font-size:0.88em;color:var(--fg);margin-bottom:18px;line-height:1.5;white-space:pre-wrap;">${bodyHtml}</div>
       <div style="display:flex;justify-content:flex-end;gap:8px;">
-        <button id="taOk" style="background:${okBg};color:#fff;border:1px solid var(--border);
+        <button id="taOk" style="background:${okBg};color:${danger ? '#fff' : 'var(--on-accent)'};border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">${okLabel}</button>
       </div>`;
     overlay.appendChild(box);
@@ -1793,7 +1793,7 @@ function _themedPrompt({ title, bodyHtml = '', value = '', placeholder = '', con
       <div style="display:flex;justify-content:flex-end;gap:8px;">
         <button id="tpCancel" style="background:var(--bg-card-alt);color:var(--fg);border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;">${cancelLabel}</button>
-        <button id="tpConfirm" style="background:var(--accent);color:#fff;border:1px solid var(--border);
+        <button id="tpConfirm" style="background:var(--accent);color:var(--on-accent);border:1px solid var(--border);
                 border-radius:5px;padding:7px 16px;cursor:pointer;font-size:0.88em;font-weight:500;">${confirmLabel}</button>
       </div>`;
     overlay.appendChild(box);

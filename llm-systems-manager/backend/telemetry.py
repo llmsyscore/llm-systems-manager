@@ -562,6 +562,7 @@ def _allow_crash(data_dir: Path, h: str, now: Optional[float] = None) -> bool:
 
 def _post(url: str, body: bytes, timeout: float):
     """One HTTPS POST. Uses the companion's pinned session when importable, else urllib."""
+    headers = {"Content-Type": "application/json", "User-Agent": "llm-systems-manager"}
     try:
         import companion  # pinned adapter: public address only, no proxies, no redirects
     except ImportError:
@@ -569,14 +570,11 @@ def _post(url: str, body: bytes, timeout: float):
     if companion is not None:
         session = companion._push_session(url)
         try:
-            return session.post(url, data=body, headers={"Content-Type": "application/json"},
-                                timeout=timeout)
+            return session.post(url, data=body, headers=headers, timeout=timeout)
         finally:
             session.close()
     import urllib.request
-    req = urllib.request.Request(url, data=body, method="POST",
-                                 headers={"Content-Type": "application/json",
-                                          "User-Agent": "llm-systems-manager"})
+    req = urllib.request.Request(url, data=body, method="POST", headers=headers)
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.ProxyHandler({}))
     opener.add_handler(urllib.request.HTTPSHandler())

@@ -7,8 +7,8 @@
   --scheme: dark;
   --bg: #0a0a0b; --bg-card: #131315; --bg-card-alt: #1b1b1e; --bg-elev: #1b1b1e; --bg-tabnav: #0a0a0b;
   --border: #232327; --border-soft: #26262b; --border-strong: #2e2e33;
-  --fg: #ededee; --fg-muted: #b4b4b9; --fg-dim: #7c7c84; --fg-faint: #62626b;
-  --accent: #3987e5; --accent-2: #14b8a6; --ok: #22c55e; --warn: #eab308; --crit: #ef4444; --note: #eab308;
+  --fg: #ededee; --fg-muted: #b4b4b9; --fg-dim: #9c9ca5; --fg-faint: #86868f;
+  --accent: #4c95ea; --accent-2: #14b8a6; --ok: #22c55e; --warn: #eab308; --crit: #ef4444; --note: #eab308;
 }
 :root[data-theme="light"] {
   --scheme: light;
@@ -19,7 +19,7 @@
   --ok-text: #136c34; --warn-text: #854d0e; --crit-text: #b91c1c; --note-text: #854d0e;
 }
 :root {
-  --ok-text: var(--ok); --warn-text: var(--warn); --crit-text: var(--crit); --note-text: var(--note);
+  --ok-text: var(--ok); --warn-text: var(--warn); --crit-text: #f36a6a; --note-text: var(--note);
   --font-sans: 'IBM Plex Sans', 'Segoe UI', system-ui, -apple-system, sans-serif;
   --font-mono: 'IBM Plex Mono', ui-monospace, Menlo, Consolas, monospace;
 }
@@ -29,7 +29,7 @@
 html { color-scheme: var(--scheme); }
 body { background: var(--bg); color: var(--fg); font-family: var(--font-sans); margin: 0; font-size: 14px; font-feature-settings: "tnum"; }
 button, select, input, textarea { font-family: inherit; }
-:where(:root[data-theme="light"]) ::placeholder { color: var(--fg-dim); opacity: 1; }
+::placeholder { color: var(--fg-dim); opacity: 1; }
 a { color: var(--accent); }
 [hidden] { display: none !important; }
 
@@ -93,7 +93,7 @@ a { color: var(--accent); }
 .mcbtn-ghost.crit:hover { background: color-mix(in srgb, var(--crit) 10%, transparent); }
 .mcbtn-sm { padding: 4px 10px; font-size: 12px; border-radius: 6px; }
 .mcbtn .ic { color: var(--fg-faint); font-size: 11px; }
-.mcbtn-pri .ic { color: var(--bg); opacity: .7; }
+.mcbtn-pri .ic { color: var(--bg); }
 .ib { position: relative; width: 26px; height: 26px; padding: 0; border-radius: 6px; background: transparent; border: 1px solid transparent; color: var(--fg-dim); font-size: 13px; font-family: var(--font-mono); line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; transition: color .12s, background .12s, border-color .12s; }
 .ib:hover { color: var(--fg); background: var(--bg-card-alt); border-color: var(--border-strong); }
 .ib:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }

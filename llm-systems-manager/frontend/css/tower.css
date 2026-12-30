@@ -215,7 +215,7 @@ body.tw-docked #eventsTab, body.tw-docked #toolsTab, body.tw-docked #adminTab { 
 /* ---------- action cards ---------- */
 #towerAside .act:not(.tick) { border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border-strong)); border-radius: 9px; padding: 10px 12px; display: grid; gap: 6px; background: color-mix(in srgb, var(--accent) 6%, var(--bg-card)); margin: 6px 0; }
 #towerAside .act .eyebrow { font: 500 10.5px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent); }
-#towerAside .act.running { border-color: var(--border); background: var(--bg-card); opacity: .7; }
+#towerAside .act.running { border-color: var(--border-strong); border-style: dashed; background: var(--bg-card); }
 #towerAside .act.running .eyebrow { color: var(--fg-muted); }
 #towerAside .sug.hi { border-color: color-mix(in srgb, var(--accent) 55%, var(--border-strong)); color: var(--accent); }
 #towerAside .act h4 { margin: 0; font-size: 13.5px; font-weight: 600; color: var(--fg); }

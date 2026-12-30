@@ -1,4 +1,4 @@
-// #1564: text colours reach WCAG 4.5:1 in the Light theme, on the page, on cards and on tinted badges.
+// #1564, #1572: text colours reach WCAG 4.5:1 in the Light and Dark themes, on the page, on cards and on tinted badges.
 import { describe, it, expect } from "vitest";
 import { readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
@@ -12,22 +12,20 @@ const list = (dir, ext) => readdirSync(dir, { recursive: true }).map(String)
   .filter(f => f.endsWith(ext) && !f.includes("node_modules") && !f.includes("vendor"));
 const strip = css => css.replace(/\/\*[\s\S]*?\*\//g, "");
 
-// Token map of the Light theme: bare :root blocks, then the light override block.
-function lightTokens(...sheets) {
-  const root = {}, light = {};
+// Token map of one theme: bare :root blocks, then that theme's override block.
+function themeTokens(theme, ...sheets) {
+  const root = {}, over = {};
   for (const sheet of sheets) {
     for (const m of strip(sheet).matchAll(/:root(?:,\s*:root\[data-theme="dark"\])?(\[data-theme="(\w+)"\])?\s*\{([^}]*)\}/g)) {
-      if (m[2] && m[2] !== "light") continue;
+      if (m[2] && m[2] !== theme) continue;
       for (const d of m[3].split(";")) {
         const t = d.match(/^\s*(--[\w-]+)\s*:\s*(.+?)\s*$/s);
-        if (t) (m[2] ? light : root)[t[1]] = t[2];
+        if (t) (m[2] ? over : root)[t[1]] = t[2];
       }
     }
   }
-  return { ...root, ...light };
+  return { ...root, ...over };
 }
-const MANAGER = lightTokens(srcFile("kit/kit.css"), srcFile("css/base.css"));
-const ALARM = lightTokens(readFileSync(path.join(AE, "css/main.css"), "utf8"));
 
 function splitTop(s) {
   const out = []; let d = 0, cur = "";
@@ -87,30 +85,33 @@ function lowRules(css, t) {
   return low;
 }
 
-describe("light theme text contrast (#1564)", () => {
+describe.each(["light", "dark"])("%s theme text contrast (#1564, #1572)", theme => {
+  const MANAGER = themeTokens(theme, srcFile("kit/kit.css"), srcFile("css/base.css"));
+  const ALARM = themeTokens(theme, readFileSync(path.join(AE, "css/main.css"), "utf8"));
   const TEXT = {
     manager: [MANAGER, ["--fg", "--fg-muted", "--fg-dim", "--fg-faint", "--muted", "--accent", "--accent-2", "--good-text", "--warn-text", "--bad-text"]],
     "alarm engine": [ALARM, ["--fg", "--fg-muted", "--fg-dim", "--fg-faint", "--accent", "--accent-2", "--ok-text", "--warn-text", "--crit-text", "--note-text"]],
   };
   for (const [name, [t, tokens]] of Object.entries(TEXT)) {
-    it(`${name} text tokens reach 4.5:1 on the page and on cards`, () => {
-      for (const tok of tokens) for (const under of ["--bg", "--bg-card"]) {
+    it(`${name} ${theme} text tokens reach 4.5:1 on the page and on cards`, () => {
+      const unders = theme === "dark" ? ["--bg", "--bg-card", "--bg-elev"] : ["--bg", "--bg-card"];
+      for (const tok of tokens) for (const under of unders) {
         const back = paint(`var(${under})`, t, null);
         expect(ratio(paint(`var(${tok})`, t, back), back), `${tok} on ${under}`).toBeGreaterThanOrEqual(4.5);
       }
     });
   }
   for (const f of list(path.join(FRONT, "css"), ".css")) {
-    it(`css/${f} rules with a background reach 4.5:1`, () => {
+    it(`css/${f} ${theme} rules with a background reach 4.5:1`, () => {
       expect(lowRules(readFileSync(path.join(FRONT, "css", f), "utf8"), MANAGER)).toEqual([]);
     });
   }
   for (const f of list(path.join(AE, "css"), ".css")) {
-    it(`alarm engine css/${f} rules with a background reach 4.5:1`, () => {
+    it(`alarm engine css/${f} ${theme} rules with a background reach 4.5:1`, () => {
       expect(lowRules(readFileSync(path.join(AE, "css", f), "utf8"), ALARM)).toEqual([]);
     });
   }
-  it("status text reaches 4.5:1 on a 16% tint of its own colour", () => {
+  it(`${theme} status text reaches 4.5:1 on a 16% tint of its own colour`, () => {
     for (const [text, tint] of [["--good-text", "--ok"], ["--warn-text", "--warn"], ["--bad-text", "--crit"], ["--accent", "--accent"], ["--muted", "--muted"]]) {
       for (const under of ["--bg", "--bg-card"]) {
         const back = paint(`color-mix(in srgb, var(${tint}) 16%, transparent)`, MANAGER, paint(`var(${under})`, MANAGER, null));
@@ -118,10 +119,18 @@ describe("light theme text contrast (#1564)", () => {
       }
     }
   });
+});
+
+describe("text colour usage (#1564)", () => {
+  it("dialog buttons on the accent colour use its text colour, not white", () => {
+    const hits = list(path.join(FRONT, "js"), ".js").flatMap(f => readFileSync(path.join(FRONT, "js", f), "utf8").split("\n")
+      .flatMap((line, i) => /background: ?(?:var\(--accent\)|\$\{\w+Bg\}); ?color: ?#fff/.test(line) ? [`${f}:${i + 1}`] : []));
+    expect(hits).toEqual([]);
+  });
 
   it("placeholder text uses the helper-text colour at full opacity", () => {
     for (const css of [srcFile("css/base.css"), readFileSync(path.join(AE, "css/main.css"), "utf8")]) {
-      expect(css).toContain(':where(:root[data-theme="light"]) ::placeholder { color: var(--fg-dim); opacity: 1; }');
+      expect(strip(css)).toMatch(/^[ \t]*::placeholder \{ color: var\(--fg-dim\); opacity: 1; \}/m);
     }
   });
 

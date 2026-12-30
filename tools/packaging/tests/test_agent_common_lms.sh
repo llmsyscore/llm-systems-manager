@@ -10,9 +10,9 @@ ok() { echo "ok   $1"; }
 bad() { echo "FAIL $1"; fails=$((fails + 1)); }
 
 export LLMSYS_TEST_ROOT="$T/root"
-mkdir -p "$T/root/opt/llm-systems-agent/install" "$T/root/etc/sudoers.d" "$T/root/usr/local/sbin"
-A="$T/root/opt/llm-systems-agent"
-cp "$REPO/agent/agent_config.yaml.example" "$A/"
+mkdir -p "$T/root/opt/llm-systems-agent" "$T/root/usr/share/llm-systems-agent" "$T/root/etc/sudoers.d" "$T/root/usr/local/sbin"
+S="$T/root/usr/share/llm-systems-agent"
+cp "$REPO/agent/agent_config.yaml.example" "$S/"
 # shellcheck source=../agent/scripts/common.sh
 . "$REPO/tools/packaging/agent/scripts/common.sh"
 set +e
@@ -32,7 +32,7 @@ getent() {
 
 # Writes a fake detect_lms.py that prints the given LMS_DETECTED_* lines.
 fake_detector() {
-  printf 'print(%s)\n' "$(python3 -c 'import sys; print(repr(sys.argv[1]))' "$1")" > "$A/install/detect_lms.py"
+  printf 'print(%s)\n' "$(python3 -c 'import sys; print(repr(sys.argv[1]))' "$1")" > "$S/detect_lms.py"
 }
 
 write_config_sets_lms_keys() {

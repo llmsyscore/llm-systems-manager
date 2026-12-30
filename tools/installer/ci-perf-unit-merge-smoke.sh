@@ -4,7 +4,8 @@
 # /etc/systemd/system/performance.service and powersave.service:
 #   1. install over an old-shape unit with operator edits: merged, backup, daemon-reload
 #   2. --update with an unchanged upstream: no-op, no new backup
-#   3. --update with a changed upstream example: 3-way merge keeps operator lines
+#   3. --update with a changed example: the installer's own copy counts, not the fetched one,
+#      and the merge keeps operator lines
 #   4. --from-self-update as the agent user: reports only, unit untouched
 #   5. root --update afterwards applies what the self-update reported
 # The stub serves /api/agents (reachability + collision check) and
@@ -85,6 +86,11 @@ stage_upstream() {
   "$mut" "$tree/agent/install/examples/performance.service"
   tar -C "$tree" -czf "$WORK/stub/agent.tar.gz" agent
 }
+# newer_installer MUTATOR — gives the installer in $REPO the same edited performance example.
+newer_installer() {
+  cp "$CHECKOUT/agent/install/examples/performance.service" "$EXAMPLE"
+  "$1" "$EXAMPLE"
+}
 mut_none() { :; }
 mut_v2() {
   sed -i 's/^# This is a STARTING POINT\. Tune it for your hardware:/# This is a STARTING POINT (v2). Tune it for your hardware:/' "$1"
@@ -153,9 +159,12 @@ grep -qF "= $SAVE unchanged" "$LOG" || fail "powersave.service was not reported 
 assert_operator_lines
 pass "update with an unchanged upstream is a no-op"
 
-# ── 3. update with a changed upstream example: 3-way merge ───────────────────
+# ── 3. update with a changed example: merged into the unit ───────────────────
 echo "── 3. --update, upstream example v2"
 stage_upstream mut_v2
+bash "$INSTALL_SH" --update </dev/null >"$LOG" 2>&1 || fail "update (v2 fetched only) exited non-zero"
+grep -qF "= $PERF unchanged" "$LOG" || fail "the unit was merged with the fetched example, not the installer's own"
+newer_installer mut_v2
 bash "$INSTALL_SH" --update </dev/null >"$LOG" 2>&1 || fail "update (v2) exited non-zero"
 grep -qE "merged /etc/systemd/system/performance.service" "$LOG" || fail "v2 update did not report a merge"
 unit_has "# ExecStart=/usr/bin/echo ci-upstream-v2" || fail "new upstream example line missing"
@@ -168,8 +177,9 @@ pass "changed upstream merged in, operator lines intact, backup written"
 # ── 4. self-update as the agent user: reports, never writes ──────────────────
 echo "── 4. --from-self-update as $AGENT_USER, upstream example v3"
 stage_upstream mut_v3
-# src/ is wiped after every update, so the self-update runs the checkout's installer (the
-# fetch repopulates src/agent and the merge reads the fetched example).
+# src/ is wiped after every update, so the self-update runs the checkout's installer, whose
+# own example is the one the merge reads.
+newer_installer mut_v3
 # shellcheck disable=SC2024  # the log lives in root's work dir on purpose; the redirect is root's
 sudo -u "$AGENT_USER" LLMSYS_ALLOW_INSECURE_UPDATE=1 bash "$INSTALL_SH" \
   --from-self-update </dev/null >"$LOG" 2>&1 || fail "self-update exited non-zero"

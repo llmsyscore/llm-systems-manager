@@ -1166,18 +1166,46 @@ def _agent_stream_key(agent_id: str) -> bytes:
     return _hmac.new(sub, agent_id.encode(), hashlib.sha256).digest()
 
 
-def _sign_stream_token(key: bytes, agent_id: str, path: str, ttl: "int | None") -> str:
-    if ttl is None:
-        ttl = _deps.settings.manager.security.stream_token_ttl_s
-    expiry = int(time.time()) + ttl
+def _stream_expiry(ttl: "int | None") -> int:
+    return int(time.time()) + (_deps.settings.manager.security.stream_token_ttl_s if ttl is None else ttl)
+
+
+def _sign_stream_token(key: bytes, agent_id: str, path: str, ttl: "int | None",
+                       expiry: "int | None" = None) -> str:
+    if expiry is None:
+        expiry = _stream_expiry(ttl)
     msg = f"{agent_id}|{path}|{expiry}".encode()
     sig = _hmac.new(key, msg, hashlib.sha256).hexdigest()
     return f"{expiry}.{sig}"
 
 
+# (agent_id, path, expiry) of every stream token that has not expired.
+_issued: "set[tuple[str, str, int]]" = set()
+_issued_lock = threading.Lock()
+_EXPIRY_SLACK_S = 60
+# The direct_streams module, set by the manager; without it no stream link is remembered.
+stream_links: Any = None
+
+
 def issue_stream_token(agent_id: str, path: str, ttl: "int | None" = None) -> str:
-    """Browser->agent stream token, signed with that agent's own stream key."""
-    return _sign_stream_token(_agent_stream_key(agent_id), agent_id, path, ttl)
+    """Browser->agent stream token, signed with that agent's own stream key. The same sign-in may get
+    the same token again; no two sign-ins share one."""
+    first = _stream_expiry(ttl)
+    if stream_links is not None:
+        known = stream_links.reuse(agent_id, path, first - int(time.time()))
+        if known:
+            return known
+    with _issued_lock:
+        now = time.time()
+        _issued.difference_update([k for k in _issued if k[2] < now])
+        expiry = next((e for e in range(first, first + _EXPIRY_SLACK_S) if (agent_id, path, e) not in _issued), None)
+        if expiry is None:
+            raise RuntimeError("too many stream links requested at once")
+        _issued.add((agent_id, path, expiry))
+    token = _sign_stream_token(_agent_stream_key(agent_id), agent_id, path, ttl, expiry)
+    if stream_links is not None:
+        stream_links.track(agent_id, path, token)
+    return token
 
 
 def handoff_key() -> bytes:
@@ -2085,6 +2113,8 @@ def _agents_heartbeat():
         llama_state = body.get("llama_state")
         if agent["agent_id"] == default_agent_id_for("llama") and llama_state in ("awake", "sleeping"):
             _deps.set_llama_awake(llama_state == "awake")
+    if stream_links is not None:
+        stream_links.agent_seen(agent["agent_id"], body.get("boot"), body.get("open_links"))
 
     desc = agent.get("description") or ""
     log.info(

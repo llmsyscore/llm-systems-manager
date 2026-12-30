@@ -13,6 +13,7 @@ REPO_ROOT="$(cd "$HERE/../.." && pwd)"
 
 PKG_NAME="llm-systems-agent"
 AGENT_DIR="/opt/llm-systems-agent"
+SHARE_DIR="/usr/share/llm-systems-agent"
 RUN_USER="llmsys"
 PKG_URL="https://github.com/llmsyscore/llm-systems-manager"
 PKG_LICENSE="AGPL-3.0"
@@ -66,12 +67,18 @@ STAGE="$WORK/stage"
 mkdir -p "$STAGE$AGENT_DIR" "$STAGE/usr/lib/systemd/system" "$OUT_DIR"
 
 install -m 0755 "$BINARY" "$STAGE$AGENT_DIR/llm-systems-agent"
-# Llama-server, LM Studio and vLLM detectors and the privilege templates the maintainer scripts use.
-install -d -m 0755 "$STAGE$AGENT_DIR/install"
-for f in detect_llama.py detect_lms.py detect_vllm.py llm-svcconfig-apply.sh.tmpl llm-systems-agent.sudoers.tmpl; do
+# Llama-server, LM Studio and vLLM detectors: one copy the agent imports, one the maintainer scripts run.
+# The privilege templates and the example config the scripts read are beside that second copy.
+install -d -m 0755 "$STAGE$AGENT_DIR/install" "$STAGE$SHARE_DIR"
+for f in detect_llama.py detect_lms.py detect_vllm.py; do
   install -m 0644 "$REPO_ROOT/agent/install/$f" "$STAGE$AGENT_DIR/install/$f"
+  install -m 0644 "$REPO_ROOT/agent/install/$f" "$STAGE$SHARE_DIR/$f"
+done
+for f in llm-svcconfig-apply.sh.tmpl llm-systems-agent.sudoers.tmpl; do
+  install -m 0644 "$REPO_ROOT/agent/install/$f" "$STAGE$SHARE_DIR/$f"
 done
 install -m 0644 "$REPO_ROOT/agent/agent_config.yaml.example" "$STAGE$AGENT_DIR/agent_config.yaml.example"
+install -m 0644 "$REPO_ROOT/agent/agent_config.yaml.example" "$STAGE$SHARE_DIR/agent_config.yaml.example"
 
 # Renders the binary unit template's ${AGENT_*} tokens with package defaults.
 python3 - "$REPO_ROOT/agent/install/llm-systems-agent-binary.service.tmpl" \

@@ -412,7 +412,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # python3 >= 3.11 check (tomllib)
 python_ok() {
   have python3 || return 1
-  python3 - <<'PYEOF' >/dev/null 2>&1
+  python3 -I - <<'PYEOF' >/dev/null 2>&1
 import sys
 sys.exit(0 if sys.version_info >= (3, 11) else 1)
 PYEOF
@@ -1684,7 +1684,7 @@ telemetry_write_answers() {
   local tb=false hb=false
   [[ "$2" == "1" ]] && tb=true
   [[ "$3" == "1" ]] && hb=true
-  ${SUDO:-} python3 - "$1" "$tb" "$hb" <<'PYEOF'
+  ${SUDO:-} python3 -I - "$1" "$tb" "$hb" <<'PYEOF'
 import os, re, secrets, stat, sys
 
 def sub_bool_in_section(text, section, key, new_value):

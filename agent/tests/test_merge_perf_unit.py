@@ -210,10 +210,10 @@ def test_shipped_examples_merge_cleanly_from_the_pre_966_shape():
 def test_installer_drives_the_merge_helper():
     text = _INSTALL_SH.read_text()
     assert text.count("\n    _merge_perf_units install\n") == 1 and text.count("\n  _merge_perf_units update\n") == 1
-    # The update call happens before src/ is wiped, so the staged example is still there.
-    assert text.index("_merge_perf_units update") < text.index('$SUDO find "$REPO_DIR_FOR_UPDATE" -mindepth 1')
+    # The update call happens before src/ is wiped, with the installer's own example.
+    assert text.index("_merge_perf_units update") < text.index('find "$REPO_DIR_FOR_UPDATE" -mindepth 1')
     assert "--verbose)      VERBOSE=true; shift ;;" in text
-    assert "PERF_BASE_DIR" in text and "override.conf" not in Path(_SCRIPT).read_text()
+    assert "override.conf" not in Path(_SCRIPT).read_text()
 
 
 def _run_step7(tmp_path, **env) -> subprocess.CompletedProcess:
@@ -226,7 +226,7 @@ def _run_step7(tmp_path, **env) -> subprocess.CompletedProcess:
     mode = "install" if env.pop("INSTALL_PERF_UNITS", "false") == "true" else "update"
     env.pop("DO_UPDATE", None)
     defaults = dict(AGENT_OS="linux", FORCE_OVERWRITE_PERF="false", VERBOSE="false",
-                    FROM_SELF_UPDATE="false", PERF_BASE_DIR="", INSTALL_DIR="/opt/agent",
+                    FROM_SELF_UPDATE="false", INSTALL_DIR="/opt/agent",
                     SUDO="", PYTHON3=sys.executable, TMPL_DIR=str(_AGENT / "install"))
     defaults.update(env)
     prelude = "set -euo pipefail\n" + "".join(f"{k}={v!r}\n" for k, v in defaults.items())

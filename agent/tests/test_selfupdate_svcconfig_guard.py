@@ -179,6 +179,12 @@ def test_proceeds_with_notice_when_helper_meets_min_version(tmp_path):
     assert "root helper on this computer is v2" in r.stdout and "--update" in r.stdout
 
 
+def test_notice_for_a_newer_helper_does_not_name_the_old_reason(tmp_path):
+    r = _run(have_ver=3, want_ver=4, min_ver=2, tmp_path=tmp_path)
+    assert _proceeded(r) and "multi-model" not in r.stdout
+    assert "root helper on this computer is v3 (newest v4)" in r.stdout and "--mode 5 -- --update" in r.stdout
+
+
 def test_aborts_below_min_version(tmp_path):
     assert _aborted(_run(have_ver=1, want_ver=3, min_ver=2, tmp_path=tmp_path))
 

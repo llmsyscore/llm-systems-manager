@@ -59,6 +59,7 @@ def _script(tmp_path: Path, fake: str, body: str, pre: str) -> list:
         "_user_exists() { case \"$1\" in vllm|ana|llama|llmsys|root|0|1000) ;; *) return 1 ;; esac; }",
         "systemctl() { return 1; }", "_vllm_rule_installed() { return 1; }",
         "_granted_vllm_unit() { :; }", "_root_helper_ours() { return 1; }",
+        "BUILD_SCRIPT=/none/build.sh; _only_root_can_change() { return 1; }; _build_script_notice() { :; }",
         "usermod() { echo \"usermod $*\" >> \"$CALLS\"; }",
         "_ok() { echo \"ok: $*\"; }", "_warn() { echo \"warn: $*\"; }",
         *(_func(f) for f in FUNCS), pre, body,
@@ -137,8 +138,8 @@ def _privileges(tmp_path: Path, out: str, look: str = "_detect_vllm") -> dict:
         f'install() {{ [[ "$*" == *" -d "* || "$1" == -d ]] || cp "${{@: -2:1}}" "{placed}/$(basename "${{@: -1}}")"; }}',
         f'mv() {{ command mv -f "{placed}/$(basename "$2")" "{placed}/$(basename "$3")"; }}',
         "_root_helpers_copy() { :; }",
-        *(_func(f) for f in ("_resolved_llama_unit", "_subst_tokens", "_install_root_file", "_install_svcconfig_helper",
-                             "_render_sudoers", "_apply_sudoers_and_wrapper"))]),
+        *(_func(f) for f in ("_resolved_llama_unit", "_choose_llama_rights", "_subst_tokens", "_install_root_file",
+                             "_install_svcconfig_helper", "_render_sudoers", "_apply_sudoers_and_wrapper"))]),
         f"{look}\n_apply_sudoers_and_wrapper\n_grant_vllm_journal_access")
     return {f.name: f.read_text() for f in placed.iterdir()}
 
@@ -768,7 +769,7 @@ def _apply_with_failure(tmp_path: Path, step: str, broken: "str | tuple", rule: 
     for f in ("llm-systems-agent.sudoers.tmpl", "llm-svcconfig-apply.sh.tmpl"):
         shutil.copy(AGENT_DIR / "install" / f, tmp_path / f)
     funcs = "".join(_func(f) for f in (
-        "_resolved_llama_unit", "_subst_tokens", "_root_helper_ours", "_root_helpers_copy", "_install_root_file",
+        "_resolved_llama_unit", "_choose_llama_rights", "_subst_tokens", "_root_helper_ours", "_root_helpers_copy", "_install_root_file",
         "_install_svcconfig_helper", "_render_sudoers", "_apply_sudoers_and_wrapper"))
     for d in ("/etc/sudoers.d", "/usr/local/sbin"):
         funcs = funcs.replace(d, f"{root}{d}")
@@ -871,8 +872,10 @@ def test_runs_vllm_asks_the_running_installers_detector_as_root(tmp_path):
          "_runs_vllm x.service")
     assert _calls(tmp_path) == "timeout -k 5 30 python3 -I -B /mine/detect_vllm.py --runs-vllm x.service\n"
     text = INSTALL_SH.read_text()
-    assert text.count("INSTALLER_DIR=") == 1
-    assert text.index('\nINSTALLER_DIR="$TMPL_DIR"\n') < text.index('\n  TMPL_DIR="$SRC_DIR/install"\n')
+    assert text.count("INSTALLER_DIR=") == 1 and '\nINSTALLER_DIR="$TMPL_DIR"\n' in text
+    # The templates stay with the running installer too: set once, never moved by --update.
+    assert re.findall(r"^\s*TMPL_DIR=.*", text, re.M) == [
+        'TMPL_DIR="$SRC_DIR/install"', '  TMPL_DIR="$SRC_DIR/install" _compute_required_install_files']
 
 
 def test_the_real_detector_answers_no_for_the_agents_own_service(tmp_path):
@@ -950,7 +953,8 @@ def test_vllm_user_proposed_before_account_step(tmp_path):
 def test_detect_vllm_shipped_and_copied_in_both_paths():
     text = INSTALL_SH.read_text()
     assert '"$TMPL_DIR/detect_vllm.py"\n' in _func("_compute_required_install_files")
-    assert text.count('cp "$TMPL_DIR/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"') == 2
+    assert '_copy_in "$TMPL_DIR" "$INSTALL_DIR/install" detect_llama.py detect_lms.py detect_vllm.py\n' in text
+    assert text.count('_run_as "$USER_ARG" cp "$SRC_DIR/install/detect_vllm.py" "$INSTALL_DIR/install/detect_vllm.py"') == 1
     assert text.count('chmod 0644 "$INSTALL_DIR/install/detect_vllm.py"') == 2
 
 

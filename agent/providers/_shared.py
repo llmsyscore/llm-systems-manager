@@ -129,12 +129,16 @@ def bench_replay_iter(replay, cond, is_active, last_event_id,
                     return
                 new = replay.records_after_seq(last_seq)
         if not new:
-            if not is_active():
-                yield (b'data: {"type":"done","ok":false,'
-                       b'"error":"no active job"}\n\n')
-                return
-            yield b'data: {"type":"keepalive"}\n\n'
-            continue
+            if is_active():
+                yield b'data: {"type":"keepalive"}\n\n'
+                continue
+            # The job may have written its last events just before it turned inactive.
+            with cond:
+                new = replay.records_after_seq(last_seq) if replay.run_id == cur_run else []
+        if not new:
+            yield (b'data: {"type":"done","ok":false,'
+                   b'"error":"no active job"}\n\n')
+            return
         for rec in new:
             yield f"id: {rec['id']}\ndata: {json.dumps(rec['event'])}\n\n".encode()
             last_seq = rec["seq"]
