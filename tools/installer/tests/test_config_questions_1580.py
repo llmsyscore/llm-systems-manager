@@ -298,4 +298,5 @@ def test_unattended_path_still_reads_llmsys_cfg(box):
                        env=b.env(LLMSYS_CFG_ADMIN_USER="cfguser", LLMSYS_CFG_SMTP_SERVER="cfg.example.com"),
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, r.stderr
-    assert "cfguser" in b.toml.read_text() and "cfg.example.com" in b.toml.read_text()
+    assert "cfguser" in b.toml.read_text()
+    assert b.settings()["notifications"]["smtp"]["server"] == "cfg.example.com"

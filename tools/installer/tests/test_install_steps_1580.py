@@ -331,7 +331,8 @@ def test_apt_asks_nothing_inside_a_step(tmp_path):
     script = (f'. "{lib}"; SUDO=""; apt_lock_notice() {{ :; }}; '
               'apt-get() { echo "$* F=${DEBIAN_FRONTEND:-}"; }; env() { while [[ "$1" == *=* ]]; do local "${1?}"; export "${1%%=*}"; shift; done; "$@"; }; '
               'LLMSYS_UI_CAPTURE=1; apt_get install x; LLMSYS_UI_CAPTURE=""; apt_get install x')
-    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True).stdout.splitlines()
+    env = {k: v for k, v in os.environ.items() if k != "DEBIAN_FRONTEND"}
+    out = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True).stdout.splitlines()
     assert "--force-confold" in out[0] and "F=noninteractive" in out[0]
     assert "force-conf" not in out[1] and out[1].endswith("F=")
 
