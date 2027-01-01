@@ -64,7 +64,7 @@ confirm() {
   local prompt="$1" default="${2:-n}" ans hint='[y/N]'
   [[ "$default" == "y" ]] && hint='[Y/n]'
   read -rp "$prompt $hint " ans
-  ans="${ans,,}"
+  ans="$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')"
   [[ -z "$ans" ]] && ans="$default"
   [[ "$ans" == "y" || "$ans" == "yes" ]]
 }
@@ -103,7 +103,7 @@ resolve_run_group() {
 # ensure_apt_prereqs <pkg...> — install any missing apt packages (prompted).
 ensure_apt_prereqs() {
   local missing=() nonempty=() p
-  mapfile -t missing < <(missing_apt_pkgs "$@")
+  mapfile -t missing < <(missing_apt_pkgs "$@")  # linux-only
   for p in "${missing[@]}"; do [[ -n "$p" ]] && nonempty+=("$p"); done
   if (( ${#nonempty[@]} > 0 )); then
     offer_apt_install "${nonempty[@]}" || die "Required system packages missing"
@@ -422,7 +422,7 @@ PYEOF
 missing_apt_pkgs() {
   local pkgs=("$@") missing=() p
   if [[ "${LLMSYS_PKG_MGR:-}" == "dnf" ]]; then
-    mapfile -t pkgs < <(map_pkgs_for_dnf "$@")
+    mapfile -t pkgs < <(map_pkgs_for_dnf "$@")  # linux-only
     for p in "${pkgs[@]}"; do
       rpm -q --whatprovides "$p" >/dev/null 2>&1 || missing+=("$p")
     done
@@ -440,7 +440,7 @@ missing_apt_pkgs() {
 offer_apt_install() {
   local pkgs=("$@") mapped=("$@") tool="${LLMSYS_PKG_MGR:-apt-get}"
   if (( ${#pkgs[@]} == 0 )); then return 0; fi
-  if [[ "$tool" == "dnf" ]]; then mapfile -t mapped < <(map_pkgs_for_dnf "$@")
+  if [[ "$tool" == "dnf" ]]; then mapfile -t mapped < <(map_pkgs_for_dnf "$@")  # linux-only
   else tool="apt-get"; fi
   warn "Missing system packages: ${mapped[*]}"
   if [[ ! -t 0 ]]; then
@@ -1532,8 +1532,8 @@ telemetry_payload() {
 
 # telemetry_do_not_track — rc 0 when DO_NOT_TRACK is set (non-empty, not 0/false).
 telemetry_do_not_track() {
-  local v="${DO_NOT_TRACK:-}"
-  v="${v,,}"
+  local v
+  v="$(printf '%s' "${DO_NOT_TRACK:-}" | tr '[:upper:]' '[:lower:]')"
   [[ -n "$v" && "$v" != "0" && "$v" != "false" ]]
 }
 
@@ -1590,7 +1590,7 @@ _telemetry_report_run() {
   [[ "${LLMSYS_TELEMETRY:-0}" == "1" ]] || return 0
   ! telemetry_do_not_track || return 0
   local event="$1" channel="$2" mode="$3" outcome="$4" dir="$5" ver="$6" root="$7" ep="$8"
-  local py tmp pend="$5/telemetry-pending.json" logf="$5/telemetry.log"
+  local py tmp pend="$5/telemetry-pending.json" logf="$5/telemetry.log" bg=(nohup)
   py="$(telemetry_python)" || return 0
   [[ -L "$dir" || ! -d "$dir" ]] && return 0
   tmp="$(mktemp "$dir/.telemetry-pending.XXXXXX")" || return 0
@@ -1604,7 +1604,8 @@ _telemetry_report_run() {
   else
     telemetry_log "$logf" "$(date -u +%FT%TZ) attempt 1 failed ($event)"
     log "${event} report queued; retrying in the background"
-    setsid nohup bash "$root/tools/installer/telemetry-retry.sh" "$pend" "$ep" "$logf" "$py" "$root" \
+    command -v setsid >/dev/null 2>&1 && bg=(setsid nohup)
+    "${bg[@]}" bash "$root/tools/installer/telemetry-retry.sh" "$pend" "$ep" "$logf" "$py" "$root" \
       >/dev/null 2>&1 < /dev/null &
     _TELEMETRY_KEEP_ROOT="$root"
   fi
@@ -1645,7 +1646,7 @@ telemetry_as_user_prefix() {
 telemetry_readable_root() {
   local user="$1" root="$2" tmp f run=() priv=()
   [[ "$(id -un)" == "$user" ]] && { printf '%s\n' "$root"; return 0; }
-  mapfile -t run < <(telemetry_as_user_prefix "$user") && (( ${#run[@]} )) || return 1
+  mapfile -t run < <(telemetry_as_user_prefix "$user") && (( ${#run[@]} )) || return 1  # linux-only
   if "${run[@]}" test -r "$root/llm-systems-manager/backend/telemetry.py" 2>/dev/null; then
     printf '%s\n' "$root"; return 0
   fi
@@ -1666,7 +1667,7 @@ telemetry_readable_root() {
 telemetry_report_as_user() {
   local user="$1" root run=()
   if [[ "$(id -un)" != "$user" ]]; then
-    mapfile -t run < <(telemetry_as_user_prefix "$user") && (( ${#run[@]} )) || return 0
+    mapfile -t run < <(telemetry_as_user_prefix "$user") && (( ${#run[@]} )) || return 0  # linux-only
   fi
   root="$(telemetry_readable_root "$user" "$8")" || return 0
   ${run[@]+"${run[@]}"} env LLMSYS_TELEMETRY="${LLMSYS_TELEMETRY:-0}" \
