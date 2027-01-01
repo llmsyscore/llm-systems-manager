@@ -201,8 +201,8 @@ def test_a_unit_counts_only_when_it_runs_out_of_the_install_dir(tmp_path):
 
 def test_install_sh_mode_3_next_steps_name_the_certificate_copy():
     text = INSTALL.read_text()
-    start = text.index('echo "  Next steps"')
-    block = text[start:text.index('echo "  Operations"', start)]
+    start = text.index('ui_heading "Next steps"')
+    block = text[start:text.index("ui_notes", start)]
     mode3 = block[block.index("  3)\n"):block.index("  4)\n")]
     assert "ae-tls.{crt,key}" in mode3 and "llm-systems-alarm-engine/data/" in mode3
     assert "systemctl restart llm-systems-alarm-engine" in mode3

@@ -16,7 +16,9 @@ def _func(name):
 
 
 BLOCK = TEXT[TEXT.index("# ── Older --ref pin"):TEXT.index("# ── Update short-circuit")]
+UI = TEXT[TEXT.index("# >>> llmsys ui block"):TEXT.index("# <<< llmsys ui block")]
 STUBS = (
+    UI +
     "_b_ok()   { echo \"OK: $*\"; }\n"
     "_b_log()  { echo \"LOG: $*\"; }\n"
     "_b_warn() { echo \"WARN: $*\"; }\n"
@@ -54,7 +56,7 @@ def run_block(env, stdin_tty=False, answer=None):
                 if not chunk:
                     break
                 out += chunk
-                if not sent and b"instead? [Y/n]" in out:
+                if not sent and b"instead?" in out:
                     os.write(master, answer)
                     sent = True
             elif proc.poll() is not None:
@@ -92,7 +94,7 @@ def test_older_ref_terminal_enter_switches_to_latest():
     rc, out = run_block({"LLMSYS_RELEASE_TAG": "v3.5.0", "FAKE_LATEST": "v3.5.1"},
                         stdin_tty=True, answer=b"\n")
     assert rc == 0, out
-    assert "Install the latest (v3.5.1) instead? [Y/n]" in out
+    assert "Install the latest (v3.5.1) instead? (Y/n): " in out
     assert "OK: installing the latest release, v3.5.1" in out
     assert "TAG=v3.5.1" in out
 

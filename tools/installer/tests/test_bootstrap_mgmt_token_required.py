@@ -6,37 +6,39 @@ from pathlib import Path
 
 BOOTSTRAP = Path(__file__).resolve().parents[1] / "install-config-bootstrap.sh"
 TEXT = BOOTSTRAP.read_text()
+ASK = (BOOTSTRAP.parent / "config-questions.sh").read_text()
 
 
 def test_management_prompt_has_no_skip_but_ingest_keeps_it():
-    assert 'read -rp "  AE ingest_token (or Enter to skip): "' in TEXT
-    assert "AE management_token (or Enter to skip)" not in TEXT
-    assert 'read -rp "  AE management_token ($_mgmt_hint): "' in TEXT
-    assert '_mgmt_hint="paste, or \'new\' to generate"' in TEXT
+    assert '"AE ingest_token (Enter to add it later)" "" _cq_v_token' in ASK
+    assert '"AE management_token ($hint)" "" _cq_v_mgmt_token' in ASK
+    assert 'hint="paste, or \'new\' to generate"' in ASK
+    assert "AE management_token (or Enter to skip)" not in ASK + TEXT
 
 
 def test_mint_helper_is_the_only_generator():
-    m = re.search(r"mint_mgmt_token\(\) \{\n(.*?)\n\}", TEXT, re.DOTALL)
+    m = re.search(r"mint_mgmt_token\(\) \{\n(.*?)\n\}", ASK, re.DOTALL)
     assert m, "mint_mgmt_token helper missing"
     assert "openssl rand -hex 32" in m.group(1) and "MGMT_GENERATED=1" in m.group(1)
-    assert TEXT.count("MGMT_GENERATED=1") == 1
+    assert (ASK + TEXT).count("MGMT_GENERATED=1") == 1
 
 
-def test_prompt_loops_until_a_value_or_new_and_keeps_a_previous_token():
-    start = TEXT.index('read -rp "  AE management_token ($_mgmt_hint): "')
-    loop = TEXT[TEXT.rindex("while :; do", 0, start):TEXT.index("done", start)]
-    assert "continue" in loop and "required on a split install" in loop
-    assert "mint_mgmt_token" in loop and "validate_influx_token" in loop
-    assert 'MGR_MGMT_TOKEN_PASTE="$PREV_MGMT_TOKEN"' in loop
-    assert '"generate"' not in loop
-    intro = TEXT[TEXT.rindex("\n    echo\n", 0, start):start]
-    assert "REQUIRED" in intro and "Admin → Settings" in intro and "both hosts" in intro
+def test_prompt_refuses_empty_and_keeps_a_previous_token():
+    check = ASK[ASK.index("_cq_v_mgmt_token() {"):ASK.index("# mint_mgmt_token")]
+    assert "required on a split install" in check and "PREV_MGMT_TOKEN" in check and "_cq_v_token" in check
+    assert '"generate"' not in ASK and "generate)" not in ASK
+    assert "validate_influx_token" in ASK[ASK.index("_cq_v_token()"):ASK.index("_cq_v_influx_token()")]
+    start = ASK.index("_cq_v_mgmt_token\n")
+    after = ASK[start:ASK.index("esac", start)]
+    assert 'MGR_MGMT_TOKEN_PASTE="$PREV_MGMT_TOKEN"' in after and "mint_mgmt_token" in after
+    intro = ASK[ASK.index("AE ingest_token (Enter"):start]
+    assert "REQUIRED" in intro and "Admin › Settings" in intro and "both hosts" in intro
 
 
 def test_previous_token_is_read_before_the_template_overwrites_the_config():
-    read_at = TEXT.index('PREV_MGMT_TOKEN="$($SUDO sed')
+    read_at = TEXT.index('PREV_MGMT_TOKEN="$(cq_previous "$REAL")"')
     assert read_at < TEXT.index('$SUDO cp -a "$EXAMPLE" "$REAL"')
-    assert 'REPLACE_ME" ]] && PREV_MGMT_TOKEN=""' in TEXT
+    assert '[[ "$v" == "REPLACE_ME" ]] ||' in ASK
 
 
 def test_non_tty_mode3_takes_env_then_previous_then_mints():
@@ -64,7 +66,7 @@ def test_generated_path_warns_engine_is_open():
 
 
 def test_end_of_bootstrap_block_prints_the_token_and_engine_steps():
-    m = re.search(r"if \(\( MGMT_GENERATED \)\); then\n  cat <<EOF\n(.*?)\nEOF\nfi",
+    m = re.search(r"if \(\( MGMT_GENERATED \)\); then\n  ui_note [^\n]+ <<EOF\n(.*?)\nEOF\nfi",
                   TEXT, re.DOTALL)
     assert m, "MGMT_GENERATED todo block missing"
     block = m.group(1)

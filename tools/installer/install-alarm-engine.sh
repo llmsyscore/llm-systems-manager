@@ -59,7 +59,7 @@ if [[ ! -f "$AE_DIR/requirements.txt" ]]; then
   die "$AE_DIR/requirements.txt missing — bad deploy?"
 fi
 
-if [[ ! -x "$AE_DIR/venv/bin/python3" ]]; then
+if [[ ! -x "$AE_DIR/venv/bin/python3" || ! -x "$AE_DIR/venv/bin/pip" ]]; then
   log "creating venv at $AE_DIR/venv"
   as_run_user python3 -m venv "$AE_DIR/venv"
 else

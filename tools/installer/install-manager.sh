@@ -70,7 +70,7 @@ if [[ ! -f "$MGR_DIR/backend/requirements.txt" ]]; then
   die "$MGR_DIR/backend/requirements.txt missing — bad deploy?"
 fi
 
-if [[ ! -x "$MGR_DIR/venv/bin/python3" ]]; then
+if [[ ! -x "$MGR_DIR/venv/bin/python3" || ! -x "$MGR_DIR/venv/bin/pip" ]]; then
   log "creating venv at $MGR_DIR/venv"
   as_run_user python3 -m venv "$MGR_DIR/venv"
 else

@@ -25,32 +25,395 @@ validate_install_dir() {
   [[ "$1" == /* && "$1" != *[[:space:]\"\'\\\&\<\>]* ]]
 }
 
-# ── Logging ─────────────────────────────────────────────────────────────────
-if [[ -t 1 ]]; then
-  LLMSYS_C_RED=$'\033[31m'
-  LLMSYS_C_GRN=$'\033[32m'
-  LLMSYS_C_YLW=$'\033[33m'
-  LLMSYS_C_BLU=$'\033[34m'
-  LLMSYS_C_RST=$'\033[0m'
-else
-  LLMSYS_C_RED=""; LLMSYS_C_GRN=""; LLMSYS_C_YLW=""; LLMSYS_C_BLU=""; LLMSYS_C_RST=""
+# ── Output and questions ────────────────────────────────────────────────────
+# >>> llmsys ui block — same text in lib-common.sh and install.sh; bash 3.2 safe
+# shellcheck disable=SC2034
+LLMSYS_UI_API=1
+: "${LLMSYS_WARN_COUNT:=0}"
+: "${_UI_N:=0}"
+# File descriptors 8 and 7 hold the run's own stdout and stderr while a step is captured.
+
+# _ui_dir_ok — true when LLMSYS_UI_DIR is this run's private folder.
+_ui_dir_ok() {
+  [[ -n "${LLMSYS_UI_DIR:-}" && -d "$LLMSYS_UI_DIR" && ! -L "$LLMSYS_UI_DIR" && -O "$LLMSYS_UI_DIR" \
+     && -f "$LLMSYS_UI_DIR/log" ]] && { : >&8; } 2>/dev/null
+}
+if ! _ui_dir_ok; then
+  export LLMSYS_UI_MODE=verbose LLMSYS_UI_DIR="" LLMSYS_UI_CAPTURE=""
 fi
 
-log()  { printf '%s[INFO]%s  %s\n'  "$LLMSYS_C_BLU" "$LLMSYS_C_RST" "$*"; }
-ok()   { printf '%s[ OK ]%s  %s\n'  "$LLMSYS_C_GRN" "$LLMSYS_C_RST" "$*"; }
-# LLMSYS_WARN_COUNT tallies warn() calls for the callers' end-of-run summary.
-: "${LLMSYS_WARN_COUNT:=0}"
-warn() { LLMSYS_WARN_COUNT=$((LLMSYS_WARN_COUNT+1)); printf '%s[WARN]%s  %s\n'  "$LLMSYS_C_YLW" "$LLMSYS_C_RST" "$*" >&2; }
-err()  { printf '%s[ERR ]%s  %s\n'  "$LLMSYS_C_RED" "$LLMSYS_C_RST" "$*" >&2; }
-die()  { err "$*"; exit 1; }
+# _ui_style FD — sets the colors (_C*) and symbols (_S*) that suit FD.
+_ui_style() {
+  _CR=""; _CG=""; _CY=""; _CB=""; _CD=""; _CH=""; _C0=""
+  _SO="+"; _SE="x"; _SD="-"; _SL="|"; _SR="-"
+  if [[ -t "$1" && -z "${NO_COLOR:-}" && "${TERM:-dumb}" != "dumb" ]]; then
+    _CR=$'\033[31m'; _CG=$'\033[32m'; _CY=$'\033[33m'; _CB=$'\033[34m'
+    _CD=$'\033[2m'; _CH=$'\033[1m'; _C0=$'\033[0m'
+  fi
+  case "${LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]-8*|*[Uu][Tt][Ff]8*) _SO="✓"; _SE="✗"; _SD="·"; _SL="│"; _SR="─" ;;
+  esac
+}
 
+# _ui_line FD KIND TEXT — one message line: a symbol on a terminal, a word elsewhere.
+_ui_line() {
+  local fd="$1" kind="$2"
+  shift 2
+  if [[ -t "$fd" ]]; then
+    _ui_style "$fd"
+    case "$kind" in
+      ok)   printf '  %s%s%s %s\n' "$_CG" "$_SO" "$_C0" "$*" ;;
+      warn) printf '  %s!%s %s\n' "$_CY" "$_C0" "$*" ;;
+      err)  printf '  %s%s%s %s\n' "$_CR" "$_SE" "$_C0" "$*" ;;
+      *)    printf '  %s%s %s%s\n' "$_CD" "$_SD" "$*" "$_C0" ;;
+    esac >&"$fd"
+  else
+    case "$kind" in
+      ok) kind="OK   " ;; warn) kind="WARN " ;; err) kind="ERROR" ;; *) kind="INFO " ;;
+    esac
+    printf '%s %s\n' "$kind" "$*" >&"$fd"
+  fi
+}
+log()  { _ui_line 1 info "$*"; }
+ok()   { _ui_line 1 ok "$*"; }
+err()  { _ui_line 2 err "$*"; }
+die()  { err "$*"; exit 1; }
+# LLMSYS_WARN_COUNT counts this script's warnings; the run's warnings file holds everyone's.
+warn() {
+  LLMSYS_WARN_COUNT=$((LLMSYS_WARN_COUNT+1))
+  [[ -z "${LLMSYS_UI_DIR:-}" ]] || printf '%s\n' "$*" >> "$LLMSYS_UI_DIR/warns"
+  _ui_line 2 warn "$*"
+}
+
+# ui_heading TITLE — a section heading on stdout.
+ui_heading() {
+  local title="$1" rule="" i
+  _ui_style 1
+  for ((i=${#title}; i<68; i++)); do rule+="$_SR"; done
+  if [[ -t 1 ]]; then
+    printf '\n  %s%s%s %s%s%s\n' "$_CB" "$title" "$_C0" "$_CD" "$rule" "$_C0"
+  else
+    printf '\n%s%s %s\n' "$_SR" "$_SR" "$title"
+  fi
+}
+
+# banner TITLE — names the stage for failure reports; inside a captured step it labels the live line.
 banner() {
   # shellcheck disable=SC2034
   LLMSYS_STAGE="$*"
-  local title="$1"
-  printf '\n%s── %s %s\n' "$LLMSYS_C_BLU" "$title" \
-    "$(printf '─%.0s' $(seq 1 $((72 - ${#title}))))${LLMSYS_C_RST}"
+  if [[ "${LLMSYS_UI_CAPTURE:-}" == "1" ]]; then
+    printf '%s' "${1##*— }" > "$LLMSYS_UI_DIR/label"
+    printf '\n-- %s\n' "$1"
+  else
+    ui_heading "$1"
+  fi
 }
+
+# ui_init [--verbose] — starts the run's display: live on a terminal, plain elsewhere, verbose on request.
+ui_init() {
+  local f size
+  LLMSYS_UI_DIR="$(mktemp -d "${TMPDIR:-/tmp}/llmsys-ui.XXXXXX")" || die "could not create a temporary folder"
+  chmod 0700 "$LLMSYS_UI_DIR"
+  for f in log label warns notes steps; do (umask 077; : > "$LLMSYS_UI_DIR/$f"); done
+  exec 8>&1 7>&2
+  if [[ "${1:-}" == "--verbose" || "${LLMSYS_VERBOSE:-0}" == "1" ]]; then LLMSYS_UI_MODE=verbose
+  elif [[ -t 1 && "${TERM:-dumb}" != "dumb" ]]; then LLMSYS_UI_MODE=live
+  else LLMSYS_UI_MODE=plain; fi
+  LLMSYS_UI_COLS=80; LLMSYS_UI_ROWS=24
+  if [[ "$LLMSYS_UI_MODE" == live ]]; then
+    size="$(stty size 2>/dev/null <&8 || true)"
+    if [[ "$size" =~ ^([1-9][0-9]*)\ ([1-9][0-9]*)$ ]]; then
+      LLMSYS_UI_ROWS="${BASH_REMATCH[1]}"; LLMSYS_UI_COLS="${BASH_REMATCH[2]}"
+    fi
+  fi
+  LLMSYS_UI_CAPTURE=""
+  _UI_OWNER=$$
+  export LLMSYS_UI_MODE LLMSYS_UI_DIR LLMSYS_UI_CAPTURE LLMSYS_UI_COLS LLMSYS_UI_ROWS
+}
+
+# ui_steps TITLE... — the steps this run will show, in order.
+ui_steps() {
+  _UI_N=0; _UI_TOTAL=$#
+  printf '%s\n' "$@" > "$LLMSYS_UI_DIR/steps"
+}
+
+_ui_time() { if (( $1 < 60 )); then printf '%ss' "$1"; else printf '%sm %02ds' $(($1/60)) $(($1%60)); fi; }
+
+# _ui_pending N — lists the steps after N under the live line, then returns the cursor to that line.
+_ui_pending() {
+  local n="$1" total=0 left=0 t
+  while IFS= read -r t; do total=$((total+1)); done < "$LLMSYS_UI_DIR/steps"
+  (( total - n > 0 && total - n + 4 < LLMSYS_UI_ROWS )) || return 0
+  _ui_style 8
+  while IFS= read -r t; do
+    left=$((left+1))
+    (( left > n )) || continue
+    printf '\n  %s%s  %s/%s  %s%s' "$_CD" "$_SD" "$left" "$total" "$t" "$_C0"
+  done < "$LLMSYS_UI_DIR/steps" >&8
+  printf '\033[%sA\r' $((total-n)) >&8
+}
+
+# _ui_ticker PID N TOTAL TITLE — redraws the live line until stopped or PID is gone.
+_ui_ticker() {
+  local pid="$1" n="$2" total="$3" title="$4" i=0 label frames w room t0=$SECONDS was_held=1 pad
+  _ui_style 8
+  if [[ "$_SD" == "·" ]]; then frames=(⠋ ⠙ ⠹ ⠸ ⠼ ⠴ ⠦ ⠧ ⠇ ⠏); else frames=("-" "\\" "|" "/"); fi
+  while kill -0 "$pid" 2>/dev/null && [[ -d "$LLMSYS_UI_DIR" ]]; do
+    if [[ -e "$LLMSYS_UI_DIR/hold" ]]; then
+      was_held=1
+    else
+      (( was_held )) && { printf '\033[J' >&8; _ui_pending "$n"; was_held=0; }
+      label=""; IFS= read -r label < "$LLMSYS_UI_DIR/label" || true
+      room=$((LLMSYS_UI_COLS - 22)); (( room > 46 )) && room=46
+      w=$((room - ${#title} - 1)); (( w < 0 )) && w=0
+      label="${label:0:w}"
+      pad=$((room - ${#title} - ${#label})); (( pad < 1 )) && pad=1
+      printf '\r\033[K  %s%s%s  %s/%s  %s%s%s  %s%s%*s%s%s' "$_CB" "${frames[i % ${#frames[@]}]}" "$_C0" \
+        "$n" "$total" "$_CH" "$title" "$_C0" "$_CD" "$label" "$pad" "" "$(_ui_time $((SECONDS-t0)))" "$_C0" >&8
+    fi
+    i=$((i+1))
+    if (( i % 300 == 0 && EUID != 0 )) && [[ -n "${SUDO:-}" ]]; then sudo -n -v 2>/dev/null || true; fi
+    sleep 0.2 8>&- 7>&-
+  done
+}
+_ui_ticker_stop() {
+  [[ -n "${_UI_TICKER:-}" ]] || return 0
+  kill "$_UI_TICKER" 2>/dev/null || true
+  wait "$_UI_TICKER" 2>/dev/null || true
+  _UI_TICKER=""
+  printf '\r\033[J' >&8
+}
+
+# ui_begin TITLE — starts a step; its output goes to the log unless the run is verbose.
+ui_begin() {
+  _UI_N=$((_UI_N+1)); _UI_OPEN="$1"; _UI_T0=$SECONDS
+  if [[ "$LLMSYS_UI_MODE" == verbose ]]; then ui_heading "[$_UI_N/$_UI_TOTAL] $1"; return 0; fi
+  : > "$LLMSYS_UI_DIR/label"
+  printf '\n== [%s/%s] %s\n' "$_UI_N" "$_UI_TOTAL" "$1" >> "$LLMSYS_UI_DIR/log"
+  _UI_OFFSET=$(($(wc -c < "$LLMSYS_UI_DIR/log")))
+  if [[ "$LLMSYS_UI_MODE" == live ]]; then
+    _ui_ticker "$$" "$_UI_N" "$_UI_TOTAL" "$1" >/dev/null 2>&1 </dev/null &
+    _UI_TICKER=$!
+  else
+    printf '[%s/%s] %s ... ' "$_UI_N" "$_UI_TOTAL" "$1" >&8
+  fi
+  export LLMSYS_UI_CAPTURE=1
+  exec >> "$LLMSYS_UI_DIR/log" 2>&1
+}
+
+# ui_stream TITLE — starts a step that shows its output.
+ui_stream() {
+  _UI_N=$((_UI_N+1)); _UI_OPEN="$1"; _UI_T0=$SECONDS
+  ui_heading "[$_UI_N/$_UI_TOTAL] $1"
+}
+
+# _ui_restore — ends the capture and the live line.
+_ui_restore() {
+  if [[ "${LLMSYS_UI_CAPTURE:-}" == "1" ]]; then exec >&8 2>&7; fi
+  _UI_WAS_CAPTURED="${LLMSYS_UI_CAPTURE:-}"
+  export LLMSYS_UI_CAPTURE=""
+  _ui_ticker_stop
+}
+
+# _ui_step_line COLOR SYMBOL [DETAIL] — the closing line of a step.
+_ui_step_line() {
+  local detail="${3:-}" pad took
+  took="$(_ui_time $((SECONDS-_UI_T0)))"
+  pad=$((48 - ${#_UI_OPEN} - ${#detail})); (( pad < 1 )) && pad=1
+  printf '  %s%s%s  %s/%s  %s%s%s%*s%s%s\n' "$1" "$2" "$_C0" "$_UI_N" "$_UI_TOTAL" "$_UI_OPEN" \
+    "$_CD" "${detail:+  $detail}" "$pad" "" "$took" "$_C0"
+}
+
+# ui_end [DETAIL] — marks the open step as done.
+ui_end() {
+  _ui_restore
+  _ui_style 1
+  if [[ "$LLMSYS_UI_MODE" == live ]]; then
+    _ui_step_line "$_CG" "$_SO" "${1:-}"
+  elif [[ "$_UI_WAS_CAPTURED" == "1" ]]; then
+    printf 'ok (%s)%s\n' "$(_ui_time $((SECONDS-_UI_T0)))" "${1:+ $1}"
+  fi
+  _UI_OPEN=""
+}
+
+# _ui_hold / _ui_release — pause the live line around a question; _ui_fd is where questions go.
+_ui_hold() {
+  _ui_fd=2
+  [[ "${LLMSYS_UI_CAPTURE:-}" == "1" ]] || return 0
+  _ui_fd=8
+  : > "$LLMSYS_UI_DIR/hold"
+  if [[ "$LLMSYS_UI_MODE" == live ]]; then sleep 0.5; printf '\r\033[J' >&8; else printf '\n' >&8; fi
+}
+_ui_release() {
+  if [[ "${LLMSYS_UI_CAPTURE:-}" == "1" ]]; then rm -f "$LLMSYS_UI_DIR/hold"; fi
+}
+_ui_prompt() {
+  _ui_style "$_ui_fd"
+  printf '  %s?%s %s%s%s%s: ' "$_CB" "$_C0" "$1" "$_CD" "${2:+ ($2)}" "$_C0" >&"$_ui_fd"
+}
+_ui_no_answer() {
+  printf '\n' >&"$_ui_fd"
+  _ui_line "$_ui_fd" err "No answer received."
+  _ui_release
+  exit 1
+}
+
+# ui_ask VAR PROMPT DEFAULT [VALIDATOR] — VALIDATOR prints why a value is refused and returns non-zero.
+ui_ask() {
+  local _ui_a _ui_m
+  if [[ ! -t 0 ]]; then printf -v "$1" '%s' "$3"; return 0; fi
+  _ui_hold
+  while :; do
+    _ui_prompt "$2" "$3"
+    read -r _ui_a || _ui_no_answer
+    _ui_a="${_ui_a:-$3}"
+    if [[ -z "${4:-}" ]] || _ui_m="$("$4" "$_ui_a")"; then break; fi
+    _ui_line "$_ui_fd" warn "$_ui_m"
+  done
+  _ui_release
+  printf -v "$1" '%s' "$_ui_a"
+}
+
+# ui_secret VAR PROMPT [HINT] [VALIDATOR] — like ui_ask, without showing what is typed.
+ui_secret() {
+  local _ui_a _ui_m
+  if [[ ! -t 0 ]]; then printf -v "$1" '%s' ""; return 0; fi
+  _ui_hold
+  while :; do
+    _ui_prompt "$2" "${3:-}"
+    IFS= read -rs _ui_a || _ui_no_answer
+    printf '\n' >&"$_ui_fd"
+    if [[ -z "${4:-}" ]] || _ui_m="$("$4" "$_ui_a")"; then break; fi
+    _ui_line "$_ui_fd" warn "$_ui_m"
+  done
+  _ui_release
+  printf -v "$1" '%s' "$_ui_a"
+}
+
+# ui_confirm PROMPT y|n — returns 0 for yes; without a terminal it returns the default.
+ui_confirm() {
+  local _ui_a _ui_hint="y/N"
+  [[ "$2" == "y" ]] && _ui_hint="Y/n"
+  if [[ ! -t 0 ]]; then [[ "$2" == "y" ]]; return; fi
+  _ui_hold
+  while :; do
+    _ui_prompt "$1" "$_ui_hint"
+    read -r _ui_a || _ui_no_answer
+    _ui_a="$(printf '%s' "${_ui_a:-$2}" | tr '[:upper:]' '[:lower:]')"
+    case "$_ui_a" in y|yes|n|no) break ;; esac
+    _ui_line "$_ui_fd" warn "Answer y or n."
+  done
+  _ui_release
+  [[ "$_ui_a" == y* ]]
+}
+
+# ui_note TITLE — shows stdin to the operator at the end of the run, or now when nothing is captured; never logged.
+ui_note() {
+  local body
+  body="$(cat)"
+  if [[ "${LLMSYS_UI_MODE:-verbose}" == verbose ]]; then
+    ui_heading "$1"
+    printf '%s\n' "$body"
+  else
+    printf '\n  -- %s\n%s\n' "$1" "$body" >> "$LLMSYS_UI_DIR/notes"
+  fi
+}
+# ui_notes — prints the notes that have not been shown yet.
+ui_notes() {
+  [[ -s "${LLMSYS_UI_DIR:-/nonexistent}/notes" ]] || return 0
+  cat "$LLMSYS_UI_DIR/notes"
+  : > "$LLMSYS_UI_DIR/notes"
+}
+
+# ui_warnings — lists every warning of the run; indented ones continue the line above.
+ui_warnings() {
+  local w
+  [[ -s "${LLMSYS_UI_DIR:-/nonexistent}/warns" ]] || return 0
+  ui_heading "Needs attention"
+  _ui_style 1
+  while IFS= read -r w; do
+    [[ -n "${w//[[:space:]]/}" ]] || continue
+    if [[ "$w" == " "* ]]; then printf '    %s\n' "${w#"${w%%[![:space:]]*}"}"
+    elif [[ -t 1 ]]; then printf '  %s!%s %s\n' "$_CY" "$_C0" "$w"
+    else printf 'WARN  %s\n' "$w"; fi
+  done < "$LLMSYS_UI_DIR/warns"
+}
+
+# _ui_save_log — keeps the log at its usual place (root only); LLMSYS_UI_SAVED is where it ended up.
+_ui_save_log() {
+  local dest="${LLMSYS_INSTALL_LOG:-/var/log/llm-systems-install.log}" as=(sudo -n)
+  LLMSYS_UI_SAVED=""
+  [[ -s "$LLMSYS_UI_DIR/log" ]] || return 0
+  (( EUID == 0 )) && as=(env)
+  if [[ ! -f "$dest" ]] || "${as[@]}" mv -f "$dest" "$dest.1" 2>/dev/null; then
+    if "${as[@]}" install -m 0600 "$LLMSYS_UI_DIR/log" "$dest" 2>/dev/null; then LLMSYS_UI_SAVED="$dest"; return 0; fi
+  fi
+  dest="$(mktemp "${TMPDIR:-/tmp}/llm-systems-install.XXXXXX")" || return 0
+  cat "$LLMSYS_UI_DIR/log" > "$dest" && LLMSYS_UI_SAVED="$dest"
+}
+
+# _ui_step_output — what the open step wrote: its last lines on a live display, all of it elsewhere.
+_ui_step_output() {
+  [[ "$_UI_WAS_CAPTURED" == "1" ]] || return 0
+  sleep 0.2
+  printf '\n'
+  if [[ "$LLMSYS_UI_MODE" == live ]]; then
+    tail -c "+$((_UI_OFFSET+1))" "$LLMSYS_UI_DIR/log" | tail -n 15 | sed "s/^/  $_SL /"
+  else
+    tail -c "+$((_UI_OFFSET+1))" "$LLMSYS_UI_DIR/log"
+  fi
+}
+
+# ui_fail [MESSAGE] — marks the open step as failed and shows its output; the run goes on.
+# shellcheck disable=SC2120
+ui_fail() {
+  _ui_restore
+  _ui_style 1
+  if [[ "$LLMSYS_UI_MODE" == live ]]; then _ui_step_line "$_CR" "$_SE"
+  elif [[ "$_UI_WAS_CAPTURED" == "1" ]]; then printf 'failed (%s)\n' "$(_ui_time $((SECONDS-_UI_T0)))"; fi
+  printf '\n'
+  err "${1:-$_UI_OPEN could not be finished.}"
+  _ui_step_output
+  _UI_OPEN=""
+}
+
+# ui_exit RC — closes the display: an unfinished step, notes not shown yet, and the log.
+ui_exit() {
+  local rc="$1" open="${_UI_OPEN:-}"
+  [[ "${_UI_OWNER:-}" == "$$" ]] && _ui_dir_ok || return 0
+  _UI_OWNER=""
+  trap '' INT PIPE
+  set +e
+  rm -f "$LLMSYS_UI_DIR/answers"
+  if [[ "$rc" == 0 || -z "$open" ]]; then
+    _ui_restore
+  elif [[ "$rc" == 130 ]]; then
+    _UI_WAS_CAPTURED=""
+    _ui_restore
+    _ui_style 1
+    printf '\n'
+    err "Cancelled during: $open"
+  else
+    # shellcheck disable=SC2119
+    ui_fail
+    printf '\n  Fix the problem above, then run the installer again. Finished steps are safe to repeat.\n'
+  fi
+  ui_notes
+  _ui_save_log
+  if [[ -n "$LLMSYS_UI_SAVED" ]]; then printf '\n  Full log   %s\n' "$LLMSYS_UI_SAVED"; fi
+  rm -rf "$LLMSYS_UI_DIR"
+}
+
+# ui_reset — drops the display before another script takes over.
+ui_reset() {
+  [[ -n "${_UI_OWNER:-}" ]] || return 0
+  _UI_OWNER=""
+  _ui_ticker_stop
+  rm -rf "$LLMSYS_UI_DIR"
+  exec 8>&- 7>&-
+  export LLMSYS_UI_MODE=verbose LLMSYS_UI_DIR="" LLMSYS_UI_CAPTURE=""
+}
+# <<< llmsys ui block
 
 # Strip pip's harmless "cache entry deserialization failed" warnings (any case) from stderr.
 # Exit status preserved; the filter ignores Ctrl-C.
@@ -61,11 +424,10 @@ pip_filter() {
 # confirm <prompt> [default] — interactive yes/no; default "y" (empty=yes) or
 # "n" (empty=no). Returns 0 for yes, 1 for no. Caller owns non-TTY handling.
 confirm() {
-  local prompt="$1" default="${2:-n}" ans hint='[y/N]'
-  [[ "$default" == "y" ]] && hint='[Y/n]'
-  read -rp "$prompt $hint " ans
-  ans="$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')"
-  [[ -z "$ans" ]] && ans="$default"
+  local prompt="${1#"${1%%[![:space:]]*}"}" default="${2:-n}" ans
+  if [[ -t 0 ]]; then ui_confirm "$prompt" "$default"; return; fi
+  read -r ans || true
+  ans="$(printf '%s' "${ans:-$default}" | tr '[:upper:]' '[:lower:]')"
   [[ "$ans" == "y" || "$ans" == "yes" ]]
 }
 
@@ -448,7 +810,7 @@ offer_apt_install() {
     err "  sudo $tool install -y ${mapped[*]}"
     return 1
   fi
-  if ! confirm "  Install with $tool now?" y; then
+  if ! confirm "  Install ${mapped[*]} with $tool now?" y; then
     err "Refused — install manually and re-run."; return 1
   fi
   detect_sudo
@@ -472,7 +834,13 @@ apt_lock_notice() {
 # apt_get <args...> — apt-get that waits for the apt/dpkg lock instead of failing at once.
 apt_get() {
   apt_lock_notice
-  $SUDO apt-get -o "DPkg::Lock::Timeout=${LLMSYS_APT_LOCK_TIMEOUT}" "$@"
+  if [[ "${LLMSYS_UI_CAPTURE:-}" == "1" ]]; then
+    # Inside a captured step apt asks nothing and keeps edited settings files.
+    $SUDO env DEBIAN_FRONTEND=noninteractive apt-get -o "DPkg::Lock::Timeout=${LLMSYS_APT_LOCK_TIMEOUT}" \
+      -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "$@" </dev/null
+  else
+    $SUDO apt-get -o "DPkg::Lock::Timeout=${LLMSYS_APT_LOCK_TIMEOUT}" "$@"
+  fi
 }
 
 # validate_influx_token <label> <token> [require_eqeq]
@@ -594,7 +962,7 @@ apt_update_with_clock_recovery() {
     warn "advances the clock for THIS install run. It does NOT enable NTP and"
     warn "does NOT persist."
     if [[ -t 0 ]]; then
-      confirm "  Apply one-time clock fix and retry apt?" y \
+      confirm "  The system clock is about ${total}s behind. Set it forward once and retry apt?" y \
         || die "clock skew unresolved — fix the clock and re-run"
     else
       die "clock skew detected and stdin is not a TTY — fix and re-run"
@@ -918,12 +1286,14 @@ deploy_into_install_dir() {
   detect_sudo
 
   if [[ -d "$dest" ]]; then
-    if [[ -t 0 ]]; then
+    if [[ "${CQ_OVERWRITE_DIR:-0}" == 1 ]]; then
+      log "$dest exists; its program files are replaced"
+    elif [[ -t 0 ]]; then
       warn "$dest already exists."
       confirm "  Overwrite (rsync new files in; existing config backed up)?" n \
         || die "Aborted by user."
     else
-      warn "$dest exists; non-interactive — proceeding with rsync (config backed up)"
+      log "$dest exists; non-interactive — proceeding with rsync (config backed up)"
     fi
     # Back up live config if present
     if [[ -f "$dest/config/llm-systems.toml" ]]; then
@@ -1332,8 +1702,7 @@ check_resolves() {
     return 1
   fi
   confirm "  Add an /etc/hosts entry for '$host' now?" n || return 1
-  read -rp "  IP address for $host: " ip
-  ip="${ip## }"; ip="${ip%% }"
+  ui_ask ip "IP address for $host" ""
   if [[ ! "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     warn "  '$ip' is not a valid IPv4 address — skipping"
     return 1
@@ -1559,11 +1928,9 @@ telemetry_consent() {
       echo "  This is the install report that would be sent:"
       printf '%s\n' "$LLMSYS_TELEMETRY_PREVIEW" | sed 's/^/    /'
     fi
-    local a
-    read -rp "  Send anonymous install and crash reports and a daily check-in (version, operating system, install channel)? [Y/n] " a
-    case "$(printf '%s' "${a:-y}" | tr '[:upper:]' '[:lower:]')" in n|no) t=0 ;; *) t=1 ;; esac
-    read -rp "  Also send a daily diagnostic report (version, OS, hardware, agent count, uptime, feature use counts)? [y/N] " a
-    case "$(printf '%s' "${a:-n}" | tr '[:upper:]' '[:lower:]')" in y|yes) h=1 ;; *) h=0 ;; esac
+    t=0; h=0
+    if ui_confirm "Send anonymous install and crash reports and a daily check-in (version, operating system, install channel)?" y; then t=1; fi
+    if ui_confirm "Also send a daily diagnostic report (version, OS, hardware, agent count, uptime, feature use counts)?" n; then h=1; fi
   else
     t=1; h=0
   fi
@@ -1606,7 +1973,7 @@ _telemetry_report_run() {
     log "${event} report queued; retrying in the background"
     command -v setsid >/dev/null 2>&1 && bg=(setsid nohup)
     "${bg[@]}" bash "$root/tools/installer/telemetry-retry.sh" "$pend" "$ep" "$logf" "$py" "$root" \
-      >/dev/null 2>&1 < /dev/null &
+      >/dev/null 2>&1 < /dev/null 8>&- 7>&- &
     _TELEMETRY_KEEP_ROOT="$root"
   fi
   return 0
