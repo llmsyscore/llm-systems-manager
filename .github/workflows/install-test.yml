@@ -677,6 +677,35 @@ jobs:
             sudo journalctl -u "$u" -n 200 --no-pager || true
           done
 
+  macos-agent-start:
+    name: agent installer starts on macOS (bash 3.2)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    # macOS ships bash 3.2. Mode 5 runs install.sh + lib-common.sh up to the agent
+    # installer, whose --help exits before it changes anything (#1582).
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: This tree's installer and library
+        run: |
+          /bin/bash -c '(( BASH_VERSINFO[0] == 3 ))' || { echo 'ERROR: /bin/bash is not 3.x'; exit 1; }
+          LLMSYS_TELEMETRY=0 PATH="/bin:$PATH" /bin/bash tools/installer/install.sh --mode 5 --source local \
+            --no-self-update -- --help < /dev/null 2>&1 | tee /tmp/local.log; test "${PIPESTATUS[0]}" -eq 0
+          grep -F -- '--manager-url' /tmp/local.log
+
+      - name: This tree's installer with the latest release's library
+        run: |
+          cp tools/installer/install.sh "$RUNNER_TEMP/install.sh"
+          LLMSYS_TELEMETRY=0 PATH="/bin:$PATH" /bin/bash "$RUNNER_TEMP/install.sh" --mode 5 \
+            --no-self-update -- --help < /dev/null 2>&1 | tee /tmp/release.log; test "${PIPESTATUS[0]}" -eq 0
+          grep -F -- '--manager-url' /tmp/release.log
+
+      - name: DO_NOT_TRACK turns reports off
+        run: |
+          DO_NOT_TRACK=1 PATH="/bin:$PATH" /bin/bash tools/installer/install.sh --mode 5 --source local \
+            --no-self-update -- --help < /dev/null 2>&1 | tee /tmp/dnt.log; test "${PIPESTATUS[0]}" -eq 0
+          grep -F 'Reports off: DO_NOT_TRACK is set' /tmp/dnt.log
+
   source-git-install:
     name: --source git install (mode 1, clone main)
     runs-on: ubuntu-latest

@@ -53,7 +53,7 @@ unset LLMSYS_UPSTREAM_TMP _upstream_re
 # substantive change to this file. The self-update trampoline only re-execs
 # when the upstream copy carries a STRICTLY GREATER number, so locally-
 # modified scripts (or unpushed commits) are never silently downgraded.
-_INSTALL_SH_REVISION=20261229001
+_INSTALL_SH_REVISION=20270101001
 
 # Fallback bootstrap helpers — used until we source lib-common.sh.
 # TTY-aware colors so OK/WARN/ERR markers stand out in interactive runs and
@@ -502,6 +502,10 @@ if (( ${#NEEDED[@]} > 0 )); then
         ;;
       *) _b_die "Refused — install manually and re-run." ;;
     esac
+  elif [[ "$OS" == "macos" ]]; then
+    MAC_NEEDED=()
+    for _p in "${NEEDED[@]}"; do [[ "$_p" == "python3-venv" ]] && _p=python3; MAC_NEEDED+=("$_p"); done
+    _b_die "Install these first, then run this again. With Homebrew: brew install $(printf '%s\n' "${MAC_NEEDED[@]}" | sort -u | tr '\n' ' ')"
   else
     # Unsupported package manager: print the install command for this distro.
     _b_err ""
@@ -534,6 +538,7 @@ import sys
 sys.exit(0 if sys.version_info >= (3, 11) else 1)
 PY
 then
+  [[ "$OS" != "macos" ]] || _b_die "python3 >= 3.11 is required (have $(python3 --version 2>&1)). With Homebrew: brew install python3"
   _b_die "python3 >= 3.11 is required (have $(python3 --version 2>&1)) — on EL9 (python3 is 3.9) use the .rpm package, which installs python3.11 itself"
 fi
 _b_ok "python3 >= 3.11 ($(python3 --version 2>&1))"
@@ -826,6 +831,12 @@ fi
 if ! declare -F telemetry_export_source >/dev/null; then
   telemetry_export_source() { return 0; }
 fi
+# Replaces the library's telemetry_do_not_track; the two copies stay identical.
+telemetry_do_not_track() {
+  local v
+  v="$(printf '%s' "${DO_NOT_TRACK:-}" | tr '[:upper:]' '[:lower:]')"
+  [[ -n "$v" && "$v" != "0" && "$v" != "false" ]]
+}
 telemetry_export_source "$REPO_SRC"
 _TELEMETRY_VERSION="$(grep -E '^__version__ = ' "$REPO_SRC/llm-systems-manager/backend/llm-systems-manager.py" 2>/dev/null | head -1 | sed -E 's/.*"(.*)".*/\1/' || true)"
 if [[ "$UPDATE" != "1" && "$UNINSTALL" != "1" ]]; then
