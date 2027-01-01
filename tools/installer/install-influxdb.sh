@@ -31,7 +31,7 @@ detect_sudo
 INFLUX_LOG="$(mktemp /tmp/llm-systems-influxdb-install.XXXXXX.log)"
 exec > >(tee -a "$INFLUX_LOG") 2> >(tee -a "$INFLUX_LOG" >&2)
 # shellcheck disable=SC2154  # rc is assigned by rc=$? within the same trap body
-trap 'rc=$?; echo "[ERR ]  install-influxdb.sh aborted at line $LINENO (exit $rc) — full log: $INFLUX_LOG" >&2' ERR
+trap 'rc=$?; err "install-influxdb.sh aborted at line $LINENO (exit $rc) — full log: $INFLUX_LOG"' ERR
 # Single EXIT handler for the whole script: temp files always, log on success.
 trap 'rc=$?; rm -f "${TMP_BASE:-}" "${TMP_OUT:-}" "${INFLUX_TOKEN_TMP:-}" "${_setup_json:-}"; [[ -n "${LLMSYS_INFLUX_DL_DIR:-}" ]] && rm -rf "$LLMSYS_INFLUX_DL_DIR"; (( rc == 0 )) && rm -f "$INFLUX_LOG"' EXIT
 
@@ -136,7 +136,7 @@ done
 # Reuse stashed token if present
 if [[ "$SETUP_ALLOWED" != "true" ]] && $SUDO test -s /root/.influxdb-operator-token; then
   log "operator token already on disk — reusing"
-  INFLUX_OPERATOR_TOKEN=$($SUDO tr -d '[:space:]' < /root/.influxdb-operator-token)
+  INFLUX_OPERATOR_TOKEN=$($SUDO cat /root/.influxdb-operator-token | tr -d '[:space:]')
   EXISTING_ORG=$($SUDO influx config list --json 2>/dev/null | jq -r "$CLI_ENTRY | .org // empty" || true)
   [[ -n "$EXISTING_ORG" ]] && INFLUX_ORG="$EXISTING_ORG"
 elif [[ "$SETUP_ALLOWED" != "true" ]] \
@@ -245,18 +245,11 @@ done
 
 if [[ "${LLMSYS_INSTALL_MODE:-}" == "6" ]]; then
   # DB-only host: nothing on this box consumes the env file (the AE lives
-  # elsewhere). Print to stdout for the operator to record, write nothing
+  # elsewhere). Shown to the operator to record, write nothing
   # to disk under $INSTALL_DIR. Admin pass is only known on a fresh setup.
-  banner "InfluxDB — RECORD THESE NOW (not persisted to disk)"
-  echo
-  echo "  ╔═══════════════════════════════════════════════════════════════════╗"
-  echo "  ║                                                                   ║"
-  echo "  ║   These values are not persisted once this run succeeds (the      ║"
-  echo "  ║   0600 debug log is removed on success). Copy them into the       ║"
-  echo "  ║   alarm-engine host's config now — there is no second chance      ║"
-  echo "  ║   to look them up later without rotating tokens.                  ║"
-  echo "  ║                                                                   ║"
-  echo "  ╚═══════════════════════════════════════════════════════════════════╝"
+  {
+  echo "  These are not saved on this machine. Copy them to the alarm engine's machine"
+  echo "  now: the tokens can't be looked up later, only replaced."
   echo
   echo "  INFLUX_HOST                  = $INFLUX_URL"
   echo "  INFLUX_ORG                   = $INFLUX_ORG"
@@ -276,7 +269,7 @@ if [[ "${LLMSYS_INSTALL_MODE:-}" == "6" ]]; then
   echo
   echo "  On the alarm-engine host, put these under [influxdb] /"
   echo "  [influxdb.tokens] in config/llm-systems.toml."
-  echo
+  } | ui_note "InfluxDB details — copy these now"
 else
   if [[ -d "$INSTALL_DIR/llm-systems-alarm-engine" ]]; then
     as_run_user mkdir -p "$INSTALL_DIR/llm-systems-alarm-engine/data"
@@ -408,9 +401,7 @@ InfluxDB provisioned.
 EOF
 
 if [[ "${SHOW_TOKENS_AT_END:-0}" == "1" ]]; then
-  banner "InfluxDB — tokens for your config (copy these now)"
-  cat <<EOF
-
+  ui_note "InfluxDB tokens for your config — copy these now" <<EOF
   Paste into $INSTALL_DIR/config/llm-systems.toml:
 
     [influxdb]

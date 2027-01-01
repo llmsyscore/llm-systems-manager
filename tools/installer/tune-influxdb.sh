@@ -59,9 +59,7 @@ fi
 if [[ "$RESTART" == "ask" ]]; then
   RESTART=no
   if [[ -t 0 ]]; then
-    read -rp "  Restart influxdb now to apply? [Y/n] " _ans || _ans=""
-    _ans="$(printf '%s' "${_ans:-y}" | tr '[:upper:]' '[:lower:]')"
-    [[ "$_ans" == "y" || "$_ans" == "yes" ]] && RESTART=yes
+    if ui_confirm "Restart influxdb now to apply?" y; then RESTART=yes; fi
   fi
 fi
 if [[ "$RESTART" != "yes" ]]; then

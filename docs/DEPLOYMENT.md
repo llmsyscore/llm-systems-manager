@@ -66,31 +66,38 @@ bash <(curl -fsSL https://get.llmsysmanager.com/install.sh)
 You will see a menu like this:
 
 ```
-  Select the deployment option:
+  Install
+   1  Full system          everything on this machine  (recommended)
+   2  Manager + alarms     you already have InfluxDB
+   3  Manager only         the dashboard
+   4  Alarm engine only    for a separate alarm machine
+   5  Agent only           add this machine to an existing manager
+   6  InfluxDB only        for a separate database machine
 
-    1)  Full system          manager + alarm engine + agent + InfluxDB
-    2)  Manager + alarm      manager + alarm engine (existing InfluxDB)
-    3)  Manager only         Flask manager + dashboard
-    4)  Alarm engine only    standalone FastAPI alarm engine
-    5)  Agent only           Linux + macOS host agent
-    6)  InfluxDB only        InfluxDB v2 + scoped tokens (DB host)
-    7)  Update installed     detect, diff, backup, sync-only-changed, restart
-    8)  Uninstall            remove all services and files, with confirmation prompts
-    9)  Quit                 exit with no changes
+  Already installed
+   7  Update
+   8  Uninstall
 
-Mode [1-9]:
+   9  Quit
+
+  ? Choose 1-9 (1):
 ```
 
 **Choose option 1** for a first-time setup on a single server. This installs everything you need in one step.
 
 ### Step 3: Answer Configuration Prompts
 
-The installer will ask a few questions:
+The installer asks all its main questions before it installs anything. Press Enter to accept the value shown in brackets:
 
-- **Manager address** — the IP address or hostname other machines will use to reach this server
-- **Admin password** — the password for the initial admin account. It is stored as a secure hash, never in plain text.
-- **SMTP settings** (optional) — email address and credentials for alarm notifications
-- **InfluxDB details** — the installer can provision InfluxDB automatically in mode 1
+- **Address people will open in a browser** — the IP address or hostname of this server
+- **Network allowed to use admin pages** — the addresses that may open the admin pages
+- **Admin username and password** — press Enter at the password to get a temporary one, shown at the end
+- **Email alerts** (optional) — your mail server, username and app password
+- **Ports and listen addresses** (optional) — answer yes only if the defaults don't suit you
+- **InfluxDB** — in modes 2 and 4, where your InfluxDB is. Mode 1 installs it for you
+- **Start everything when the install finishes**
+
+After that it shows one line per step. The full output is saved in `/var/log/llm-systems-install.log`, which only root can read. To see everything on screen instead, add `--verbose`.
 
 On a **manager-only (mode 3)** install, the installer also asks for the alarm engine's `management_token`. This prompt cannot be skipped: paste the value mode 4 printed on the alarm-engine host, type `new` to mint one here and copy it over, or press Enter to keep a value carried over from a previous config. Non-interactive installs can supply it via `LLMSYS_CFG_AE_MGMT_TOKEN`.
 

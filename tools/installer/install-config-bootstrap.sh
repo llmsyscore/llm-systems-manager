@@ -19,6 +19,8 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=lib-common.sh
 . "$HERE/lib-common.sh"
+# shellcheck source=config-questions.sh
+. "$HERE/config-questions.sh"
 
 detect_os
 require_linux
@@ -35,23 +37,29 @@ ENV_FILE="$LLMSYS_INFLUXDB_TOKEN_FILE"
 
 banner "Config bootstrap"
 
+# ANSWERED=1 when install.sh already asked everything.
+ANSWERED=0
+cq_defaults
+if [[ -n "$LLMSYS_UI_DIR" && -f "$LLMSYS_UI_DIR/answers" ]]; then
+  cq_load "$LLMSYS_UI_DIR/answers"
+  ANSWERED=1
+fi
+
 if [[ -f "$REAL" ]]; then
   log "existing $REAL found"
-  if [[ -t 0 ]]; then
-    read -rp "  Overwrite (existing file will be backed up)? [Y/n] " ans
-    case "$(printf '%s' "$ans" | tr '[:upper:]' '[:lower:]')" in
-      n|no) ok "keeping existing config — exiting"; exit 0 ;;
-      *) ;;
-    esac
-  else
-    log "stdin not a TTY — overwriting (existing file will be backed up)"
+  if (( ! ANSWERED )); then
+    if [[ -t 0 ]]; then
+      ui_confirm "Replace the existing settings? They are backed up first." y || CQ_KEEP_CONFIG=1
+    else
+      log "stdin not a TTY — overwriting (existing file will be backed up)"
+    fi
   fi
+  if (( CQ_KEEP_CONFIG )); then ok "keeping existing config — exiting"; exit 0; fi
   stamp="$(date +%Y%m%d-%H%M%S)"
   $SUDO cp -a "$REAL" "$REAL.bak.$stamp"
   ok "backed up existing config → llm-systems.toml.bak.$stamp"
   # Keep a live management_token across re-runs (Mode 3 offers it as the default).
-  PREV_MGMT_TOKEN="$($SUDO sed -nE 's/^[[:space:]]*management_token[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$REAL" | head -n1)"
-  [[ "$PREV_MGMT_TOKEN" == "REPLACE_ME" ]] && PREV_MGMT_TOKEN=""
+  PREV_MGMT_TOKEN="$(cq_previous "$REAL")"
   PREV_ENROLLMENT_SECRET="$($SUDO sed -nE 's/^[[:space:]]*enrollment_secret[[:space:]]*=[[:space:]]*"([^"]*)".*/\1/p' "$REAL" | head -n1)"
 fi
 : "${PREV_MGMT_TOKEN:=}"
@@ -91,187 +99,19 @@ log "configuring for install mode $MODE (manager=$HAS_MGR, alarm_engine=$HAS_AE)
 PROMPT=true
 [[ -t 0 ]] || PROMPT=false
 
-# Defaults applied to whichever prompts get skipped.
-MGR_IP=""; MGR_HOST="0.0.0.0"; MGR_PORT="5000"
-ADMIN_CIDR=""
-ADMIN_USER="llmadmin"; ADMIN_PW=""; ADMIN_PW_HASH=""
-AE_HOST="0.0.0.0"; AE_PORT="8081"
-ALARM_ENGINE_URL=""
-MANAGER_URL=""
-SMTP_SERVER=""; SMTP_USER=""; SMTP_PASS=""
-MGR_INGEST_TOKEN_PASTE=""
-MGR_MGMT_TOKEN_PASTE=""
-# 1 when this run minted the management_token (Mode 3); printed last.
-MGMT_GENERATED=0
+ADMIN_PW_HASH=""
 
-# Mints a management_token for a Mode 3 install and flags it for the summary.
-mint_mgmt_token() {
-  MGR_MGMT_TOKEN_PASTE="$(openssl rand -hex 32)"
-  MGMT_GENERATED=1
-  log "  → generated a management_token; it prints at the end with the alarm-engine-host steps"
-}
-
-if $PROMPT; then
-  banner "Interactive config edits (mode $MODE)"
-  echo "  Press ENTER to keep the default shown in brackets."
+if (( ANSWERED )); then
+  log "using the answers given at the start of the install"
+  [[ -z "$MGR_INGEST_TOKEN_PASTE" ]] || validate_influx_token "AE ingest_token" "$MGR_INGEST_TOKEN_PASTE" 0 \
+    || die "the saved ingest_token failed its check"
+  [[ -z "$MGR_MGMT_TOKEN_PASTE" ]] || validate_influx_token "AE management_token" "$MGR_MGMT_TOKEN_PASTE" 0 \
+    || die "the saved management_token failed its check"
+elif $PROMPT; then
+  banner "Settings (mode $MODE)"
+  echo "  Press Enter to accept the value in brackets."
   echo
-
-  if (( HAS_MGR )); then
-    read -rp "  Manager IP (browser-facing) [$DETECTED_IP]: " MGR_IP
-    MGR_IP="${MGR_IP:-$DETECTED_IP}"
-    read -rp "  Manager listen host [0.0.0.0]: " ans;   MGR_HOST="${ans:-$MGR_HOST}"
-    read -rp "  Manager port [5000]: "          ans;   MGR_PORT="${ans:-$MGR_PORT}"
-    read -rp "  admin CIDR (subnet allowed to call admin endpoints) [$DETECTED_SUBNET]: " ADMIN_CIDR
-    ADMIN_CIDR="${ADMIN_CIDR:-$DETECTED_SUBNET}"
-    echo
-    echo "  Dashboard admin login. Press ENTER on the password to get a"
-    echo "  temporary one: it is shown at the end of the install and you set"
-    echo "  your own at first sign-in. Custom passwords must be at least 8"
-    echo "  characters, printable only (no control chars / newlines / NUL)."
-    read -rp  "  Manager admin username [llmadmin]: " ans; ADMIN_USER="${ans:-llmadmin}"
-    while :; do
-      read -rsp "  Manager admin password [temporary]: " ADMIN_PW; echo
-      if [[ -z "$ADMIN_PW" ]]; then
-        break
-      fi
-      if (( ${#ADMIN_PW} < 8 )); then
-        warn "  password must be at least 8 characters (got ${#ADMIN_PW}) — try again."
-        continue
-      fi
-      if [[ "$ADMIN_PW" == "llmadmin" ]]; then
-        warn "  that password is no longer accepted — choose a different one."
-        continue
-      fi
-      # Reject any control char (incl. NUL, \n, \r, \t, ESC) — printable ASCII
-      # plus high-bit unicode are fine. Comparing byte length before/after a
-      # `tr -d [:cntrl:]` strip catches embedded newlines too, which a plain
-      # line-oriented grep misses.
-      _stripped_len=$(LC_ALL=C printf '%s' "$ADMIN_PW" | LC_ALL=C tr -d '[:cntrl:]' | wc -c)
-      _raw_len=$(LC_ALL=C printf '%s' "$ADMIN_PW" | wc -c)
-      if (( _stripped_len != _raw_len )); then
-        warn "  password contains control characters (newline/tab/etc.) — try again."
-        continue
-      fi
-      break
-    done
-  fi
-
-  if (( HAS_AE )); then
-    read -rp "  Alarm engine listen host [0.0.0.0]: " ans; AE_HOST="${ans:-$AE_HOST}"
-    read -rp "  Alarm engine port [8081]: "          ans; AE_PORT="${ans:-$AE_PORT}"
-  fi
-
-  # Cross-host wiring: Mode 3 needs to know where the remote alarm engine
-  # lives; Mode 4 needs to know where the remote manager lives. Modes 1/2
-  # default the back-channel to localhost since both services are colocated.
-  if (( HAS_MGR && ! HAS_AE )); then
-    echo
-    echo "  The manager proxies the alarm-engine UI and API. Where does the"
-    echo "  alarm engine run? (e.g. http://192.0.2.10:8081, or just"
-    echo "  192.0.2.10 — http:// and :8081 are auto-added.)"
-    read -rp "  Alarm engine URL [http://${DETECTED_IP}:8081]: " ALARM_ENGINE_URL
-    ALARM_ENGINE_URL="${ALARM_ENGINE_URL:-http://${DETECTED_IP}:8081}"
-    ALARM_ENGINE_URL="$(sanitize_url "$ALARM_ENGINE_URL" 8081)"
-    log "  → using $ALARM_ENGINE_URL"
-    _ae_h="$(url_host "$ALARM_ENGINE_URL")"
-    # A hostname here must resolve on EVERY agent; an IP needs no DNS and the
-    # AE TLS cert SAN auto-covers it. Nudge toward an IP for split installs.
-    if [[ ! "$_ae_h" =~ ^[0-9.]+$ && "$_ae_h" != *:* ]]; then
-      warn "  '$_ae_h' is a hostname — every agent must resolve it (DNS or /etc/hosts)."
-      warn "  Prefer an IP here so agents need no name resolution (the AE TLS cert covers it)."
-    fi
-    check_resolves "$_ae_h" "alarm engine host" \
-      || warn "  Continuing anyway; you can fix /etc/hosts and re-run install."
-    # Offer to paste the AE's generated ingest_token now. The Mode 4 installer
-    # writes it commented-out in the AE's TOML so the operator has a value to
-    # capture; entering it here lands it live on the manager side. Empty Enter
-    # = skip and edit the TOML later.
-    echo
-    echo "  The alarm engine generates an ingest_token at install (Mode 4)."
-    echo "  Paste it here to wire the manager side now, or press Enter to add"
-    echo "  it later via [alarm_engine].ingest_token in $REAL."
-    read -rp "  AE ingest_token (or Enter to skip): " MGR_INGEST_TOKEN_PASTE
-    MGR_INGEST_TOKEN_PASTE="$(printf '%s' "$MGR_INGEST_TOKEN_PASTE" | tr -d '[:space:]')"
-    if [[ -n "$MGR_INGEST_TOKEN_PASTE" ]]; then
-      validate_influx_token "AE ingest_token paste" "$MGR_INGEST_TOKEN_PASTE" 0 \
-        || die "pasted ingest_token failed sanity check"
-      log "  → ingest_token will be written to [alarm_engine].ingest_token"
-    else
-      log "  → no ingest_token entered; warning will be emitted below"
-    fi
-    # management_token prompt (Mode 3, #828): paste, 'new' to mint one, or
-    # Enter to keep a value carried over from the previous config. No skip.
-    echo
-    echo "  The alarm engine also generates a management_token at install (Mode 4)."
-    echo "  It is REQUIRED: it locks the engine's rules/alerts/notifications API"
-    echo "  and lets Admin → Settings edit alarm-engine settings. The SAME value"
-    echo "  must be set on both hosts."
-    echo "  Paste the value the alarm-engine installer printed, or type 'new' to"
-    echo "  generate one here (you will then copy it to the alarm-engine host)."
-    _mgmt_hint="paste, or 'new' to generate"
-    [[ -n "$PREV_MGMT_TOKEN" ]] && _mgmt_hint="Enter keeps the current value, or paste, or 'new'"
-    while :; do
-      read -rp "  AE management_token ($_mgmt_hint): " MGR_MGMT_TOKEN_PASTE
-      MGR_MGMT_TOKEN_PASTE="$(printf '%s' "$MGR_MGMT_TOKEN_PASTE" | tr -d '[:space:]')"
-      if [[ -z "$MGR_MGMT_TOKEN_PASTE" && -n "$PREV_MGMT_TOKEN" ]]; then
-        MGR_MGMT_TOKEN_PASTE="$PREV_MGMT_TOKEN"
-        log "  → keeping the management_token from the previous config"
-        break
-      fi
-      if [[ -z "$MGR_MGMT_TOKEN_PASTE" ]]; then
-        warn "  a management_token is required on a split install — paste one or type 'new'."
-        continue
-      fi
-      if [[ "${MGR_MGMT_TOKEN_PASTE,,}" == "new" ]]; then
-        mint_mgmt_token
-        break
-      fi
-      validate_influx_token "AE management_token paste" "$MGR_MGMT_TOKEN_PASTE" 0 \
-        || die "pasted management_token failed sanity check"
-      log "  → management_token will be written to [alarm_engine].management_token"
-      break
-    done
-    # InfluxDB host. The manager doesn't query InfluxDB for data (the AE does),
-    # but it uses [influxdb].host for the admin tab's InfluxDB status/co-location
-    # chip. Left at the template default (localhost) it points the chip at the
-    # manager host instead of the real DB server. Default to the alarm-engine
-    # host since the DB is usually co-located with the AE on a split install.
-    echo
-    echo "  Where does InfluxDB run? Used for the admin tab's InfluxDB status."
-    echo "  Usually the same host as the alarm engine. (e.g. http://192.0.2.10:8086,"
-    echo "  or just 192.0.2.10 — http:// and :8086 are auto-added.)"
-    _influx_default="$(url_host "$ALARM_ENGINE_URL")"
-    read -rp "  InfluxDB host [${_influx_default}]: " _influx_in
-    _influx_in="$(sanitize_url "${_influx_in:-$_influx_default}" 8086)"
-    INFLUX_HOSTNAME="$(url_host "$_influx_in")"
-    INFLUX_PORT="$(url_port "$_influx_in")"
-    [[ -n "$INFLUX_PORT" ]] || INFLUX_PORT="8086"
-    log "  → InfluxDB at ${INFLUX_HOSTNAME}:${INFLUX_PORT}"
-    check_resolves "$INFLUX_HOSTNAME" "InfluxDB host" \
-      || warn "  Continuing anyway; you can fix /etc/hosts and re-run install."
-  elif (( HAS_AE && ! HAS_MGR )); then
-    echo
-    echo "  The alarm engine pushes back-channel calls to the manager. Where"
-    echo "  does the manager run? (e.g. http://192.0.2.10:5000, or just"
-    echo "  192.0.2.10 — http:// and :5000 are auto-added.)"
-    read -rp "  Manager URL [http://${DETECTED_IP}:5000]: " MANAGER_URL
-    MANAGER_URL="${MANAGER_URL:-http://${DETECTED_IP}:5000}"
-    MANAGER_URL="$(sanitize_url "$MANAGER_URL" 5000)"
-    log "  → using $MANAGER_URL"
-    # MGR_IP is still needed downstream for CORS allow-lists.
-    MGR_IP="$(url_host "$MANAGER_URL")"
-    check_resolves "$MGR_IP" "manager host" \
-      || warn "  Continuing anyway; you can fix /etc/hosts and re-run install."
-  fi
-
-  # SMTP only matters where the alarm engine runs (it's the sender).
-  if (( HAS_AE )); then
-    echo
-    echo "  SMTP — leave password blank to disable email alerts."
-    read -rp "  SMTP server [smtp.example.com]: " SMTP_SERVER
-    read -rp "  SMTP user (e.g. you@example.com): " SMTP_USER
-    read -rp "  SMTP app-password: " SMTP_PASS
-  fi
+  cq_settings "$MODE"
 else
   log "stdin not a TTY — using detected defaults"
   if (( HAS_MGR )); then
@@ -351,7 +191,7 @@ if (( HAS_AE )); then
       INFLUX_HOSTNAME="$(url_host "$INFLUX_HOST")"
       INFLUX_PORT="$(url_port "$INFLUX_HOST")"
       [[ -n "$INFLUX_PORT" ]] || INFLUX_PORT="8086"
-      check_resolves "$INFLUX_HOSTNAME" "InfluxDB host" \
+      (( ANSWERED )) || check_resolves "$INFLUX_HOSTNAME" "InfluxDB host" \
         || warn "  Continuing anyway; you can fix /etc/hosts and re-run install."
     fi
   else
@@ -399,8 +239,7 @@ elif (( HAS_AE )); then
   MGMT_TOKEN="$(openssl rand -hex 32)"
   INGEST_COMMENTED=1
   MGMT_COMMENTED=1
-  banner "Save these tokens — you'll need them on the manager host"
-  cat <<EOF
+  ui_note "Save these tokens — you'll need them on the manager host" <<EOF
 
   Two security tokens were generated for this alarm engine. The manager
   host needs the SAME values.
@@ -422,7 +261,7 @@ elif (( HAS_AE )); then
 
     2. When you install the manager on the other host, paste them at the
        prompts that read:
-           AE ingest_token (or Enter to skip):
+           AE ingest_token (Enter to add it later):
            AE management_token (paste, or 'new' to generate):
        The management_token prompt cannot be skipped — the engine's
        rules/alerts API stays open on the network without it.
@@ -917,11 +756,8 @@ fi
 
 # Minted management_token (Mode 3): printed last, with the alarm-engine-host steps.
 if (( MGMT_GENERATED )); then
-  cat <<EOF
+  ui_note "Still to do: copy the management_token to the alarm-engine host" <<EOF
 
-  ┌──────────────────────────────────────────────────────────────────────┐
-  │ Still to do: copy the management_token to the alarm-engine host      │
-  └──────────────────────────────────────────────────────────────────────┘
   This host's manager already has it in $REAL.
   The alarm engine's rules/alerts API stays OPEN on the network, and
   Admin → Settings reports 403, until the SAME value is live on BOTH hosts.
@@ -949,16 +785,12 @@ EOF
 fi
 
 # Enrollment secret and CA fingerprint for agents on other machines.
-if (( HAS_MGR )) && [[ -n "$ENROLLMENT_SECRET" ]]; then
+if (( HAS_MGR )) && [[ -n "$ENROLLMENT_SECRET" && "${LLMSYS_UI_MODE:-}" != live ]]; then
   _CA_FP=""
   if $SUDO test -f "$INSTALL_DIR/data/internal-ca.crt" 2>/dev/null; then
     _CA_FP="$($SUDO openssl x509 -noout -fingerprint -sha256 -in "$INSTALL_DIR/data/internal-ca.crt" 2>/dev/null | sed -E 's/.*=//' | tr -d ':' | tr '[:upper:]' '[:lower:]' || true)"
   fi
-  cat <<EOF
-
-  ┌──────────────────────────────────────────────────────────────────────┐
-  │ Installing agents on other machines                                  │
-  └──────────────────────────────────────────────────────────────────────┘
+  ui_note "Installing agents on other machines" <<EOF
     Enrollment secret (new agents need it):   ${ENROLLMENT_SECRET}
     Manager CA fingerprint (SHA-256):          ${_CA_FP:-printed on Admin › Agents after the first start}
 

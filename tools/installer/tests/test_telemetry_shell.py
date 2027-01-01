@@ -534,7 +534,7 @@ def test_wrapper_exits_quietly_under_do_not_track(tmp_path):
 def test_prompt_copy_names_the_daily_check_in():
     t = LIB.read_text()
     assert "Anonymous reports tell the project which systems it runs on and how many installs are in use." in t
-    assert "Send anonymous install and crash reports and a daily check-in (version, operating system, install channel)? [Y/n] " in t
+    assert "ui_confirm \"Send anonymous install and crash reports and a daily check-in (version, operating system, install channel)?\" y" in t
 
 
 def test_write_answers_sets_checkin_with_report(tmp_path):

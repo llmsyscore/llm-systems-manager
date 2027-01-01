@@ -74,6 +74,21 @@ jobs:
       - name: Run installer (mode 1)
         run: sudo LLMSYS_TELEMETRY=0 bash tools/installer/install.sh --mode 1 --no-self-update < /dev/null 2>&1 | tee /tmp/install.log; test "${PIPESTATUS[0]}" -eq 0
 
+      # This run keeps the short display; its full output is in the log (#1580).
+      - name: Install log is private and holds no secrets
+        run: |
+          grep -E '^\[2/8\] InfluxDB \.\.\. ok ' /tmp/install.log
+          log=/var/log/llm-systems-install.log
+          [ "$(sudo stat -c '%a %U' "$log")" = '600 root' ] || { sudo stat "$log"; exit 1; }
+          sudo grep -q 'InfluxDB' "$log"
+          pw="$(sed -n 's/.*Temporary password:[[:space:]]*//p' /tmp/install.log | tail -1)"
+          toml=/opt/llm-systems-manager/config/llm-systems.toml
+          [ -n "$pw" ] || { echo 'ERROR: no temporary password shown'; exit 1; }
+          { echo "$pw"; sudo grep -oE '"[A-Za-z0-9+/=_-]{40,}"' "$toml" | tr -d '"'; } > "$RUNNER_TEMP/secrets"
+          [ "$(wc -l < "$RUNNER_TEMP/secrets")" -ge 5 ]
+          if sudo grep -qFf "$RUNNER_TEMP/secrets" "$log"; then echo 'ERROR: a secret is in the install log'; exit 1; fi
+          rm -f "$RUNNER_TEMP/secrets"
+
       # The Next steps banner shows a temporary admin password; it must sign in
       # once and force a change before anything else works (#1160).
       - name: First sign-in with the temporary password
@@ -94,7 +109,7 @@ jobs:
         run: sudo bash tools/installer/ci-plant-stale-fixture.sh tools/installer/removed-paths.manifest
 
       - name: Reinstall over existing tree (mode 1)
-        run: sudo LLMSYS_TELEMETRY=0 bash tools/installer/install.sh --mode 1 --no-self-update < /dev/null 2>&1 | tee /tmp/reinstall.log; test "${PIPESTATUS[0]}" -eq 0
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 bash tools/installer/install.sh --mode 1 --no-self-update < /dev/null 2>&1 | tee /tmp/reinstall.log; test "${PIPESTATUS[0]}" -eq 0
 
       # A reinstall keeps the admin's own password (#1160).
       - name: Reinstall kept the admin password
@@ -152,7 +167,7 @@ jobs:
 
       - name: Install baseline (mode 1)
         working-directory: base
-        run: sudo LLMSYS_TELEMETRY=0 bash tools/installer/install.sh --mode 1 --no-self-update < /dev/null
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 bash tools/installer/install.sh --mode 1 --no-self-update < /dev/null
 
       - name: Record pre-upgrade manager version
         run: |
@@ -260,7 +275,7 @@ jobs:
       - name: Install from release tarball (mode 1)
         run: |
           cp tools/installer/install.sh "${RUNNER_TEMP}/install.sh"
-          sudo LLMSYS_TELEMETRY=0 LLMSYS_RELEASE_TAG="${TAG}" \
+          sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 LLMSYS_RELEASE_TAG="${TAG}" \
                LLMSYS_RELEASE_BASE_URL="file://${RUNNER_TEMP}/serve" \
                bash "${RUNNER_TEMP}/install.sh" --mode 1 --no-self-update < /dev/null
 
@@ -317,7 +332,7 @@ jobs:
       - name: Install from the published tarball with THIS install.sh (mode 3)
         run: |
           cp tools/installer/install.sh "$RUNNER_TEMP/install.sh"
-          sudo LLMSYS_TELEMETRY=0 LLMSYS_RELEASE_TAG="$TAG" \
+          sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 LLMSYS_RELEASE_TAG="$TAG" \
                bash "$RUNNER_TEMP/install.sh" --mode 3 --no-self-update < /dev/null 2>&1 \
             | tee /tmp/main-vs-release.log; test "${PIPESTATUS[0]}" -eq 0
 
@@ -379,12 +394,12 @@ jobs:
       # takes its non-interactive skip path; the AE serves plain HTTP (no cert
       # yet) and its /health returns 200 regardless, so the install passes.
       - name: Install alarm engine (mode 4)
-        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-ae bash tools/installer/install.sh --mode 4 --no-self-update < /dev/null
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-ae bash tools/installer/install.sh --mode 4 --no-self-update < /dev/null
 
       # Manager-only. On start it auto-issues the AE TLS cert into its own data
       # dir (the AE is remote) and health-checks only itself.
       - name: Install manager (mode 3)
-        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-mgr bash tools/installer/install.sh --mode 3 --no-self-update < /dev/null
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-mgr bash tools/installer/install.sh --mode 3 --no-self-update < /dev/null
 
       # A remote monitoring agent pointed at the mode-3 manager's LAN IP — the
       # real split shape (registers "pending", not loopback-auto-approved). Wait
@@ -474,11 +489,11 @@ jobs:
 
       - name: Install the base alarm engine (mode 4)
         working-directory: base
-        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-ae bash tools/installer/install.sh --mode 4 --no-self-update < /dev/null
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-ae bash tools/installer/install.sh --mode 4 --no-self-update < /dev/null
 
       - name: Install the base manager (mode 3)
         working-directory: base
-        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-mgr bash tools/installer/install.sh --mode 3 --no-self-update < /dev/null
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 LLMSYS_INSTALL_DIR=/opt/llm-systems-manager-mgr bash tools/installer/install.sh --mode 3 --no-self-update < /dev/null
 
       - name: Wire the two trees (certificate copy, tokens)
         run: |
@@ -580,7 +595,7 @@ jobs:
         run: sudo bash tools/installer/ci-prereqs.sh jq rsync wget gnupg ca-certificates openssl
 
       - name: Install InfluxDB only (mode 6)
-        run: sudo LLMSYS_TELEMETRY=0 bash tools/installer/install.sh --mode 6 --no-self-update < /dev/null 2>&1 | tee /tmp/install.log; test "${PIPESTATUS[0]}" -eq 0
+        run: sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 bash tools/installer/install.sh --mode 6 --no-self-update < /dev/null 2>&1 | tee /tmp/install.log; test "${PIPESTATUS[0]}" -eq 0
 
       # Mode 6 gets the OOM drop-in and 0s fsync but no GOMEMLIMIT (dedicated host).
       - name: Assert fresh mode-6 tuning
@@ -648,7 +663,7 @@ jobs:
 
       - name: Install from the local tree (mode 1, --source local)
         run: |
-          sudo LLMSYS_TELEMETRY=0 bash "${RUNNER_TEMP}/extract/tools/installer/install.sh" \
+          sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 bash "${RUNNER_TEMP}/extract/tools/installer/install.sh" \
             --mode 1 --source local < /dev/null 2>&1 | tee /tmp/local-install.log; test "${PIPESTATUS[0]}" -eq 0
 
       - name: Assert the offline path was actually taken
@@ -740,7 +755,7 @@ jobs:
       - name: Install via git clone (mode 1, --source git)
         run: |
           cp tools/installer/install.sh "${RUNNER_TEMP}/install.sh"
-          sudo LLMSYS_TELEMETRY=0 bash "${RUNNER_TEMP}/install.sh" \
+          sudo LLMSYS_TELEMETRY=0 LLMSYS_VERBOSE=1 bash "${RUNNER_TEMP}/install.sh" \
             --mode 1 --source git --no-self-update < /dev/null 2>&1 | tee /tmp/git-install.log; test "${PIPESTATUS[0]}" -eq 0
 
       - name: Assert the git path was actually taken and deployed THIS tree

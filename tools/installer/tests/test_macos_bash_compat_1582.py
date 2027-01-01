@@ -92,7 +92,7 @@ def test_report_retry_starts_with_and_without_setsid(tmp_path, has_setsid):
 
 def _run_as_mac(tmp_path, python_rc, tools):
     """install.sh preflight with a uname that says Darwin and only `tools` on PATH."""
-    for tool in ("bash", "cat", "dirname", "sort", "tr", *tools):
+    for tool in ("bash", "cat", "chmod", "dirname", "hostname", "mktemp", "rm", "sed", "sort", "tr", "wc", *tools):
         (tmp_path / tool).symlink_to(shutil.which(tool))
     for name, body in (("uname", "echo Darwin"),
                        ("python3", f'[[ "$1 $2" == "-I -" ]] && exit {python_rc}; echo "Python 3.9.6"')):

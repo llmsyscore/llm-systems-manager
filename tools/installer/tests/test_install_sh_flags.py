@@ -76,13 +76,10 @@ def test_primary_ip_must_be_ipv4():
 
 
 # ── Interactive menu + self-update trampoline (#743 / #748) ─────────────────
-import os as _os
-import pty
-import select
 import shutil
 import stat
-import time
 
+import pty_helper
 import pytest
 
 
@@ -93,41 +90,14 @@ def _prereqs_present():
                           capture_output=True).returncode == 0
 
 
-def run_pty(args, env_extra=None, answer=None, prompt=b"Mode [1-9]:", timeout=60):
-    """Run install.sh on a PTY; send `answer` once `prompt` shows; return (rc, output)."""
+def run_pty(args, env_extra=None, answer=None, prompt="Choose 1-9", timeout=60):
+    """Run install.sh on a terminal; send `answer` once `prompt` shows; return (rc, output)."""
     env = dict(os.environ, TERM="dumb")
     for k in ("LLMSYS_SOURCE", "LLMSYS_RELEASE_TAG", "LLMSYS_APT_STAMP", "LLMSYS_SELF_UPDATE_DONE"):
         env.pop(k, None)
     env.update(env_extra or {})
-    master, slave = pty.openpty()
-    proc = subprocess.Popen(["bash", str(INSTALL), *args], stdin=slave, stdout=slave,
-                            stderr=slave, env=env, close_fds=True)
-    _os.close(slave)
-    out = b""
-    sent = answer is None
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        r, _, _ = select.select([master], [], [], 0.5)
-        if r:
-            try:
-                chunk = _os.read(master, 4096)
-            except OSError:
-                break
-            if not chunk:
-                break
-            out += chunk
-            if not sent and prompt in out:
-                _os.write(master, answer)
-                sent = True
-        elif proc.poll() is not None:
-            break
-    _os.close(master)
-    try:
-        rc = proc.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        rc = -9
-    return rc, out.decode("utf-8", "replace")
+    answers = [] if answer is None else [(prompt, answer.decode().rstrip("\n"))]
+    return pty_helper.run(["bash", str(INSTALL), *args], answers, env=env, timeout=timeout)
 
 
 def _fake_upstream(tmp_path):
@@ -189,7 +159,7 @@ def test_preflight_dnf_branch_installs_without_apt_stamp():
     block = TEXT[i:j]
     assert "$SUDO dnf install -y" in block
     assert "LLMSYS_APT_STAMP" not in block
-    assert 'read -rp "  Install with dnf now? [Y/n] "' in block
+    assert 'ui_confirm "Install with dnf now?" y' in block
 
 
 def test_preflight_dnf_non_tty_prints_command():
